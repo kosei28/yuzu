@@ -1,0 +1,10 @@
+// mode: check-fail
+// expect-error: E0203
+
+mod Secret {
+  fn hidden() -> Int { 42 }
+}
+
+pub fn bad() -> Int {
+  Secret::hidden() //~ ERROR E0203: private
+}

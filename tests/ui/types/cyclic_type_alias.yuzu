@@ -1,0 +1,6 @@
+// mode: check-fail
+// expect-error: E0330
+
+type Loop = Loop; //~ ERROR E0330: cyclic type alias
+
+pub fn ok() -> Int { 1 }

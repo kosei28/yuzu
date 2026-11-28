@@ -1,0 +1,21 @@
+// mode: build-pass
+
+const OFFSET: Int = 100;
+
+pub mod Math {
+  pub fn add(a: Int, b: Int) -> Int {
+    a + b + OFFSET
+  }
+}
+
+fn apply(x: Int, f: (Int) -> Int) -> Int {
+  f(x)
+}
+
+pub fn main() -> Int {
+  let mut acc = 0;
+  for n in [1, 2, 3, 4] {
+    acc = acc + n;
+  }
+  acc |> apply((v) => v * 2) |> Math::add(5)
+}

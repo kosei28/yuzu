@@ -1,0 +1,17 @@
+[package]
+name = "yuzu_js"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+yuzu_base.workspace = true
+yuzu_diagnostics.workspace = true
+yuzu_hir.workspace = true
+yuzu_std.workspace = true
+yuzu_ty.workspace = true
