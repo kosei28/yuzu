@@ -1924,6 +1924,31 @@ fn classify<comptime T: type>() -> String {
   }
 }
 
+// Regression for Round 1 [must] #2: specialization triggered inside `comptime if` condition
+// must NOT inherit `in_comptime_fn_def == true` and emit an erased `comptime fn` call!
+comptime fn magic() -> Int {
+  42
+}
+
+fn specWithComptimeFn<comptime T: type>() -> Int {
+  magic()
+}
+
+pub const SPEC_NOT_POISONED: Int = comptime if (if false { specWithComptimeFn<Int>() == 0 } else { true }) {
+  specWithComptimeFn<Int>()
+} else {
+  0
+};
+
+// Regression for Round 1 [must] #3: same HIR `{ x }` across specializations must clear stale
+// `shorthand_record_exprs` when re-checked as a scalar block!
+fn polyShorthand<comptime T: type>() -> Int {
+  comptime if (comptime if Type::isRecord(T) { { x: 42 } } else { 42 }) == { x } { 1 } else { 2 }
+}
+
+pub const POLY_SHORTHAND_REC: Int = polyShorthand<{ x: Int }>();
+pub const POLY_SHORTHAND_INT: Int = polyShorthand<Int>();
+
 pub fn main() -> {
   shorthandLhs: Int,
   shorthandRhs: Int,
@@ -1932,6 +1957,9 @@ pub fn main() -> {
   nonEmptyA: Int,
   nonEmptyB: Int,
   insideOpaque: Int,
+  specNotPoisoned: Int,
+  polyShorthandRec: Int,
+  polyShorthandInt: Int,
   clsInt: String,
   clsArrInt: String,
   clsArrRec: String,
@@ -1945,6 +1973,9 @@ pub fn main() -> {
     nonEmptyA: NON_EMPTY_CONST_A,
     nonEmptyB: NON_EMPTY_CONST_B,
     insideOpaque: Secret::INSIDE_OK,
+    specNotPoisoned: SPEC_NOT_POISONED,
+    polyShorthandRec: POLY_SHORTHAND_REC,
+    polyShorthandInt: POLY_SHORTHAND_INT,
     clsInt: classify<Int>(),
     clsArrInt: classify<Array<Int>>(),
     clsArrRec: classify<Array<{ a: Int }>>(),
@@ -1960,6 +1991,9 @@ pub fn main() -> {
     assert_eq!(res["nonEmptyA"], 4);
     assert_eq!(res["nonEmptyB"], 6);
     assert_eq!(res["insideOpaque"], 7);
+    assert_eq!(res["specNotPoisoned"], 42);
+    assert_eq!(res["polyShorthandRec"], 1);
+    assert_eq!(res["polyShorthandInt"], 1);
     assert_eq!(res["clsInt"], "non-array-or-rec-array");
     assert_eq!(res["clsArrInt"], "prim-array");
     assert_eq!(res["clsArrRec"], "non-array-or-rec-array");

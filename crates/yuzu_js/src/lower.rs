@@ -432,6 +432,7 @@ impl Emitter<'_> {
                         });
                     }
                     self.active_ctx = prev_ctx;
+                    self.hygiene.restore_locals(fx_index_map());
                 }
                 TirItem::Fn(f) => {
                     self.emit_fn(f, out, is_root);

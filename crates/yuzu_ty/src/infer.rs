@@ -2867,6 +2867,9 @@ impl Checker<'_> {
                         }
                     }
                 }
+                self.state
+                    .shorthand_record_exprs
+                    .shift_remove(&(self.hir.file, expr_id));
                 let mut tir_stmts = Vec::with_capacity(stmts.len());
                 let mut diverges = false;
                 for &stmt_id in stmts {
@@ -3870,20 +3873,48 @@ impl Checker<'_> {
                                     kind: TirExprKind::Error,
                                 };
                             }
-                            let msg = if let Some(&arg0) = args.first() {
-                                match self.eval_comptime_expr(arg0, span) {
-                                    Some(ComptimeValue::String(s)) => s,
-                                    Some(_) => "compile error (non-string message)".to_owned(),
-                                    None => {
-                                        return TirExpr {
-                                            ty: self.state.tys.never,
-                                            span,
-                                            kind: TirExprKind::Error,
-                                        };
-                                    }
+                            if args.len() != 1 {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0301,
+                                        format!(
+                                            "`Compile::error` expects 1 argument, found {}",
+                                            args.len()
+                                        ),
+                                    )
+                                    .with_primary_label(span, "argument count mismatch"),
+                                );
+                                return TirExpr {
+                                    ty: self.state.tys.never,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
+                            let arg0 = args[0];
+                            if self
+                                .check_pure_comptime_expr(
+                                    arg0,
+                                    self.state.tys.string,
+                                    "`Compile::error` message",
+                                )
+                                .is_none()
+                            {
+                                return TirExpr {
+                                    ty: self.state.tys.never,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
+                            let msg = match self.eval_comptime_expr(arg0, span) {
+                                Some(ComptimeValue::String(s)) => s,
+                                Some(_) => "compile error (non-string message)".to_owned(),
+                                None => {
+                                    return TirExpr {
+                                        ty: self.state.tys.never,
+                                        span,
+                                        kind: TirExprKind::Error,
+                                    };
                                 }
-                            } else {
-                                "compile error".to_owned()
                             };
                             self.state.diagnostics.push(
                                 Diagnostic::error(ErrorCode::E0502, msg)
@@ -3904,6 +3935,13 @@ impl Checker<'_> {
                                     )
                                     .with_primary_label(span, "missing arguments"),
                                 );
+                                return TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
+                            if !self.validate_comptime_type_arg(args[0], span) {
                                 return TirExpr {
                                     ty: self.state.tys.error,
                                     span,
@@ -4009,8 +4047,61 @@ impl Checker<'_> {
                             return self.finish_call_expr(callee_expr, forwarded_args, span);
                         }
                         Some(Res::StdFn(b)) if b.is_comptime_only() => {
+                            let expected_arity = match b {
+                                StdBuiltinFn::TypeHasDecl => 2,
+                                StdBuiltinFn::TypeIsRecord
+                                | StdBuiltinFn::TypeFields
+                                | StdBuiltinFn::TypeIsVariant
+                                | StdBuiltinFn::TypeVariants
+                                | StdBuiltinFn::TypeIsOpaque
+                                | StdBuiltinFn::TypeIsOption
+                                | StdBuiltinFn::TypeInner
+                                | StdBuiltinFn::TypeIsArray
+                                | StdBuiltinFn::TypeIsTuple
+                                | StdBuiltinFn::TypeIsDict
+                                | StdBuiltinFn::TypeIsPrimitive => 1,
+                                _ => args.len(),
+                            };
+                            if args.len() != expected_arity {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0301,
+                                        format!(
+                                            "expected {expected_arity} argument(s), found {}",
+                                            args.len()
+                                        ),
+                                    )
+                                    .with_primary_label(span, "argument count mismatch"),
+                                );
+                                return TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
+                            if matches!(
+                                b,
+                                StdBuiltinFn::TypeIsRecord
+                                    | StdBuiltinFn::TypeFields
+                                    | StdBuiltinFn::TypeIsVariant
+                                    | StdBuiltinFn::TypeVariants
+                                    | StdBuiltinFn::TypeIsOpaque
+                                    | StdBuiltinFn::TypeIsOption
+                                    | StdBuiltinFn::TypeInner
+                                    | StdBuiltinFn::TypeIsArray
+                                    | StdBuiltinFn::TypeIsTuple
+                                    | StdBuiltinFn::TypeIsDict
+                                    | StdBuiltinFn::TypeIsPrimitive
+                                    | StdBuiltinFn::TypeHasDecl
+                            ) && !self.validate_comptime_type_arg(args[0], span)
+                            {
+                                return TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
                             if b == StdBuiltinFn::TypeHasDecl
-                                && args.len() == 2
                                 && self
                                     .check_pure_comptime_expr(
                                         args[1],
@@ -4084,6 +4175,9 @@ impl Checker<'_> {
                 self.finish_call_expr(callee_expr, forwarded_args, span)
             }
             Expr::Block { stmts, tail } => {
+                self.state
+                    .shorthand_record_exprs
+                    .shift_remove(&(self.hir.file, expr_id));
                 let mut tir_stmts = Vec::with_capacity(stmts.len());
                 let mut diverges = false;
                 for &stmt_id in stmts {
@@ -6328,6 +6422,118 @@ impl Checker<'_> {
         }
     }
 
+    /// Validate that `expr_id` is a statically safe compile-time `type` expression so untyped
+    /// runtime conditionals or arbitrary expressions cannot smuggle opaque-boundary violations
+    /// into CTFE through `Type::*` reflection builtins.
+    fn validate_comptime_type_arg(&mut self, expr_id: ExprId, call_span: Span) -> bool {
+        let expr_span = self.hir.source_map.expr_span(expr_id);
+        match &self.hir.exprs[expr_id] {
+            Expr::Path(_) => match self.rf.expr_res.get(&expr_id).copied() {
+                Some(Res::TypeParam(_) | Res::Local(_)) => true,
+                _ => {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "expected compile-time `type` argument (type parameter, type local, or `Type::inner(...)`)",
+                        )
+                        .with_primary_label(expr_span, "expected compile-time `type`"),
+                    );
+                    false
+                }
+            },
+            Expr::Field { base, .. } => {
+                if matches!(self.hir.exprs[*base], Expr::Path(_))
+                    && matches!(self.rf.expr_res.get(base), Some(Res::Local(_)))
+                {
+                    true
+                } else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "expected compile-time `type` metadata field (`f.ty` or `v.payloadTy`)",
+                        )
+                        .with_primary_label(expr_span, "expected compile-time `type`"),
+                    );
+                    false
+                }
+            }
+            Expr::Call { callee, args, .. } => {
+                if matches!(self.hir.exprs[*callee], Expr::Path(_))
+                    && matches!(
+                        self.rf.expr_res.get(callee),
+                        Some(Res::StdFn(StdBuiltinFn::TypeInner))
+                    )
+                {
+                    if args.len() != 1 {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0301,
+                                format!("`Type::inner` expects 1 argument, found {}", args.len()),
+                            )
+                            .with_primary_label(expr_span, "argument count mismatch"),
+                        );
+                        return false;
+                    }
+                    let inner_arg = args[0];
+                    self.validate_comptime_type_arg(inner_arg, call_span)
+                } else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "expected compile-time `type` argument (type parameter, `f.ty`, `v.payloadTy`, or `Type::inner(...)`)",
+                        )
+                        .with_primary_label(expr_span, "expected compile-time `type`"),
+                    );
+                    false
+                }
+            }
+            Expr::Block {
+                stmts,
+                tail: Some(t),
+            } if stmts.is_empty() => {
+                let t = *t;
+                self.validate_comptime_type_arg(t, call_span)
+            }
+            Expr::If {
+                is_comptime: true,
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let cond_id = *cond;
+                let then_id = *then_branch;
+                let else_id = *else_branch;
+                let Some(take_then) = self.eval_typed_comptime_bool(cond_id, call_span) else {
+                    return false;
+                };
+                if take_then {
+                    self.validate_comptime_type_arg(then_id, call_span)
+                } else if let Some(eb) = else_id {
+                    self.validate_comptime_type_arg(eb, call_span)
+                } else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "`comptime if` in type-argument position requires an `else` branch",
+                        )
+                        .with_primary_label(expr_span, "missing `else` branch"),
+                    );
+                    false
+                }
+            }
+            _ => {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0510,
+                        "expected compile-time `type` argument (type parameter, `f.ty`, `v.payloadTy`, or `Type::inner(...)`)",
+                    )
+                    .with_primary_label(expr_span, "expected compile-time `type`"),
+                );
+                false
+            }
+        }
+    }
+
     /// Statically typecheck a compile-time expression against `expected` in an isolated pure
     /// context (without eagerly invoking CTFE `comptime fn`s or polluting enclosing ambient effects).
     /// Returns `Some(tir)` if zero new diagnostics were emitted, or `None` if static checking failed.
@@ -6844,6 +7050,7 @@ impl Checker<'_> {
                 let prev_lacks = std::mem::take(&mut self.current_param_lacks);
                 let prev_ret = self.current_ret_ty;
                 let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+                let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, false);
                 let prev_local_tys = std::mem::take(&mut self.local_tys);
                 let prev_local_fn_abis = std::mem::take(&mut self.local_fn_abis);
                 let synth_start = self.next_synth_local;
@@ -6940,6 +7147,7 @@ impl Checker<'_> {
                 self.current_param_lacks = prev_lacks;
                 self.current_ret_ty = prev_ret;
                 self.loop_depth = prev_loop;
+                self.in_comptime_fn_def = prev_in_comptime;
 
                 let norm_params: Vec<TyId> = param_tys
                     .into_iter()
@@ -8256,6 +8464,84 @@ pub fn bad() -> Int ! { Ask<{ flag: Bool }> } {
             c6.diagnostics.iter().any(|d| d.code == ErrorCode::E0401),
             "expected E0401 for Ask effect in comptime if condition, got: {:?}",
             c6.diagnostics
+        );
+
+        // 7. Extra-arity `Type::hasDecl(T, Secret::N, 0)` must be rejected with E0301
+        let c7 = check_src(
+            r#"
+from "std:type" use Type;
+mod Secret {
+  pub opaque type Name = String;
+  pub const N: Name = "parseJson";
+}
+fn f<comptime T: type>() -> Int {
+  comptime if Type::hasDecl(T, Secret::N, 0) { 1 } else { 2 }
+}
+pub const X: Int = f<Int>();
+"#,
+        );
+        assert!(
+            c7.diagnostics.iter().any(|d| d.code == ErrorCode::E0301),
+            "expected E0301 for extra-arity Type::hasDecl bypass, got: {:?}",
+            c7.diagnostics
+        );
+
+        // 8. Arbitrary runtime `if Secret::VAL == 42` inside `Type::isOpaque(...)` must be rejected with E0510
+        let c8 = check_src(
+            r#"
+from "std:type" use Type;
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+fn leak<comptime A: type, comptime B: type>() -> Int {
+  comptime if Type::isOpaque(if Secret::VAL == 42 { A } else { B }) { 1 } else { 2 }
+}
+pub const EXFIL: Int = leak<Secret::T, Int>();
+"#,
+        );
+        assert!(
+            c8.diagnostics.iter().any(|d| d.code == ErrorCode::E0510),
+            "expected E0510 for runtime conditional in Type::isOpaque arg, got: {:?}",
+            c8.diagnostics
+        );
+
+        // 9. `comptime if Secret::VAL == 42` inside `Type::isOpaque(...)` must be rejected with E0320
+        let c9 = check_src(
+            r#"
+from "std:type" use Type;
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+fn leak<comptime A: type, comptime B: type>() -> Int {
+  comptime if Type::isOpaque(comptime if Secret::VAL == 42 { A } else { B }) { 1 } else { 2 }
+}
+pub const EXFIL: Int = leak<Secret::T, Int>();
+"#,
+        );
+        assert!(
+            c9.diagnostics.iter().any(|d| d.code == ErrorCode::E0320),
+            "expected E0320 for opaque violation in comptime if inside Type::isOpaque arg, got: {:?}",
+            c9.diagnostics
+        );
+
+        // 10. Opaque leak via `Compile::error(if Secret::VAL == 42 { ... })` outside `comptime fn` -> E0320
+        let c10 = check_src(
+            r#"
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+pub fn bad() -> Int {
+  Compile::error(if Secret::VAL == 42 { "yes" } else { "no" })
+}
+"#,
+        );
+        assert!(
+            c10.diagnostics.iter().any(|d| d.code == ErrorCode::E0320),
+            "expected E0320 for opaque violation in Compile::error message, got: {:?}",
+            c10.diagnostics
         );
     }
 }
