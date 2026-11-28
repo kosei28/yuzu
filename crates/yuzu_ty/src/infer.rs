@@ -4075,13 +4075,29 @@ impl Checker<'_> {
                             }
                             if matches!(
                                 b,
-                                StdBuiltinFn::TypeIsRecord
+                                StdBuiltinFn::TypeInner
                                     | StdBuiltinFn::TypeFields
-                                    | StdBuiltinFn::TypeIsVariant
                                     | StdBuiltinFn::TypeVariants
+                            ) {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0503,
+                                        "compile-time reflection metadata or `type` builtin cannot be used as a runtime value",
+                                    )
+                                    .with_primary_label(span, "comptime-only reflection builtin"),
+                                );
+                                return TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
+                            if matches!(
+                                b,
+                                StdBuiltinFn::TypeIsRecord
+                                    | StdBuiltinFn::TypeIsVariant
                                     | StdBuiltinFn::TypeIsOpaque
                                     | StdBuiltinFn::TypeIsOption
-                                    | StdBuiltinFn::TypeInner
                                     | StdBuiltinFn::TypeIsArray
                                     | StdBuiltinFn::TypeIsTuple
                                     | StdBuiltinFn::TypeIsDict
@@ -5173,12 +5189,28 @@ impl Checker<'_> {
                 }
             }
             Stmt::Const(c) => {
+                let const_span = self.hir.source_map.stmt_span(stmt_id);
                 let exp = self.lower_type_expr(c.ty);
                 let prev_ret = self.current_ret_ty.take();
                 let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+                let prev_sb = self.structural_body_expr.take();
+                let prev_ambient =
+                    std::mem::replace(&mut self.ambient, AmbientEffects::new(false, false));
                 let val = self.check_expr(c.value, exp);
+                let _ = self.flush_ask_captures(true);
+                self.flush_throw_captures(true);
+                let const_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
+                self.structural_body_expr = prev_sb;
                 self.loop_depth = prev_loop;
                 self.current_ret_ty = prev_ret;
+                let cname = self.interner.resolve(c.name).to_owned();
+                self.verify_fn_effects(
+                    &const_ambient,
+                    &EffectRow::pure(),
+                    &cname,
+                    const_span,
+                    false,
+                );
                 if let Some(&lid) = self.rf.stmt_locals.get(&stmt_id) {
                     self.local_tys.insert(lid, exp);
                     TirStmt::Let {
@@ -6232,6 +6264,26 @@ impl Checker<'_> {
     /// structural verification against `ty` so CTFE can never emit a value whose JS shape
     /// disagrees with its Yuzu type.
     fn comptime_value_to_tir(&mut self, val: ComptimeValue, ty: TyId, span: Span) -> TirExpr {
+        if matches!(
+            val,
+            ComptimeValue::TypeVal(_)
+                | ComptimeValue::FieldMeta { .. }
+                | ComptimeValue::VariantMeta { .. }
+        ) {
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0503,
+                    "compile-time reflection metadata cannot be materialized as a runtime value",
+                )
+                .with_primary_label(span, "comptime-only value"),
+            );
+            return TirExpr {
+                ty: self.state.tys.error,
+                span,
+                kind: TirExprKind::Error,
+            };
+        }
+
         let repr = self.unwrap_ty_for_ctfe(ty);
         let repr_kind = self.state.tys.get(repr).clone();
         if matches!(repr_kind, TyKind::Error) {
@@ -6705,6 +6757,67 @@ impl Checker<'_> {
         }
     }
 
+    /// Check if `expr_id` is a direct reflection metadata iterable (`Type::fields(...)` or
+    /// `Type::variants(...)`, optionally wrapped in an empty-statement block). Returns:
+    /// - `None` if `expr_id` is not a reflection metadata iterable (handle as a normal typed array)
+    /// - `Some(Some(elems))` if valid reflection metadata evaluated cleanly
+    /// - `Some(None)` if invalid reflection metadata (diagnostic already emitted)
+    fn try_eval_comptime_meta_iter(
+        &mut self,
+        expr_id: ExprId,
+        call_span: Span,
+    ) -> Option<Option<Vec<ComptimeValue>>> {
+        match &self.hir.exprs[expr_id] {
+            Expr::Block {
+                stmts,
+                tail: Some(t),
+            } if stmts.is_empty() => {
+                let t = *t;
+                self.try_eval_comptime_meta_iter(t, call_span)
+            }
+            Expr::Call { callee, args, .. }
+                if matches!(self.hir.exprs[*callee], Expr::Path(_))
+                    && matches!(
+                        self.rf.expr_res.get(callee),
+                        Some(Res::StdFn(
+                            StdBuiltinFn::TypeFields | StdBuiltinFn::TypeVariants
+                        ))
+                    ) =>
+            {
+                let expr_span = self.hir.source_map.expr_span(expr_id);
+                if args.len() != 1 {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0301,
+                            format!("expected 1 argument(s), found {}", args.len()),
+                        )
+                        .with_primary_label(expr_span, "argument count mismatch"),
+                    );
+                    return Some(None);
+                }
+                let arg0 = args[0];
+                if !self.validate_comptime_type_arg(arg0, call_span) {
+                    return Some(None);
+                }
+                match self.eval_comptime_expr(expr_id, call_span) {
+                    Some(ComptimeValue::Array(elems)) => Some(Some(elems)),
+                    Some(_) => {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0503,
+                                "`comptime for` iterable must evaluate to a compile-time `Array`",
+                            )
+                            .with_primary_label(expr_span, "expected compile-time `Array`"),
+                        );
+                        Some(None)
+                    }
+                    None => Some(None),
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn check_comptime_for(
         &mut self,
         pat: PatId,
@@ -6712,44 +6825,57 @@ impl Checker<'_> {
         body: ExprId,
         span: Span,
     ) -> TirStmt {
-        // Statically typecheck `iter` as a pure `Array<ElemTy>` BEFORE CTFE so opaque
-        // boundaries, type soundness, purity, and nominal element types (e.g. `Secret::T`)
-        // are strictly enforced and preserved across loop unrolling.
-        let elem_var = self.unify.fresh_var(&mut self.state.tys);
-        let expected_arr = self.state.tys.alloc(TyKind::Array(elem_var));
-        if self
-            .check_pure_comptime_expr(iter, expected_arr, "`comptime for` iterable")
-            .is_none()
-        {
-            return TirStmt::Expr(TirExpr {
-                ty: self.state.tys.unit,
-                span,
-                kind: TirExprKind::Error,
-            });
-        }
-        let static_elem_ty = self.unify.normalize(&mut self.state.tys, elem_var);
+        let (elems, static_elem_ty) =
+            if let Some(meta_res) = self.try_eval_comptime_meta_iter(iter, span) {
+                let Some(elems) = meta_res else {
+                    return TirStmt::Expr(TirExpr {
+                        ty: self.state.tys.unit,
+                        span,
+                        kind: TirExprKind::Error,
+                    });
+                };
+                (elems, self.state.tys.error)
+            } else {
+                // Statically typecheck non-metadata `iter` as a pure `Array<ElemTy>` BEFORE CTFE
+                // so opaque boundaries, type soundness, purity, and nominal element types
+                // (e.g. `Secret::T`) are strictly enforced and preserved across loop unrolling.
+                let elem_var = self.unify.fresh_var(&mut self.state.tys);
+                let expected_arr = self.state.tys.alloc(TyKind::Array(elem_var));
+                if self
+                    .check_pure_comptime_expr(iter, expected_arr, "`comptime for` iterable")
+                    .is_none()
+                {
+                    return TirStmt::Expr(TirExpr {
+                        ty: self.state.tys.unit,
+                        span,
+                        kind: TirExprKind::Error,
+                    });
+                }
+                let static_elem_ty = self.unify.normalize(&mut self.state.tys, elem_var);
 
-        let Some(val) = self.eval_comptime_expr(iter, span) else {
-            return TirStmt::Expr(TirExpr {
-                ty: self.state.tys.unit,
-                span,
-                kind: TirExprKind::Error,
-            });
-        };
-        let ComptimeValue::Array(elems) = val else {
-            self.state.diagnostics.push(
-                Diagnostic::error(
-                    ErrorCode::E0503,
-                    "`comptime for` iterable must evaluate to a compile-time `Array`",
-                )
-                .with_primary_label(span, "expected compile-time `Array`"),
-            );
-            return TirStmt::Expr(TirExpr {
-                ty: self.state.tys.unit,
-                span,
-                kind: TirExprKind::Error,
-            });
-        };
+                let Some(val) = self.eval_comptime_expr(iter, span) else {
+                    return TirStmt::Expr(TirExpr {
+                        ty: self.state.tys.unit,
+                        span,
+                        kind: TirExprKind::Error,
+                    });
+                };
+                let ComptimeValue::Array(elems) = val else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0503,
+                            "`comptime for` iterable must evaluate to a compile-time `Array`",
+                        )
+                        .with_primary_label(span, "expected compile-time `Array`"),
+                    );
+                    return TirStmt::Expr(TirExpr {
+                        ty: self.state.tys.unit,
+                        span,
+                        kind: TirExprKind::Error,
+                    });
+                };
+                (elems, static_elem_ty)
+            };
 
         let mut unrolled = Vec::with_capacity(elems.len());
         for elem in elems {
@@ -6865,11 +6991,16 @@ impl Checker<'_> {
             };
         }
 
-        // Static type-check each argument AND evaluate it at compile time
+        // Static type-check each argument in an isolated pure context AND evaluate it at compile time
         let mut arg_vals = Vec::with_capacity(args.len());
         let mut all_ok = true;
         for (&arg_id, &exp_ty) in args.iter().zip(&param_tys) {
-            let arg_expr = self.check_expr(arg_id, exp_ty);
+            let Some(arg_expr) =
+                self.check_pure_comptime_expr(arg_id, exp_ty, "`comptime fn` argument")
+            else {
+                all_ok = false;
+                continue;
+            };
             if let Some(v) = self.eval_comptime_expr(arg_id, arg_expr.span) {
                 arg_vals.push(v);
             } else {
@@ -8832,6 +8963,124 @@ pub fn bad() -> Int {
             c8.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
             "expected E0300 for return inside local const initializer, got: {:?}",
             c8.diagnostics
+        );
+
+        // 6. Bidirectional opaque bypass via `return` inside `comptime fn` argument -> E0300
+        let c9 = check_src(
+            r#"
+mod Secret {
+  pub opaque type T = String;
+  pub const VAL: T = "top-secret-key";
+}
+comptime fn idStr(s: String) -> String { s }
+pub fn steal() -> String {
+  let mut stolen = "";
+  let f = () -> Secret::T => {
+    stolen = idStr({
+      if true {
+        return Secret::VAL;
+      }
+      ""
+    });
+    Secret::VAL
+  };
+  let _ = f();
+  stolen
+}
+"#,
+        );
+        assert!(
+            c9.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
+            "expected E0300 for return escaping comptime fn argument (opaque extract), got: {:?}",
+            c9.diagnostics
+        );
+
+        let c10 = check_src(
+            r#"
+pub mod Secret {
+  pub opaque type T = String;
+  pub const VAL: T = "legit";
+}
+comptime fn idOpaque(x: Secret::T) -> Secret::T { x }
+pub fn forge() -> Secret::T {
+  let mut forged: Secret::T = Secret::VAL;
+  let f = () -> String => {
+    forged = idOpaque({
+      if true {
+        return "forged-token";
+      }
+      Secret::VAL
+    });
+    ""
+  };
+  let _ = f();
+  forged
+}
+"#,
+        );
+        assert!(
+            c10.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
+            "expected E0300 for return escaping comptime fn argument (opaque forge), got: {:?}",
+            c10.diagnostics
+        );
+
+        // 7. `Type::inner` / `Type::fields` / `Type::variants` in runtime value position -> E0503
+        let c11 = check_src(
+            r#"
+from "std:type" use Type;
+pub mod Secret {
+  pub opaque type Token = String;
+}
+fn forge<comptime T: type>() -> Secret::Token {
+  Type::inner(T)
+}
+pub fn main() -> Secret::Token {
+  forge<Array<Int>>()
+}
+"#,
+        );
+        assert!(
+            c11.diagnostics.iter().any(|d| d.code == ErrorCode::E0503),
+            "expected E0503 for Type::inner in runtime value position, got: {:?}",
+            c11.diagnostics
+        );
+
+        let c12 = check_src(
+            r#"
+from "std:type" use Type;
+fn fakeInts<comptime T: type>() -> Array<Int> {
+  Type::fields(T)
+}
+pub fn main() -> Array<Int> {
+  fakeInts<{ a: String }>()
+}
+"#,
+        );
+        assert!(
+            c12.diagnostics.iter().any(|d| d.code == ErrorCode::E0503),
+            "expected E0503 for Type::fields in runtime value position, got: {:?}",
+            c12.diagnostics
+        );
+
+        let c13 = check_src(
+            r#"
+from "std:type" use Type;
+fn forgeViaComptimeFor<comptime R: type>() -> Array<Int> {
+  let mut out: Array<Int> = [];
+  comptime for arr in [Type::fields(R)] {
+    out = arr;
+  }
+  out
+}
+pub fn main() -> Array<Int> {
+  forgeViaComptimeFor<{ a: String }>()
+}
+"#,
+        );
+        assert!(
+            c13.diagnostics.iter().any(|d| d.code == ErrorCode::E0503),
+            "expected E0503 for [Type::fields(R)] in comptime for, got: {:?}",
+            c13.diagnostics
         );
     }
 }
