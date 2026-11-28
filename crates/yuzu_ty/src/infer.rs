@@ -6085,17 +6085,24 @@ impl Checker<'_> {
                     _ => None,
                 }
             }
-            Expr::Call { callee, .. } => {
+            Expr::Call { callee, args, .. } => {
                 if matches!(self.hir.exprs[*callee], Expr::Path(_))
                     && matches!(
                         self.rf.expr_res.get(callee),
                         Some(Res::StdFn(StdBuiltinFn::TypeInner))
                     )
                 {
+                    if args.len() != 1 {
+                        return None;
+                    }
                     let span = self.hir.source_map.expr_span(expr_id);
+                    let arg0 = args[0];
+                    if !self.validate_comptime_type_arg(arg0, span) {
+                        return Some(self.state.tys.error);
+                    }
                     match self.eval_comptime_expr(expr_id, span) {
                         Some(ComptimeValue::TypeVal(ty)) => Some(ty),
-                        _ => None,
+                        _ => Some(self.state.tys.error),
                     }
                 } else {
                     None
@@ -8542,6 +8549,50 @@ pub fn bad() -> Int {
             c10.diagnostics.iter().any(|d| d.code == ErrorCode::E0320),
             "expected E0320 for opaque violation in Compile::error message, got: {:?}",
             c10.diagnostics
+        );
+
+        // 11. `let inner = Type::inner(if Secret::VAL == 42 { A } else { B });` inside `comptime if` -> E0510
+        let c11 = check_src(
+            r#"
+from "std:type" use Type;
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+fn leak<comptime A: type, comptime B: type>() -> Int {
+  comptime if {
+    let inner = Type::inner(if Secret::VAL == 42 { A } else { B });
+    Type::isOpaque(inner)
+  } { 1 } else { 2 }
+}
+pub const EXFIL: Int = leak<Array<Secret::T>, Array<Int>>();
+"#,
+        );
+        assert!(
+            c11.diagnostics.iter().any(|d| d.code == ErrorCode::E0510),
+            "expected E0510 for let inner = Type::inner(runtime if ...) inside comptime if, got: {:?}",
+            c11.diagnostics
+        );
+
+        // 12. `let inner = Type::inner(if Secret::VAL == 42 { A } else { B });` before `comptime if` -> E0510
+        let c12 = check_src(
+            r#"
+from "std:type" use Type;
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+fn leak<comptime A: type, comptime B: type>() -> Int {
+  let inner = Type::inner(if Secret::VAL == 42 { A } else { B });
+  comptime if Type::isOpaque(inner) { 1 } else { 2 }
+}
+pub const EXFIL: Int = leak<Array<Secret::T>, Array<Int>>();
+"#,
+        );
+        assert!(
+            c12.diagnostics.iter().any(|d| d.code == ErrorCode::E0510),
+            "expected E0510 for let inner = Type::inner(runtime if ...) before comptime if, got: {:?}",
+            c12.diagnostics
         );
     }
 }
