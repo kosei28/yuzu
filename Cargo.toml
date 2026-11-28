@@ -30,9 +30,9 @@ todo = "warn"
 
 [workspace.dependencies]
 # Internal crates
-yuzu_base = { path = "crates/yuzu_base" }
-yuzu_diagnostics = { path = "crates/yuzu_diagnostics" }
-yuzu_test_harness = { path = "crates/yuzu_test_harness" }
+yuzu_base = { version = "0.1.0", path = "crates/yuzu_base" }
+yuzu_diagnostics = { version = "0.1.0", path = "crates/yuzu_diagnostics" }
+yuzu_test_harness = { version = "0.1.0", path = "crates/yuzu_test_harness" }
 
 # Core data structures & utilities
 indexmap = { version = "2", features = ["serde"] }
