@@ -1,0 +1,11 @@
+// mode: check-fail
+
+comptime fn spin() -> Int {
+  let mut x = 0;
+  while true {
+    x = x + 1;
+  }
+  x
+}
+
+pub const INF: Int = spin(); //~ ERROR E0501

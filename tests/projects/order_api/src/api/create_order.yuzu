@@ -1,0 +1,72 @@
+// Complete Spec §10 API handler (`src/api/create_order.yuzu`)
+from "std:json" use Json;
+from "#/domain/order.yuzu" use { Email, Payment, Port, DEFAULT_PORT };
+
+pub type PaymentDetail = [
+  | #Card({ brand: String, last4: String })
+  | #Bank({ bankCode: String })
+];
+
+pub type Db = {
+  saveOrder: async (String, String, PaymentDetail, Option<String>) -> Unit ! { Throw<[#DbUnavailable]> },
+};
+
+pub type IdGen = {
+  nextUuid: () -> String,
+};
+
+pub type Metrics = {
+  increment: async (String) -> Unit ! { Throw<[#MetricsError]> },
+};
+
+pub type HttpResponse = {
+  status: Int,
+  body: String,
+};
+
+mod Http {
+  pub fn json<comptime T: type>(status: Int, payload: T) -> HttpResponse {
+    { status, body: Json::encode<T>(payload) }
+  }
+}
+
+type CreateOrderInput = {
+  email: Email::T,
+  payment: Payment::T,
+  note: Option<String>,
+};
+
+fn withId<..R>(rec: { ..R }) -> { id: String, ..R } ! { Ask<{ idGen: IdGen }> } {
+  let { idGen } = perform Ask();
+  { ...rec, id: idGen.nextUuid() }
+}
+
+pub fn serverPort() -> Int {
+  Port::toInt(DEFAULT_PORT)
+}
+
+pub async fn handlePostOrder(rawBody: String) -> HttpResponse
+  ! { Ask<{ db: Db, idGen: IdGen, metrics: Metrics }>, Throw<[#DbUnavailable]> }
+{
+  try {
+    let input = Json::decode<CreateOrderInput>(rawBody);
+    let order = input |> withId();
+    let { db, metrics } = perform Ask();
+
+    await db.saveOrder(order.id, Email::toStr(order.email), Payment::detail(order.payment), order.note);
+
+    detach {
+      try {
+        await metrics.increment("order.created");
+      } catch _ {
+        _ => (),
+      }
+    };
+
+    Http::json<{ orderId: String }>(201, { orderId: order.id })
+  } catch err {
+    #InvalidJson | #TypeMismatch(_) | #ExpectedString => Http::json<{ error: String }>(400, { error: "malformed_json" }),
+    #InvalidEmail(addr)                               => Http::json<{ error: String, addr: String }>(422, { error: "invalid_email", addr }),
+    #InvalidPayment                                   => Http::json<{ error: String }>(422, { error: "invalid_payment" }),
+  }
+}

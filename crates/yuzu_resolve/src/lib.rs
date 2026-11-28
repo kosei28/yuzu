@@ -1157,6 +1157,9 @@ impl FileResolver<'_> {
                     return Res::StdType(std_ty);
                 }
             }
+            if let Some(lid) = self.lookup_local(segments[0]) {
+                return Res::Local(lid);
+            }
         }
         if segments.len() == 2 {
             for &owner in self.scope_stack.iter().rev() {
@@ -1542,6 +1545,13 @@ impl FileResolver<'_> {
             && let Some(lid) = self.lookup_local(segments[0])
         {
             return Res::Local(lid);
+        }
+        // `comptime T: type` parameters are first-class type values in `Type::*(T)` expressions
+        if segments.len() == 1
+            && let Some(tp_id) = self.lookup_type_param(segments[0])
+            && self.state.type_params[tp_id.0 as usize].kind == TypeParamKind::ComptimeType
+        {
+            return Res::TypeParam(tp_id);
         }
         // Check explicitly imported `std:*` value functions and std module aliases
         if segments.len() == 1 {

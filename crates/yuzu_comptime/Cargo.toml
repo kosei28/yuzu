@@ -1,0 +1,21 @@
+[package]
+name = "yuzu_comptime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+num-bigint.workspace = true
+yuzu_base.workspace = true
+yuzu_diagnostics.workspace = true
+yuzu_hir.workspace = true
+yuzu_resolve.workspace = true
+yuzu_ty.workspace = true
+
+[dev-dependencies]
+yuzu_syntax.workspace = true

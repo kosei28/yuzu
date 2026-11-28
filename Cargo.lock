@@ -303,6 +303,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -717,6 +736,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "yuzu_comptime"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "yuzu_base",
+ "yuzu_diagnostics",
+ "yuzu_hir",
+ "yuzu_resolve",
+ "yuzu_syntax",
+ "yuzu_ty",
+]
+
+[[package]]
 name = "yuzu_diagnostics"
 version = "0.1.0"
 dependencies = [
@@ -734,6 +766,7 @@ dependencies = [
  "thiserror",
  "yuzu_analysis",
  "yuzu_base",
+ "yuzu_comptime",
  "yuzu_diagnostics",
  "yuzu_hir",
  "yuzu_js",

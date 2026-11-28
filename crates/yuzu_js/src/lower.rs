@@ -52,6 +52,7 @@ pub struct EmitOutput {
     pub needs_runtime: bool,
     pub needs_core: bool,
     pub needs_async: bool,
+    pub needs_json: bool,
 }
 
 /// Emit readable ES Module JavaScript for a standalone [`TirModule`].
@@ -75,6 +76,7 @@ pub fn emit_module_with_context(
         runtime_imports: fx_index_set(),
         core_imports: fx_index_set(),
         async_imports: fx_index_set(),
+        json_imports: fx_index_set(),
         named_imports: fx_index_map(),
         ns_imports: fx_index_map(),
         import_counter: 0,
@@ -163,6 +165,18 @@ pub fn emit_module_with_context(
             from: format!("{}async.mjs", ctx.std_import_prefix),
         });
     }
+    if !emitter.json_imports.is_empty() {
+        imports.push(JsImport {
+            kind: JsImportKind::Named(
+                emitter
+                    .json_imports
+                    .iter()
+                    .map(|s| (s.clone(), s.clone()))
+                    .collect(),
+            ),
+            from: format!("{}json_bridge.mjs", ctx.std_import_prefix),
+        });
+    }
     for (spec, alias) in &emitter.ns_imports {
         imports.push(JsImport {
             kind: JsImportKind::Namespace(alias.clone()),
@@ -180,9 +194,10 @@ pub fn emit_module_with_context(
         });
     }
 
-    let needs_runtime = !emitter.runtime_imports.is_empty();
+    let needs_runtime = !emitter.runtime_imports.is_empty() || !emitter.json_imports.is_empty();
     let needs_core = !emitter.core_imports.is_empty();
     let needs_async = !emitter.async_imports.is_empty();
+    let needs_json = !emitter.json_imports.is_empty();
     let code = print_module(&JsModule { imports, stmts });
 
     EmitOutput {
@@ -190,6 +205,7 @@ pub fn emit_module_with_context(
         needs_runtime,
         needs_core,
         needs_async,
+        needs_json,
     }
 }
 
@@ -216,6 +232,7 @@ struct Emitter<'a> {
     runtime_imports: FxIndexSet<String>,
     core_imports: FxIndexSet<String>,
     async_imports: FxIndexSet<String>,
+    json_imports: FxIndexSet<String>,
     /// `import_from` -> (`root_export` -> `local_alias`)
     named_imports: FxIndexMap<String, FxIndexMap<String, String>>,
     /// `import_from` -> `namespace_alias`
@@ -1003,6 +1020,9 @@ impl Emitter<'_> {
                     }
                     StdRuntimeFile::Async => {
                         self.async_imports.insert(sym.clone());
+                    }
+                    StdRuntimeFile::Json => {
+                        self.json_imports.insert(sym.clone());
                     }
                 }
                 JsExpr::Ident(sym)

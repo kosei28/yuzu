@@ -4,6 +4,9 @@ use la_arena::{Arena, Idx};
 use yuzu_base::{FxIndexMap, FxIndexSet, Interner, Symbol, fx_index_map, fx_index_set};
 use yuzu_resolve::{DefId, ScopeOwner, TypeParamId};
 
+/// Sentinel [`DefId`] for the built-in recursive `std:json::Value` alias type.
+pub const JSON_VALUE_DEF_ID: DefId = DefId(u32::MAX - 1);
+
 /// Compact handle to an allocated [`TyKind`].
 pub type TyId = Idx<TyKind>;
 
@@ -329,6 +332,45 @@ impl TyInterner {
         cases.insert(ok, Some(ok_ty));
         cases.insert(err, Some(err_ty));
         self.alloc(TyKind::Variant(VariantRow::closed(cases)))
+    }
+
+    /// Construct (and lazily register) the built-in recursive `Json::Value` type.
+    pub fn json_value_ty(&mut self, interner: &mut Interner) -> TyId {
+        let alias_ty = self.alloc(TyKind::Alias {
+            def_id: JSON_VALUE_DEF_ID,
+            args: Vec::new(),
+        });
+        if !self.alias_defs.contains_key(&JSON_VALUE_DEF_ID) {
+            let name = interner.intern("Json::Value");
+            let null_tag = interner.intern("Null");
+            let bool_tag = interner.intern("Bool");
+            let num_tag = interner.intern("Num");
+            let str_tag = interner.intern("Str");
+            let arr_tag = interner.intern("Arr");
+            let obj_tag = interner.intern("Obj");
+
+            let arr_ty = self.alloc(TyKind::Array(alias_ty));
+            let obj_ty = self.alloc(TyKind::Dict(self.string, alias_ty));
+            let mut cases = fx_index_map();
+            cases.insert(null_tag, None);
+            cases.insert(bool_tag, Some(self.bool));
+            cases.insert(num_tag, Some(self.float));
+            cases.insert(str_tag, Some(self.string));
+            cases.insert(arr_tag, Some(arr_ty));
+            cases.insert(obj_tag, Some(obj_ty));
+            let target = self.alloc(TyKind::Variant(VariantRow::closed(cases)));
+            self.alias_defs.insert(
+                JSON_VALUE_DEF_ID,
+                AliasDefInfo {
+                    def_id: JSON_VALUE_DEF_ID,
+                    name,
+                    type_params: Vec::new(),
+                    target,
+                    is_recursive: true,
+                },
+            );
+        }
+        alias_ty
     }
 
     /// Substitute `type_params` with `args` inside `ty`.

@@ -1,0 +1,31 @@
+// mode: check-fail
+
+from "std:type" use Type;
+
+pub mod Secret {
+  pub opaque type T = { key: String };
+
+  pub fn make(key: String) -> T {
+    { key }
+  }
+
+  fn privateHelper(x: Int) -> Int {
+    x + 1
+  }
+}
+
+fn leakFields<comptime T: type>() -> Array<String> {
+  let mut out: Array<String> = [];
+  comptime for f in Type::fields(T) { //~ ERROR E0510
+    out = out ++ [f.name];
+  }
+  out
+}
+
+fn callPrivate<comptime T: type>(x: Int) -> Int {
+  Type::callDecl(T, "privateHelper", x) //~ ERROR E0511
+}
+
+pub fn run() -> (Array<String>, Int) {
+  (leakFields<Secret::T>(), callPrivate<Secret::T>(1))
+}

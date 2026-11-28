@@ -1,0 +1,15 @@
+// mode: check-fail
+
+from "std:json" use Json;
+
+pub mod Token {
+  pub opaque type T = String;
+
+  pub fn make(s: String) -> T {
+    s
+  }
+}
+
+pub fn badOpaqueDecode(raw: String) -> Token::T ! { Throw<[#InvalidJson | #TypeMismatch(String)]> } {
+  Json::decode<Token::T>(raw) //~ ERROR E0502
+}

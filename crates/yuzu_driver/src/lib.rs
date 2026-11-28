@@ -19,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use yuzu_analysis::{analyze_module, analyze_project};
 use yuzu_base::{FileId, FxIndexMap, Interner, SourceFile, Span, fx_index_map};
+use yuzu_comptime::DefaultComptimeEngine;
 use yuzu_diagnostics::{Diagnostic, DiagnosticSink, ErrorCode, Severity};
 use yuzu_hir::{ItemKind, ModuleHir, Visibility, lower_file};
 use yuzu_js::{EmitContext, EmitOutput, ExternalDefAccess, emit_module, emit_module_with_context};
@@ -27,9 +28,10 @@ use yuzu_resolve::{
     resolve_module, resolve_project, topo_sort_files,
 };
 use yuzu_syntax::parse;
-use yuzu_ty::{check_module, check_project};
+use yuzu_ty::{FuelBudget, check_module_with_comptime, check_project_with_comptime};
 
 pub use manifest::{LoadedManifest, Manifest, find_manifest_path, load_manifest};
+pub use yuzu_ty::FuelBudget as ComptimeBudget;
 
 /// Driver-level I/O or configuration error.
 #[derive(Debug, Error)]
@@ -85,6 +87,17 @@ pub fn compile_source(
     source: impl Into<String>,
     emit_js: bool,
 ) -> CompileResult {
+    compile_source_with_budget(name, source, emit_js, FuelBudget::default())
+}
+
+/// Compile a single in-memory `.yuzu` source with an explicit [`FuelBudget`].
+#[must_use]
+pub fn compile_source_with_budget(
+    name: impl Into<String>,
+    source: impl Into<String>,
+    emit_js: bool,
+    budget: FuelBudget,
+) -> CompileResult {
     let file_id = FileId::new(0);
     let file = SourceFile::new(file_id, name, source);
     let mut interner = Interner::new();
@@ -99,7 +112,8 @@ pub fn compile_source(
     let resolved = resolve_module(&lowered.hir, &mut interner);
     sink.extend(resolved.diagnostics.iter().cloned());
 
-    let checked = check_module(&lowered.hir, &resolved, &mut interner);
+    let mut comptime = DefaultComptimeEngine::new(budget);
+    let checked = check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut comptime);
     sink.extend(checked.diagnostics);
 
     let analysis_diags = analyze_module(&checked.tir, &checked.tys, &interner);
@@ -125,6 +139,15 @@ pub fn compile_source(
 pub fn compile_project_entry(
     entry_path: &Path,
     emit_js: bool,
+) -> Result<ProjectCompileResult, DriverError> {
+    compile_project_entry_with_budget(entry_path, emit_js, FuelBudget::default())
+}
+
+/// Check or compile an entry `.yuzu` project with an explicit [`FuelBudget`].
+pub fn compile_project_entry_with_budget(
+    entry_path: &Path,
+    emit_js: bool,
+    budget: FuelBudget,
 ) -> Result<ProjectCompileResult, DriverError> {
     let canonical_entry = canonicalize_best_effort(entry_path);
     let mut sink = DiagnosticSink::new();
@@ -249,7 +272,8 @@ pub fn compile_project_entry(
     let resolved = resolve_project(&hir_refs, &order, &import_map, &mut interner);
     sink.extend(resolved.diagnostics.iter().cloned());
 
-    let checked = check_project(&hir_refs, &resolved, &mut interner);
+    let mut comptime = DefaultComptimeEngine::new(budget);
+    let checked = check_project_with_comptime(&hir_refs, &resolved, &mut interner, &mut comptime);
     sink.extend(checked.diagnostics.iter().cloned());
 
     let analysis_diags = analyze_project(&checked, &interner);
@@ -296,7 +320,16 @@ pub fn build_file(
     input_path: &Path,
     out_dir: &Path,
 ) -> Result<(ProjectCompileResult, Option<PathBuf>), DriverError> {
-    let result = compile_project_entry(input_path, true)?;
+    build_file_with_budget(input_path, out_dir, FuelBudget::default())
+}
+
+/// Build a `.yuzu` file and all transitive local dependencies with an explicit [`FuelBudget`].
+pub fn build_file_with_budget(
+    input_path: &Path,
+    out_dir: &Path,
+    budget: FuelBudget,
+) -> Result<(ProjectCompileResult, Option<PathBuf>), DriverError> {
+    let result = compile_project_entry_with_budget(input_path, true, budget)?;
     if result.has_errors() || result.emitted.is_empty() {
         return Ok((result, None));
     }
@@ -309,6 +342,7 @@ pub fn build_file(
     let mut any_runtime = false;
     let mut any_core = false;
     let mut any_async = false;
+    let mut any_json = false;
     let mut entry_mjs = None;
 
     for (&fid, (rel_path, out)) in &result.emitted {
@@ -326,18 +360,19 @@ pub fn build_file(
         any_runtime |= out.needs_runtime;
         any_core |= out.needs_core;
         any_async |= out.needs_async;
+        any_json |= out.needs_json;
         if fid == result.entry_file {
             entry_mjs = Some(full_out);
         }
     }
 
-    if any_runtime || any_core || any_async {
+    if any_runtime || any_core || any_async || any_json {
         let std_dir = out_dir.join("_std");
         fs::create_dir_all(&std_dir).map_err(|source| DriverError::Io {
             path: std_dir.clone(),
             source,
         })?;
-        if any_runtime {
+        if any_runtime || any_json {
             let rt_path = std_dir.join("runtime.mjs");
             fs::write(&rt_path, yuzu_std::RUNTIME_MJS).map_err(|source| DriverError::Io {
                 path: rt_path,
@@ -355,6 +390,13 @@ pub fn build_file(
             let async_path = std_dir.join("async.mjs");
             fs::write(&async_path, yuzu_std::ASYNC_MJS).map_err(|source| DriverError::Io {
                 path: async_path,
+                source,
+            })?;
+        }
+        if any_json {
+            let json_path = std_dir.join("json_bridge.mjs");
+            fs::write(&json_path, yuzu_std::JSON_BRIDGE_MJS).map_err(|source| DriverError::Io {
+                path: json_path,
                 source,
             })?;
         }

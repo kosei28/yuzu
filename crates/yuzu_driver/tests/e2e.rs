@@ -1115,3 +1115,333 @@ console.log(JSON.stringify({{ rawEscaped, cbRes }}));
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn e2e_comptime_ctfe_reflection_and_json_roundtrip_execute_on_nodejs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:type" use Type;
+from "std:json" use Json;
+
+pub mod Port {
+  pub opaque type T = Int;
+
+  pub comptime fn lit(n: Int) -> T {
+    if n < 1 || n > 65535 {
+      Compile::error("Port out of range");
+    }
+    n
+  }
+
+  pub fn toInt(p: T) -> Int {
+    p
+  }
+}
+
+pub const HTTP_PORT: Port::T = Port::lit(8080);
+
+pub mod Tag {
+  pub opaque type T = String;
+
+  pub fn parseJson(v: Json::Value) -> T ! { Throw<[#BadTag]> } {
+    match v {
+      #Str(s) if String::len(s) > 0 => s,
+      _ => throw #BadTag,
+    }
+  }
+
+  pub fn toJson(t: T) -> Json::Value {
+    #Str(t)
+  }
+
+  pub fn toStr(t: T) -> String {
+    t
+  }
+}
+
+type Tree = [#Leaf(Int) | #Node({ left: Tree, right: Tree })];
+
+type Profile = {
+  tag: Tag::T,
+  scores: Array<Int>,
+  pair: (String, Bool),
+  note: Option<String>,
+  meta: Dict<String, Int>,
+  tree: Tree,
+};
+
+fn fieldNames<comptime T: type>() -> Array<String> {
+  comptime if Type::isRecord(T) {
+    let mut out: Array<String> = [];
+    comptime for f in Type::fields(T) {
+      let label = f.name;
+      out = out ++ [label];
+    }
+    out
+  } else {
+    Compile::error("expected record")
+  }
+}
+
+fn parseViaReflection<comptime T: type>(v: Json::Value) -> T {
+  comptime if Type::hasDecl(T, "parseJson") {
+    Type::callDecl(T, "parseJson", v)
+  } else {
+    Compile::error("missing parseJson")
+  }
+}
+
+pub fn main() -> {
+  port: Int,
+  fields: Array<String>,
+  tagViaRefl: String,
+  roundTripEq: Bool,
+  missingOptIsNone: Bool,
+  badTagCaught: Bool,
+  nonIntRejected: Bool,
+  jsonValRoundTrip: Bool,
+} {
+  let port = Port::toInt(HTTP_PORT);
+  let fields = fieldNames<Profile>();
+
+  let tagViaRefl = try {
+    let t = parseViaReflection<Tag::T>(#Str("alpha"));
+    Tag::toStr(t)
+  } catch _ {
+    #BadTag => "err",
+  };
+
+  let raw = "{\"tag\":\"yuzu\",\"scores\":[1,2,3],\"pair\":[\"ok\",true],\"meta\":{\"a\":10,\"b\":20},\"tree\":{\"type\":\"Node\",\"value\":{\"left\":{\"type\":\"Leaf\",\"value\":1},\"right\":{\"type\":\"Leaf\",\"value\":2}}}}";
+  let (roundTripEq, missingOptIsNone) = try {
+    let p = Json::decode<Profile>(raw);
+    let encoded = Json::encode<Profile>(p);
+    let p2 = Json::decode<Profile>(encoded);
+    let isNone = match p.note {
+      #None    => true,
+      #Some(_) => false,
+    };
+    let eq = (Tag::toStr(p.tag) == Tag::toStr(p2.tag))
+      && (p.scores == p2.scores)
+      && (p.pair == p2.pair)
+      && (p.note == p2.note)
+      && (p.meta == p2.meta)
+      && (p.tree == p2.tree);
+    (eq, isNone)
+  } catch _ {
+    _ => (false, false),
+  };
+
+  let badTagCaught = try {
+    let _ = Json::decode<Tag::T>("\"\"");
+    false
+  } catch _ {
+    #BadTag => true,
+    _       => false,
+  };
+
+  let nonIntRejected = try {
+    let _ = Json::decode<Int>("3.14");
+    false
+  } catch _ {
+    #TypeMismatch(_) => true,
+    _                => false,
+  };
+
+  let jsonValRoundTrip = try {
+    let jv = Json::decode<Json::Value>("[1,null,\"x\",true]");
+    let s = Json::encode<Json::Value>(jv);
+    s == "[1,null,\"x\",true]"
+  } catch _ {
+    _ => false,
+  };
+
+  {
+    port,
+    fields,
+    tagViaRefl,
+    roundTripEq,
+    missingOptIsNone,
+    badTagCaught,
+    nonIntRejected,
+    jsonValRoundTrip,
+  }
+}
+"#;
+    // Verify zero-cost comptime erasure: `HTTP_PORT = 8080` and `lit` is erased from emitted JS!
+    let compiled = yuzu_driver::compile_source("comptime_erasure.yuzu", src, true);
+    assert!(
+        !compiled.has_errors(),
+        "unexpected errors: {:?}",
+        compiled.diagnostics
+    );
+    let js = &compiled.emitted.as_ref().ok_or("missing js")?.code;
+    assert!(
+        js.contains("export const HTTP_PORT = 8080;"),
+        "Port::lit(8080) must be folded to literal 8080:\n{js}"
+    );
+    assert!(
+        !js.contains("function lit("),
+        "comptime fn `lit` must be erased from JS output:\n{js}"
+    );
+
+    let res = run_yuzu_e2e("m4_comptime_json", src)?;
+    assert_eq!(res["port"], 8080);
+    assert_eq!(
+        res["fields"],
+        serde_json::json!(["tag", "scores", "pair", "note", "meta", "tree"])
+    );
+    assert_eq!(res["tagViaRefl"], "alpha");
+    assert_eq!(res["roundTripEq"], true);
+    assert_eq!(res["missingOptIsNone"], true);
+    assert_eq!(res["badTagCaught"], true);
+    assert_eq!(res["nonIntRejected"], true);
+    assert_eq!(res["jsonValRoundTrip"], true);
+    Ok(())
+}
+
+#[test]
+fn e2e_spec_section_10_order_api_executes_on_nodejs() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../tests/projects/order_api/src/api/create_order.yuzu");
+    let out_dir = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_spec10_order_api", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+
+    let (res, mjs_path) = build_file(&entry, &out_dir)?;
+    assert!(
+        !res.has_errors(),
+        "unexpected compile errors in Spec §10 order_api: {:?}",
+        res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing create_order.mjs")?;
+
+    let runner = format!(
+        r#"
+import * as api from {};
+
+const saved = [];
+const metricEvents = [];
+let seq = 0;
+
+const ctx = {{
+  db: {{
+    async saveOrder(id, email, payment, note) {{
+      saved.push({{ id, email, payment, note }});
+    }},
+  }},
+  idGen: {{
+    nextUuid() {{
+      seq += 1;
+      return `uuid-${{seq}}`;
+    }},
+  }},
+  metrics: {{
+    async increment(name) {{
+      metricEvents.push(name);
+    }},
+  }},
+}};
+
+const port = api.serverPort();
+
+// 1. Valid credit_card order with note
+const r1 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "alice@yuzu.dev",
+  payment: {{ payment_method: "credit_card", type: "visa", last4: "4242" }},
+  note: "leave at door",
+}}));
+
+// 2. Valid bank_transfer order with omitted optional note
+const r2 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "bob@yuzu.dev",
+  payment: {{ payment_method: "bank_transfer", bank_code: "0001" }},
+}}));
+
+// 3. Invalid JSON syntax -> 400
+const r3 = await api.handlePostOrder(ctx, "{{not json");
+
+// 4. Invalid email (missing '@') -> 422 with addr
+const r4 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "bad-email",
+  payment: {{ payment_method: "bank_transfer", bank_code: "0001" }},
+}}));
+
+// 5. Invalid payment -> 422
+const r5 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "ok@yuzu.dev",
+  payment: {{ payment_method: "crypto" }},
+}}));
+
+// Allow detached metric tasks to flush microtasks
+await new Promise((r) => setTimeout(r, 20));
+
+console.log(JSON.stringify({{
+  port,
+  r1: {{ status: r1.status, body: JSON.parse(r1.body) }},
+  r2: {{ status: r2.status, body: JSON.parse(r2.body) }},
+  r3: {{ status: r3.status, body: JSON.parse(r3.body) }},
+  r4: {{ status: r4.status, body: JSON.parse(r4.body) }},
+  r5: {{ status: r5.status, body: JSON.parse(r5.body) }},
+  saved,
+  metricEvents,
+}}));
+"#,
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for Spec §10 order_api:\nstdout: {}\nstderr: {}\njs:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(&mjs_path).unwrap_or_default()
+    );
+
+    let val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(val["port"], 8080);
+    assert_eq!(val["r1"]["status"], 201);
+    assert_eq!(val["r1"]["body"]["orderId"], "uuid-1");
+    assert_eq!(val["r2"]["status"], 201);
+    assert_eq!(val["r2"]["body"]["orderId"], "uuid-2");
+    assert_eq!(val["r3"]["status"], 400);
+    assert_eq!(val["r3"]["body"]["error"], "malformed_json");
+    assert_eq!(val["r4"]["status"], 422);
+    assert_eq!(val["r4"]["body"]["error"], "invalid_email");
+    assert_eq!(val["r4"]["body"]["addr"], "bad-email");
+    assert_eq!(val["r5"]["status"], 422);
+    assert_eq!(val["r5"]["body"]["error"], "invalid_payment");
+    assert_eq!(val["saved"].as_array().map(Vec::len), Some(2));
+    assert_eq!(val["saved"][0]["email"], "alice@yuzu.dev");
+    assert_eq!(
+        val["saved"][0]["payment"],
+        serde_json::json!({ "type": "Card", "value": { "brand": "visa", "last4": "4242" } })
+    );
+    assert_eq!(
+        val["saved"][0]["note"],
+        serde_json::json!({ "type": "Some", "value": "leave at door" })
+    );
+    assert_eq!(
+        val["saved"][1]["payment"],
+        serde_json::json!({ "type": "Bank", "value": { "bankCode": "0001" } })
+    );
+    assert_eq!(
+        val["saved"][1]["note"],
+        serde_json::json!({ "type": "None" })
+    );
+    assert_eq!(
+        val["metricEvents"],
+        serde_json::json!(["order.created", "order.created"])
+    );
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}

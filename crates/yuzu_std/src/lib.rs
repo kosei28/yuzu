@@ -19,6 +19,9 @@ pub const CORE_MJS: &str = include_str!("../../../std/runtime/core.mjs");
 /// Async runtime helpers (`Async::all`).
 pub const ASYNC_MJS: &str = include_str!("../../../std/runtime/async.mjs");
 
+/// JSON RFC 8259 bridge helpers (`Json::getStr`, `$yuzu_Json_parseRaw`, `$yuzu_Json_stringifyRaw`).
+pub const JSON_BRIDGE_MJS: &str = include_str!("../../../std/runtime/json_bridge.mjs");
+
 /// Standard library module identifiers importable via `from "std:<name>" use ...`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StdModule {
@@ -43,11 +46,13 @@ impl StdModule {
     }
 }
 
-/// Built-in standard library nominal types (beyond `std:prelude` primitives).
+/// Built-in standard library nominal/recursive types (beyond `std:prelude` primitives).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StdBuiltinType {
     /// `std:ffi::Unknown` — opaque external JS value.
     Unknown,
+    /// `std:json::Value` — recursive JSON AST variant type.
+    JsonValue,
 }
 
 impl StdBuiltinType {
@@ -55,6 +60,7 @@ impl StdBuiltinType {
     pub fn lookup(module: StdModule, name: &str) -> Option<Self> {
         match (module, name) {
             (StdModule::Ffi, "Unknown") => Some(Self::Unknown),
+            (StdModule::Json, "Value") => Some(Self::JsonValue),
             _ => None,
         }
     }
@@ -63,6 +69,7 @@ impl StdBuiltinType {
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Unknown => "Unknown",
+            Self::JsonValue => "Json::Value",
         }
     }
 }
@@ -72,9 +79,10 @@ impl StdBuiltinType {
 pub enum StdRuntimeFile {
     Core,
     Async,
+    Json,
 }
 
-/// Built-in standard library functions backed by `_std/*.mjs`.
+/// Built-in standard library functions (runtime `_std/*.mjs` or compile-time `std:type`/`Compile`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StdBuiltinFn {
     IntDiv,
@@ -87,6 +95,31 @@ pub enum StdBuiltinFn {
     DictGet,
     DictSet,
     AsyncAll,
+    // Compile-time error reporting (prelude)
+    CompileError,
+    // `std:type` compile-time reflection builtins
+    TypeIsRecord,
+    TypeFields,
+    TypeIsVariant,
+    TypeVariants,
+    TypeIsOpaque,
+    TypeIsOption,
+    TypeInner,
+    TypeIsArray,
+    TypeIsTuple,
+    TypeIsDict,
+    TypeIsPrimitive,
+    TypeHasDecl,
+    TypeCallDecl,
+    // `std:json` public & runtime bridge functions
+    JsonDecode,
+    JsonEncode,
+    JsonGetStr,
+    JsonParseRaw,
+    JsonStringifyRaw,
+    JsonIsSafeInt,
+    JsonDictEntries,
+    JsonDictFromEntries,
 }
 
 impl StdBuiltinFn {
@@ -103,6 +136,7 @@ impl StdBuiltinFn {
             ("Dict", "empty") => Self::DictEmpty,
             ("Dict", "get") => Self::DictGet,
             ("Dict", "set") => Self::DictSet,
+            ("Compile", "error") => Self::CompileError,
             _ => return None,
         })
     }
@@ -110,10 +144,50 @@ impl StdBuiltinFn {
     /// Look up a member function inside an explicitly imported `std:*` module.
     #[must_use]
     pub fn lookup_in_std(module: StdModule, member: &str) -> Option<Self> {
-        match (module, member) {
-            (StdModule::Async, "all") => Some(Self::AsyncAll),
-            _ => None,
-        }
+        Some(match (module, member) {
+            (StdModule::Async, "all") => Self::AsyncAll,
+            (StdModule::Json, "decode") => Self::JsonDecode,
+            (StdModule::Json, "encode") => Self::JsonEncode,
+            (StdModule::Json, "getStr") => Self::JsonGetStr,
+            (StdModule::Type, "isRecord") => Self::TypeIsRecord,
+            (StdModule::Type, "fields") => Self::TypeFields,
+            (StdModule::Type, "isVariant") => Self::TypeIsVariant,
+            (StdModule::Type, "variants") => Self::TypeVariants,
+            (StdModule::Type, "isOpaque") => Self::TypeIsOpaque,
+            (StdModule::Type, "isOption") => Self::TypeIsOption,
+            (StdModule::Type, "inner") => Self::TypeInner,
+            (StdModule::Type, "isArray") => Self::TypeIsArray,
+            (StdModule::Type, "isTuple") => Self::TypeIsTuple,
+            (StdModule::Type, "isDict") => Self::TypeIsDict,
+            (StdModule::Type, "isPrimitive") => Self::TypeIsPrimitive,
+            (StdModule::Type, "hasDecl") => Self::TypeHasDecl,
+            (StdModule::Type, "callDecl") => Self::TypeCallDecl,
+            _ => return None,
+        })
+    }
+
+    /// Returns `true` if this builtin is a compile-time-only intrinsic (never emitted to JS).
+    #[must_use]
+    pub const fn is_comptime_only(self) -> bool {
+        matches!(
+            self,
+            Self::CompileError
+                | Self::TypeIsRecord
+                | Self::TypeFields
+                | Self::TypeIsVariant
+                | Self::TypeVariants
+                | Self::TypeIsOpaque
+                | Self::TypeIsOption
+                | Self::TypeInner
+                | Self::TypeIsArray
+                | Self::TypeIsTuple
+                | Self::TypeIsDict
+                | Self::TypeIsPrimitive
+                | Self::TypeHasDecl
+                | Self::TypeCallDecl
+                | Self::JsonDecode
+                | Self::JsonEncode
+        )
     }
 
     /// Which `_std/*.mjs` module file backs this function.
@@ -121,11 +195,17 @@ impl StdBuiltinFn {
     pub const fn runtime_file(self) -> StdRuntimeFile {
         match self {
             Self::AsyncAll => StdRuntimeFile::Async,
+            Self::JsonGetStr
+            | Self::JsonParseRaw
+            | Self::JsonStringifyRaw
+            | Self::JsonIsSafeInt
+            | Self::JsonDictEntries
+            | Self::JsonDictFromEntries => StdRuntimeFile::Json,
             _ => StdRuntimeFile::Core,
         }
     }
 
-    /// Exported symbol name inside `_std/core.mjs` or `_std/async.mjs`.
+    /// Exported symbol name inside `_std/core.mjs`, `_std/async.mjs`, or `_std/json_bridge.mjs`.
     #[must_use]
     pub const fn js_export_name(self) -> &'static str {
         match self {
@@ -139,6 +219,13 @@ impl StdBuiltinFn {
             Self::DictGet => "$yuzu_Dict_get",
             Self::DictSet => "$yuzu_Dict_set",
             Self::AsyncAll => "$yuzu_Async_all",
+            Self::JsonGetStr => "$yuzu_Json_getStr",
+            Self::JsonParseRaw => "$yuzu_Json_parseRaw",
+            Self::JsonStringifyRaw => "$yuzu_Json_stringifyRaw",
+            Self::JsonIsSafeInt => "$yuzu_Json_isSafeInt",
+            Self::JsonDictEntries => "$yuzu_Json_dictEntries",
+            Self::JsonDictFromEntries => "$yuzu_Json_dictFromEntries",
+            _ => "$yuzu_comptime_only",
         }
     }
 }
