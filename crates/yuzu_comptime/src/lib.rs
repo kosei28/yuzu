@@ -85,7 +85,17 @@ impl ComptimeEngine for DefaultComptimeEngine {
     ) -> Option<ComptimeValue> {
         let mut local_env = env.clone();
         match self.eval_expr_inner(host, file, expr_id, &mut local_env, call_span) {
-            EvalFlow::Value(v) | EvalFlow::Return(v) => Some(v),
+            EvalFlow::Value(v) => Some(v),
+            EvalFlow::Return(_) => {
+                host.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0503,
+                        "unexpected `return` in compile-time expression",
+                    )
+                    .with_primary_label(call_span, "invalid comptime control flow"),
+                );
+                None
+            }
             EvalFlow::Break | EvalFlow::Continue => {
                 host.diagnostics.push(
                     Diagnostic::error(
@@ -384,9 +394,19 @@ impl DefaultComptimeEngine {
                             self.eval_expr_inner(host, dinfo.file, val_expr, &mut c_env, call_span);
                         self.eval_in_progress_consts.pop();
                         match res_flow {
-                            EvalFlow::Value(v) | EvalFlow::Return(v) => {
+                            EvalFlow::Value(v) => {
                                 self.const_cache.insert(def_id, v.clone());
                                 EvalFlow::Value(v)
+                            }
+                            EvalFlow::Return(_) => {
+                                host.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0503,
+                                        "unexpected `return` in `const` initializer",
+                                    )
+                                    .with_primary_label(span, "invalid comptime control flow"),
+                                );
+                                EvalFlow::Error
                             }
                             other => other,
                         }
