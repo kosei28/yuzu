@@ -4,8 +4,9 @@ use yuzu_analysis::{AccessPath, DecisionTree, build_decision_tree};
 use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index_set};
 use yuzu_hir::{Literal, Visibility};
 use yuzu_ty::{
-    DefId, EffectAbi, ResolvedBinOp, ResolvedUnaryOp, ScopeOwner, StdRuntimeFile, TirExpr,
-    TirExprKind, TirExternBlock, TirFn, TirItem, TirMatchArm, TirModule, TirPat, TirStmt,
+    DefId, EffectAbi, FnParamAdapt, FnReturnAdapt, ResolvedBinOp, ResolvedUnaryOp, ScopeOwner,
+    StdRuntimeFile, TirExpr, TirExprKind, TirExternBlock, TirFn, TirItem, TirMatchArm, TirModule,
+    TirPat, TirStmt,
 };
 
 use crate::ast::*;
@@ -450,16 +451,45 @@ impl Emitter<'_> {
             } else {
                 raw_call
             };
-            let throw_js_err = JsStmt::Throw(JsExpr::Object(vec![
-                JsObjProp::KeyValue("$yuzuThrow".to_owned(), JsExpr::Bool(true)),
-                JsObjProp::KeyValue("type".to_owned(), JsExpr::String("JsError".to_owned())),
-                JsObjProp::KeyValue("value".to_owned(), JsExpr::Ident("$e".to_owned())),
-            ]));
-            let body = vec![JsStmt::TryCatch {
-                try_body: vec![JsStmt::Return(Some(ret_expr))],
-                catch_param: "$e".to_owned(),
-                catch_body: vec![throw_js_err],
-            }];
+            let body = if ef.wraps_js_error {
+                self.runtime_imports.insert("$yuzuThrow".to_owned());
+                let is_yuzu_throw = JsExpr::Binary {
+                    op: "&&",
+                    lhs: Box::new(JsExpr::Ident("$e".to_owned())),
+                    rhs: Box::new(JsExpr::Binary {
+                        op: "===",
+                        lhs: Box::new(JsExpr::Member {
+                            object: Box::new(JsExpr::Ident("$e".to_owned())),
+                            property: "$yuzuThrow".to_owned(),
+                        }),
+                        rhs: Box::new(JsExpr::Bool(true)),
+                    }),
+                };
+                let throw_js_err = JsStmt::Throw(JsExpr::Call {
+                    callee: Box::new(JsExpr::Ident("$yuzuThrow".to_owned())),
+                    args: vec![JsExpr::Object(vec![
+                        JsObjProp::KeyValue(
+                            "type".to_owned(),
+                            JsExpr::String("JsError".to_owned()),
+                        ),
+                        JsObjProp::KeyValue("value".to_owned(), JsExpr::Ident("$e".to_owned())),
+                    ])],
+                });
+                vec![JsStmt::TryCatch {
+                    try_body: vec![JsStmt::Return(Some(ret_expr))],
+                    catch_param: "$e".to_owned(),
+                    catch_body: vec![
+                        JsStmt::If {
+                            cond: is_yuzu_throw,
+                            then_body: vec![JsStmt::Throw(JsExpr::Ident("$e".to_owned()))],
+                            else_body: None,
+                        },
+                        throw_js_err,
+                    ],
+                }]
+            } else {
+                vec![JsStmt::Return(Some(ret_expr))]
+            };
 
             let direct_export =
                 is_root && ef.visibility == Visibility::Public && raw_name == fn_name;
@@ -722,19 +752,47 @@ impl Emitter<'_> {
     }
 
     fn lower_throw_payload(&mut self, inner: &TirExpr, out: &mut Vec<JsStmt>) -> JsExpr {
+        self.runtime_imports.insert("$yuzuThrow".to_owned());
         let val = self.lower_expr_to_value(inner, out);
-        match val {
-            JsExpr::Object(mut props) => {
-                props.insert(
-                    0,
-                    JsObjProp::KeyValue("$yuzuThrow".to_owned(), JsExpr::Bool(true)),
-                );
-                JsExpr::Object(props)
-            }
-            other => JsExpr::Object(vec![
-                JsObjProp::KeyValue("$yuzuThrow".to_owned(), JsExpr::Bool(true)),
-                JsObjProp::Spread(other),
-            ]),
+        JsExpr::Call {
+            callee: Box::new(JsExpr::Ident("$yuzuThrow".to_owned())),
+            args: vec![val],
+        }
+    }
+
+    fn build_simple_abi_wrapper(
+        inner: JsExpr,
+        outer_abi: EffectAbi,
+        inner_abi: EffectAbi,
+        param_count: usize,
+        prefix: &str,
+    ) -> JsExpr {
+        let mut params =
+            Vec::with_capacity(param_count + usize::from(outer_abi == EffectAbi::WithCtx));
+        if outer_abi == EffectAbi::WithCtx {
+            params.push("$ctx".to_owned());
+        }
+        let mut args =
+            Vec::with_capacity(param_count + usize::from(inner_abi == EffectAbi::WithCtx));
+        if inner_abi == EffectAbi::WithCtx {
+            args.push(if outer_abi == EffectAbi::WithCtx {
+                JsExpr::Ident("$ctx".to_owned())
+            } else {
+                JsExpr::Undefined
+            });
+        }
+        for i in 0..param_count {
+            let p = format!("{prefix}{i}");
+            params.push(p.clone());
+            args.push(JsExpr::Ident(p));
+        }
+        JsExpr::Arrow {
+            is_async: false,
+            params,
+            body: vec![JsStmt::Return(Some(JsExpr::Call {
+                callee: Box::new(inner),
+                args,
+            }))],
         }
     }
 
@@ -957,7 +1015,13 @@ impl Emitter<'_> {
                 let inner_js = self.lower_expr_to_value(inner, stmts);
                 JsExpr::Await(Box::new(inner_js))
             }
-            TirExprKind::EffectAdapt { inner, param_count } => {
+            TirExprKind::EffectAdapt {
+                inner,
+                outer_abi,
+                inner_abi,
+                param_adapts,
+                ret_adapt,
+            } => {
                 let inner_js = self.lower_expr_to_value(inner, stmts);
                 let callee = match inner_js {
                     JsExpr::Ident(_) | JsExpr::Member { .. } => inner_js,
@@ -972,21 +1036,75 @@ impl Emitter<'_> {
                         JsExpr::Ident(tmp)
                     }
                 };
-                let mut params = Vec::with_capacity(*param_count + 1);
-                params.push("$ctx".to_owned());
-                let mut forward_args = Vec::with_capacity(*param_count);
-                for i in 0..*param_count {
+                let mut params = Vec::with_capacity(
+                    param_adapts.len() + usize::from(*outer_abi == EffectAbi::WithCtx),
+                );
+                if *outer_abi == EffectAbi::WithCtx {
+                    params.push("$ctx".to_owned());
+                }
+                let mut forward_args = Vec::with_capacity(
+                    param_adapts.len() + usize::from(*inner_abi == EffectAbi::WithCtx),
+                );
+                if *inner_abi == EffectAbi::WithCtx {
+                    forward_args.push(if *outer_abi == EffectAbi::WithCtx {
+                        JsExpr::Ident("$ctx".to_owned())
+                    } else {
+                        JsExpr::Undefined
+                    });
+                }
+                for (i, pa) in param_adapts.iter().enumerate() {
                     let p = format!("$a{i}");
                     params.push(p.clone());
-                    forward_args.push(JsExpr::Ident(p));
+                    let arg_expr = match pa {
+                        FnParamAdapt::Pass => JsExpr::Ident(p),
+                        FnParamAdapt::AdaptFn {
+                            outer_abi: caller_passes,
+                            inner_abi: callee_expects,
+                            param_count,
+                        } => Self::build_simple_abi_wrapper(
+                            JsExpr::Ident(p),
+                            *callee_expects,
+                            *caller_passes,
+                            *param_count,
+                            "$b",
+                        ),
+                    };
+                    forward_args.push(arg_expr);
                 }
+                let call = JsExpr::Call {
+                    callee: Box::new(callee),
+                    args: forward_args,
+                };
+                let body = if let Some(FnReturnAdapt {
+                    outer_abi: ret_out,
+                    inner_abi: ret_in,
+                    param_count,
+                }) = ret_adapt.as_deref()
+                {
+                    let res_tmp = self.hygiene.fresh_temp();
+                    let wrapped = Self::build_simple_abi_wrapper(
+                        JsExpr::Ident(res_tmp.clone()),
+                        *ret_out,
+                        *ret_in,
+                        *param_count,
+                        "$r",
+                    );
+                    vec![
+                        JsStmt::VarDecl {
+                            is_export: false,
+                            is_const: true,
+                            pat: JsPat::Ident(res_tmp),
+                            init: Some(call),
+                        },
+                        JsStmt::Return(Some(wrapped)),
+                    ]
+                } else {
+                    vec![JsStmt::Return(Some(call))]
+                };
                 JsExpr::Arrow {
                     is_async: false,
                     params,
-                    body: vec![JsStmt::Return(Some(JsExpr::Call {
-                        callee: Box::new(callee),
-                        args: forward_args,
-                    }))],
+                    body,
                 }
             }
             TirExprKind::Throw(inner) => {

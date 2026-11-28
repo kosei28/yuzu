@@ -1,0 +1,83 @@
+// mode: check-fail
+
+// 1. Contravariant function parameter check: pure-callback HOF cannot accept effectful-callback type
+fn runPure(cb: (Int) -> Int) -> Int {
+  cb(1)
+}
+
+pub fn badContravariant() -> Int {
+  let hof: ((Int) -> Int ! { Ask<{ db: Int }>, Throw<[#Boom]> }) -> Int = runPure; //~ ERROR E0401
+  hof((x) => {
+    let { db } = perform Ask();
+    if x > 0 { throw #Boom; }
+    db + x
+  })
+}
+
+// 2. Existing compound container cannot coerce Pure fn to WithCtx fn in place
+fn pureFn(x: Int) -> Int {
+  x + 1
+}
+
+fn callRec(r: { f: (Int) -> Int ! { Ask<{ k: Int }> } }) -> Int ! { Ask<{ k: Int }> } {
+  r.f(10)
+}
+
+pub fn badContainerAbi() -> Int {
+  let r = { f: pureFn };
+  provide { k: 5 } {
+    callRec(r) //~ ERROR E0401
+  }
+}
+
+// 3. Open Throw<[..V]> and Ask<{ ..R }> rows cannot escape into pure functions
+fn hideThrow<..V>(f: () -> Int ! { Throw<[..V]> }) -> Int {
+  let p: () -> Int = f; //~ ERROR E0402
+  p()
+}
+
+fn callOpenAsk<..R>(f: () -> Int ! { Ask<{ ..R }> }) -> Int {
+  f() //~ ERROR E0401
+}
+
+// 4. Unconstrained Task<T, E>, inferred await/throw closures, detach ..E, and const Ask
+async fn fail() -> Int ! { Throw<[#Boom]> } {
+  throw #Boom;
+}
+
+async fn awaitAny<T, E>(t: Task<T, E>) -> T {
+  await t //~ ERROR E0402
+}
+
+pub async fn badInferredAwait() -> Int {
+  let f = async (t) => await t;
+  await f(fail()) //~ ERROR E0402
+}
+
+pub fn badInferredThrow() -> Int {
+  let thrower = (e) => { throw e; 0 };
+  thrower(#Boom) //~ ERROR E0402
+}
+
+fn spawnPoly<..E>(f: () -> Unit ! { ..E }) -> Unit ! { ..E } {
+  detach {
+    f(); //~ ERROR E0421
+  };
+}
+
+const BAD_CONST: Int = {
+  let { a } = perform Ask(); //~ ERROR E0401
+  a
+};
+
+// 5. Escaping `perform Ask()` record cannot inject new fields after provide / closure exit
+pub fn sneakyProvide() -> Int {
+  let ctx = provide { a: 1 } { perform Ask() };
+  ctx.secret //~ ERROR E0310
+}
+
+pub fn sneakyClosure() -> Int {
+  let f = () => perform Ask();
+  let ctx = f();
+  ctx.secret //~ ERROR E0310
+}

@@ -58,6 +58,8 @@ pub struct TirExternFn {
     pub is_async: bool,
     pub abi: EffectAbi,
     pub param_count: usize,
+    /// `true` iff `#JsError` is declared in this `extern fn`'s `Throw` row.
+    pub wraps_js_error: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -206,10 +208,14 @@ pub enum TirExprKind {
     },
     Throw(Box<TirExpr>),
     Await(Box<TirExpr>),
-    /// Adapter wrapping a `Pure` function value for a `WithCtx` (`..E`) parameter (ADR-0005).
+    /// General Effect ABI adapter between `Pure` and `WithCtx` calling conventions (ADR-0005),
+    /// including higher-order callback parameters and returned function values.
     EffectAdapt {
         inner: Box<TirExpr>,
-        param_count: usize,
+        outer_abi: EffectAbi,
+        inner_abi: EffectAbi,
+        param_adapts: Vec<FnParamAdapt>,
+        ret_adapt: Option<Box<FnReturnAdapt>>,
     },
     Closure {
         is_async: bool,
@@ -218,6 +224,27 @@ pub enum TirExprKind {
         body: Box<TirExpr>,
     },
     Error,
+}
+
+/// Per-parameter ABI adaptation performed inside [`TirExprKind::EffectAdapt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FnParamAdapt {
+    /// Forward argument unchanged.
+    Pass,
+    /// Adapt a function argument from `outer_abi` to `inner_abi`.
+    AdaptFn {
+        outer_abi: EffectAbi,
+        inner_abi: EffectAbi,
+        param_count: usize,
+    },
+}
+
+/// Return-value ABI adaptation performed inside [`TirExprKind::EffectAdapt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnReturnAdapt {
+    pub outer_abi: EffectAbi,
+    pub inner_abi: EffectAbi,
+    pub param_count: usize,
 }
 
 #[derive(Clone, Debug)]

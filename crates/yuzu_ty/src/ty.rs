@@ -98,6 +98,12 @@ pub enum GenericArg {
     RowTail(RowTail),
 }
 
+/// Canonical record row fields + tail used inside [`CanonTy`].
+pub type CanonRecordRow = (Vec<(Symbol, CanonTy)>, RowTail);
+
+/// Canonical variant row cases + tail used inside [`CanonTy`].
+pub type CanonVariantRow = (Vec<(Symbol, Option<CanonTy>)>, RowTail);
+
 /// Depth-bounded structural canonical key for coinductive recursion checks on generic aliases/opaques.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CanonTy {
@@ -114,7 +120,14 @@ pub enum CanonTy {
     Task(Box<CanonTy>, Box<CanonTy>),
     Record(Vec<(Symbol, CanonTy)>, RowTail),
     Variant(Vec<(Symbol, Option<CanonTy>)>, RowTail),
-    Fn(bool, Vec<CanonTy>, Box<CanonTy>),
+    Fn(
+        bool,
+        Vec<CanonTy>,
+        Box<CanonTy>,
+        Option<CanonRecordRow>,
+        Option<CanonVariantRow>,
+        EffectTail,
+    ),
     Opaque(DefId, Vec<CanonArg>),
     Extern(DefId, Vec<CanonArg>),
     Alias(DefId, Vec<CanonArg>),
@@ -639,15 +652,38 @@ impl TyInterner {
                 is_async,
                 params,
                 ret,
-                ..
-            } => CanonTy::Fn(
-                *is_async,
-                params
-                    .iter()
-                    .map(|&p| self.canonical_key(p, next))
-                    .collect(),
-                Box::new(self.canonical_key(*ret, next)),
-            ),
+                effects,
+            } => {
+                let ask_canon = effects.ask.as_ref().map(|r| {
+                    let mut fs: Vec<(Symbol, CanonTy)> = r
+                        .fields
+                        .iter()
+                        .map(|(&k, &v)| (k, self.canonical_key(v, next)))
+                        .collect();
+                    fs.sort_by_key(|(k, _)| *k);
+                    (fs, r.tail)
+                });
+                let throw_canon = effects.throw.as_ref().map(|v| {
+                    let mut cs: Vec<(Symbol, Option<CanonTy>)> = v
+                        .cases
+                        .iter()
+                        .map(|(&k, &p)| (k, p.map(|t| self.canonical_key(t, next))))
+                        .collect();
+                    cs.sort_by_key(|(k, _)| *k);
+                    (cs, v.tail)
+                });
+                CanonTy::Fn(
+                    *is_async,
+                    params
+                        .iter()
+                        .map(|&p| self.canonical_key(p, next))
+                        .collect(),
+                    Box::new(self.canonical_key(*ret, next)),
+                    ask_canon,
+                    throw_canon,
+                    effects.tail,
+                )
+            }
             TyKind::Opaque { def_id, args } => {
                 CanonTy::Opaque(*def_id, self.canonical_args(args, next))
             }

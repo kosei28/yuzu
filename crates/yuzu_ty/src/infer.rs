@@ -26,6 +26,14 @@ pub struct CheckOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Runtime Effect ABI signature of a function value (for ADR-0005 adaptation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FnRuntimeAbi {
+    abi: EffectAbi,
+    param_abis: Vec<Option<(EffectAbi, usize)>>,
+    ret_abi: Option<(EffectAbi, usize)>,
+}
+
 #[derive(Clone, Debug)]
 struct FnScheme {
     ty: TyId,
@@ -33,8 +41,7 @@ struct FnScheme {
     param_lacks: FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
     row_kinds: FxIndexMap<TypeParamId, RowKind>,
     effect_params: FxIndexSet<TypeParamId>,
-    abi: EffectAbi,
-    param_abis: Vec<Option<EffectAbi>>,
+    runtime_abi: FnRuntimeAbi,
 }
 
 /// Ambient effect & async context tracked per function / closure / `provide` / `try` / `detach` scope.
@@ -42,12 +49,18 @@ struct FnScheme {
 struct AmbientEffects {
     /// Required `Ask` record fields accumulated in the current scope.
     ask_fields: FxIndexMap<Symbol, (TyId, Span)>,
+    /// Open polymorphic `Ask` record tails required in this scope (`Ask<{ ..R }>`).
+    ask_open_tails: Vec<(RowTail, Span)>,
     /// Open record row inference variables created by `perform Ask()` in this scope.
     ask_capture_vars: Vec<(RowVarId, Span)>,
     /// Raised `Throw` variant tags accumulated in the current scope.
     throw_cases: FxIndexMap<Symbol, (Option<TyId>, Span)>,
     /// Open polymorphic variant tails thrown in this scope (e.g. rethrowing `[..Rest]`).
     throw_open_tails: Vec<(RowTail, Span)>,
+    /// Open variant row inference variables created by `throw` / `await` on inferred types.
+    throw_capture_vars: Vec<(RowVarId, Span)>,
+    /// Unconstrained generic error type parameters propagated via `await Task<T, E>`.
+    throw_ty_params: Vec<(TypeParamId, Span)>,
     /// Abstract effect row tails (`..E` / `..?e`) propagated from called functions.
     poly_tails: Vec<(EffectTail, Span)>,
     /// Whether `await` is allowed in this scope (`async fn`, `async` closure, `detach`).
@@ -60,9 +73,12 @@ impl AmbientEffects {
     fn new(is_async_ctx: bool, has_runtime_ctx: bool) -> Self {
         Self {
             ask_fields: fx_index_map(),
+            ask_open_tails: Vec::new(),
             ask_capture_vars: Vec::new(),
             throw_cases: fx_index_map(),
             throw_open_tails: Vec::new(),
+            throw_capture_vars: Vec::new(),
+            throw_ty_params: Vec::new(),
             poly_tails: Vec::new(),
             is_async_ctx,
             has_runtime_ctx,
@@ -134,6 +150,7 @@ pub fn check_project(
             unguarded_bad: fx_index_set(),
             resolving_aliases: fx_index_set(),
             local_tys: fx_index_map(),
+            local_fn_abis: fx_index_map(),
             transparent_scopes: fx_index_set(),
             current_param_lacks: fx_index_map(),
             current_ret_ty: None,
@@ -215,6 +232,8 @@ struct Checker<'a> {
     unguarded_bad: FxIndexSet<DefId>,
     resolving_aliases: FxIndexSet<DefId>,
     local_tys: FxIndexMap<LocalId, TyId>,
+    /// Runtime Effect ABI preserved for local variables bound to effect-polymorphic function values.
+    local_fn_abis: FxIndexMap<LocalId, FnRuntimeAbi>,
     transparent_scopes: FxIndexSet<ScopeOwner>,
     current_param_lacks: FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
     current_ret_ty: Option<TyId>,
@@ -515,7 +534,7 @@ impl Checker<'_> {
                             span,
                         );
                         let abi = effects.abi();
-                        let param_abis = self.extract_param_abis(&params);
+                        let runtime_abi = self.build_runtime_abi(abi, &params, ret);
                         let fn_ty = self.state.tys.alloc(TyKind::Fn {
                             is_async: f.kind == FnKind::Async,
                             params,
@@ -547,8 +566,7 @@ impl Checker<'_> {
                                 param_lacks,
                                 row_kinds,
                                 effect_params,
-                                abi,
-                                param_abis,
+                                runtime_abi,
                             },
                         );
                     }
@@ -574,7 +592,7 @@ impl Checker<'_> {
                                 span,
                             );
                             let abi = effects.abi();
-                            let param_abis = self.extract_param_abis(&params);
+                            let runtime_abi = self.build_runtime_abi(abi, &params, ret);
                             let fn_ty = self.state.tys.alloc(TyKind::Fn {
                                 is_async: ef.is_async,
                                 params,
@@ -606,8 +624,7 @@ impl Checker<'_> {
                                     param_lacks,
                                     row_kinds,
                                     effect_params,
-                                    abi,
-                                    param_abis,
+                                    runtime_abi,
                                 },
                             );
                         }
@@ -618,17 +635,35 @@ impl Checker<'_> {
         }
     }
 
-    fn extract_param_abis(&mut self, params: &[TyId]) -> Vec<Option<EffectAbi>> {
-        params
+    fn build_runtime_abi(&mut self, abi: EffectAbi, params: &[TyId], ret: TyId) -> FnRuntimeAbi {
+        let param_abis = params
             .iter()
             .map(|&p| {
                 let head = self.expand_head(p);
                 match self.state.tys.get(head) {
-                    TyKind::Fn { effects, .. } => Some(effects.abi()),
+                    TyKind::Fn {
+                        params: fp,
+                        effects,
+                        ..
+                    } => Some((self.unify.normalize_effect_row(effects).abi(), fp.len())),
                     _ => None,
                 }
             })
-            .collect()
+            .collect();
+        let ret_head = self.expand_head(ret);
+        let ret_abi = match self.state.tys.get(ret_head) {
+            TyKind::Fn {
+                params: rp,
+                effects,
+                ..
+            } => Some((self.unify.normalize_effect_row(effects).abi(), rp.len())),
+            _ => None,
+        };
+        FnRuntimeAbi {
+            abi,
+            param_abis,
+            ret_abi,
+        }
     }
 
     fn lower_effects(
@@ -1494,13 +1529,27 @@ impl Checker<'_> {
                 }
                 ItemKind::Const(c) => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
+                        let const_span = self.hir.source_map.item_span(item_id);
                         let ty = self
                             .state
                             .def_tys
                             .get(&def_id)
                             .copied()
                             .unwrap_or(self.state.tys.error);
+                        let prev_ambient =
+                            std::mem::replace(&mut self.ambient, AmbientEffects::new(false, false));
                         let mut value = self.check_expr(c.value, ty);
+                        let _ = self.flush_ask_captures(true);
+                        self.flush_throw_captures(true);
+                        let const_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
+                        let cname = self.interner.resolve(c.name).to_owned();
+                        self.verify_fn_effects(
+                            &const_ambient,
+                            &EffectRow::pure(),
+                            &cname,
+                            const_span,
+                            false,
+                        );
                         self.normalize_tir_expr(&mut value);
                         out.push(TirItem::Const(TirConst {
                             def_id,
@@ -1534,11 +1583,14 @@ impl Checker<'_> {
                             .state
                             .fn_schemes
                             .get(&def_id)
-                            .map_or_else(|| decl_effects.abi(), |s| s.abi);
+                            .map_or_else(|| decl_effects.abi(), |s| s.runtime_abi.abi);
                         let mut params = Vec::new();
                         for (idx, (p, &pty)) in f.params.iter().zip(&param_tys).enumerate() {
                             if let Some(&lid) = self.rf.param_locals.get(&(item_id, idx)) {
                                 self.local_tys.insert(lid, pty);
+                                if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
+                                    self.local_fn_abis.insert(lid, p_rabi);
+                                }
                                 params.push((lid, p.name, pty));
                             }
                         }
@@ -1557,7 +1609,8 @@ impl Checker<'_> {
                             AmbientEffects::new(f.kind == FnKind::Async, abi == EffectAbi::WithCtx),
                         );
                         let mut body = self.check_expr(f.body, ret_ty);
-                        self.flush_ask_captures();
+                        let _ = self.flush_ask_captures(true);
+                        self.flush_throw_captures(true);
                         let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
                         let fn_name = self.interner.resolve(f.name).to_owned();
                         self.verify_fn_effects(&fn_ambient, &decl_effects, &fn_name, fn_span, true);
@@ -1579,6 +1632,7 @@ impl Checker<'_> {
                     }
                 }
                 ItemKind::ExternBlock(eb) => {
+                    let js_err_sym = self.interner.intern("JsError");
                     let mut fns = Vec::with_capacity(eb.fns.len());
                     for (idx, ef) in eb.fns.iter().enumerate() {
                         if let Some(&def_id) = self.rf.extern_fn_defs.get(&(item_id, idx)) {
@@ -1586,7 +1640,21 @@ impl Checker<'_> {
                                 .state
                                 .fn_schemes
                                 .get(&def_id)
-                                .map_or(EffectAbi::Pure, |s| s.abi);
+                                .map_or(EffectAbi::Pure, |s| s.runtime_abi.abi);
+                            let wraps_js_error =
+                                self.state.def_tys.get(&def_id).copied().is_some_and(|fty| {
+                                    match self.state.tys.get(fty) {
+                                        TyKind::Fn { effects, .. } => {
+                                            let norm = self.unify.normalize_effect_row(effects);
+                                            norm.throw.as_ref().is_some_and(|v| {
+                                                let flat = self.unify.normalize_variant_row(v);
+                                                flat.cases.contains_key(&js_err_sym)
+                                                    || matches!(flat.tail, RowTail::Param(_))
+                                            })
+                                        }
+                                        _ => false,
+                                    }
+                                });
                             fns.push(TirExternFn {
                                 def_id,
                                 name: ef.name,
@@ -1594,6 +1662,7 @@ impl Checker<'_> {
                                 is_async: ef.is_async,
                                 abi,
                                 param_count: ef.params.len(),
+                                wraps_js_error,
                             });
                         }
                     }
@@ -1608,14 +1677,50 @@ impl Checker<'_> {
         out
     }
 
-    fn flush_ask_captures(&mut self) {
+    fn flush_ask_captures(&mut self, close_tails: bool) -> Vec<(RowVarId, Span)> {
         let captures = std::mem::take(&mut self.ambient.ask_capture_vars);
+        let mut still_open = Vec::new();
         for (rv, span) in captures {
             let flat = self
                 .unify
                 .normalize_record_row(&RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
             for (field, fty) in flat.fields {
                 self.record_ask_field(field, fty, span);
+            }
+            if close_tails {
+                self.unify.close_record_row_var(rv);
+            } else if let RowTail::Infer(rem_rv) = flat.tail {
+                still_open.push((rem_rv, span));
+            } else if let RowTail::Param(tp) = flat.tail {
+                self.ambient.ask_open_tails.push((RowTail::Param(tp), span));
+            }
+        }
+        still_open
+    }
+
+    fn flush_throw_captures(&mut self, close_tails: bool) {
+        let captures = std::mem::take(&mut self.ambient.throw_capture_vars);
+        for (rv, span) in captures {
+            let flat = self
+                .unify
+                .normalize_variant_row(&VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
+            for (tag, payload) in flat.cases {
+                self.record_throw_case(tag, payload, span);
+            }
+            match flat.tail {
+                RowTail::Param(tp) => {
+                    self.ambient
+                        .throw_open_tails
+                        .push((RowTail::Param(tp), span));
+                }
+                RowTail::Infer(rem_rv) => {
+                    if close_tails {
+                        self.unify.close_variant_row_var(rem_rv);
+                    } else {
+                        self.ambient.throw_capture_vars.push((rem_rv, span));
+                    }
+                }
+                RowTail::Closed | RowTail::Error => {}
             }
         }
     }
@@ -1651,7 +1756,7 @@ impl Checker<'_> {
         }
     }
 
-    fn merge_throw_ty(&mut self, ty: TyId, span: Span) {
+    fn merge_throw_ty(&mut self, ty: TyId, span: Span, track_infer_tail: bool) {
         let head = self.expand_head(ty);
         match self.state.tys.get(head).clone() {
             TyKind::Never | TyKind::Error => {}
@@ -1660,11 +1765,29 @@ impl Checker<'_> {
                 for (tag, payload) in flat.cases {
                     self.record_throw_case(tag, payload, span);
                 }
-                if let RowTail::Param(tp) = flat.tail {
-                    self.ambient
-                        .throw_open_tails
-                        .push((RowTail::Param(tp), span));
+                match flat.tail {
+                    RowTail::Param(tp) => {
+                        self.ambient
+                            .throw_open_tails
+                            .push((RowTail::Param(tp), span));
+                    }
+                    RowTail::Infer(rv) if track_infer_tail => {
+                        self.ambient.throw_capture_vars.push((rv, span));
+                    }
+                    _ => {}
                 }
+            }
+            TyKind::Infer(_) => {
+                let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
+                let open_var = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                    fx_index_map(),
+                    RowTail::Infer(rv),
+                )));
+                self.unify(open_var, head, span);
+                self.ambient.throw_capture_vars.push((rv, span));
+            }
+            TyKind::Param(tp) => {
+                self.ambient.throw_ty_params.push((tp, span));
             }
             _ => {}
         }
@@ -1683,16 +1806,31 @@ impl Checker<'_> {
             for (k, v) in rec.fields {
                 self.record_ask_field(k, v, span);
             }
+            match rec.tail {
+                RowTail::Param(tp) => {
+                    self.ambient.ask_open_tails.push((RowTail::Param(tp), span));
+                }
+                RowTail::Infer(rv) => {
+                    self.ambient.ask_capture_vars.push((rv, span));
+                }
+                RowTail::Closed | RowTail::Error => {}
+            }
         }
         if merge_throw && let Some(throw_row) = &flat.throw {
             let var = self.unify.normalize_variant_row(throw_row);
             for (tag, p) in var.cases {
                 self.record_throw_case(tag, p, span);
             }
-            if let RowTail::Param(tp) = var.tail {
-                self.ambient
-                    .throw_open_tails
-                    .push((RowTail::Param(tp), span));
+            match var.tail {
+                RowTail::Param(tp) => {
+                    self.ambient
+                        .throw_open_tails
+                        .push((RowTail::Param(tp), span));
+                }
+                RowTail::Infer(rv) => {
+                    self.ambient.throw_capture_vars.push((rv, span));
+                }
+                RowTail::Closed | RowTail::Error => {}
             }
         }
         if (merge_ask || merge_throw)
@@ -1717,6 +1855,7 @@ impl Checker<'_> {
 
         // Flatten any late-linked `poly_tails` into concrete ask/throw requirements + remaining tails
         let mut req_ask = ambient.ask_fields.clone();
+        let mut req_open_ask = ambient.ask_open_tails.clone();
         let mut req_throw = ambient.throw_cases.clone();
         let mut req_open_throw = ambient.throw_open_tails.clone();
         let mut req_poly_tails: Vec<(EffectTail, Span)> = Vec::new();
@@ -1735,11 +1874,31 @@ impl Checker<'_> {
                         req_ask.insert(k, (v, pspan));
                     }
                 }
+                if let RowTail::Param(tp) = rec.tail {
+                    req_open_ask.push((RowTail::Param(tp), pspan));
+                }
             }
             if let Some(vr) = resolved.throw {
                 let var = self.unify.normalize_variant_row(&vr);
                 for (tag, p) in var.cases {
-                    if !req_throw.contains_key(&tag) {
+                    if let Some(&(prev_p, _)) = req_throw.get(&tag) {
+                        match (prev_p, p) {
+                            (Some(t1), Some(t2)) => self.unify(t1, t2, pspan),
+                            (None, None) => {}
+                            _ => {
+                                let tname = self.interner.resolve(tag).to_owned();
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0312,
+                                        format!(
+                                            "thrown variant `#{tname}` payload mismatch in `{fn_name}`"
+                                        ),
+                                    )
+                                    .with_primary_label(pspan, "payload mismatch"),
+                                );
+                            }
+                        }
+                    } else {
                         req_throw.insert(tag, (p, pspan));
                     }
                 }
@@ -1779,9 +1938,21 @@ impl Checker<'_> {
                 );
             }
         }
+        for (tail, aspan) in &req_open_ask {
+            if decl_ask.as_ref().is_none_or(|da| da.tail != *tail) {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0401,
+                        format!("undeclared polymorphic `Ask` row tail required in `{fn_name}`"),
+                    )
+                    .with_primary_label(*aspan, "polymorphic `Ask` context required here"),
+                );
+            }
+        }
         if emit_unused_warnings
             && decl.tail == EffectTail::Closed
             && req_poly_tails.is_empty()
+            && req_open_ask.is_empty()
             && let Some(da) = &decl_ask
         {
             for &field in da.fields.keys() {
@@ -1850,9 +2021,26 @@ impl Checker<'_> {
                 );
             }
         }
+        for &(tp, tspan) in &ambient.throw_ty_params {
+            let tp_name = self
+                .interner
+                .resolve(self.resolved.type_params[tp.0 as usize].name)
+                .to_owned();
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0402,
+                    format!(
+                        "cannot propagate unconstrained error type parameter `{tp_name}` in `{fn_name}`"
+                    ),
+                )
+                .with_primary_label(tspan, "unconstrained `Task` error awaited here")
+                .with_note("use a variant row parameter `Task<T, [..E]>` with `Throw<[..E]>`, or catch all errors with `try ... catch`"),
+            );
+        }
         if emit_unused_warnings
             && decl.tail == EffectTail::Closed
             && req_poly_tails.is_empty()
+            && req_open_throw.is_empty()
             && let Some(dt) = &decl_throw
         {
             for &tag in dt.cases.keys() {
@@ -1885,44 +2073,121 @@ impl Checker<'_> {
         }
     }
 
-    fn expr_fn_abi(&mut self, expr: &TirExpr) -> EffectAbi {
+    fn fn_abi_from_ty(&mut self, ty: TyId) -> Option<FnRuntimeAbi> {
+        let head = self.expand_head(ty);
+        match self.state.tys.get(head).clone() {
+            TyKind::Fn {
+                params,
+                ret,
+                effects,
+                ..
+            } => {
+                let abi = self.unify.normalize_effect_row(&effects).abi();
+                Some(self.build_runtime_abi(abi, &params, ret))
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_runtime_abi(&mut self, expr: &TirExpr) -> Option<FnRuntimeAbi> {
         match &expr.kind {
-            TirExprKind::Closure { abi, .. } => *abi,
             TirExprKind::DefRef(def_id) => self
                 .state
                 .fn_schemes
                 .get(def_id)
-                .map_or(EffectAbi::Pure, |s| s.abi),
-            TirExprKind::StdBuiltin(_) => EffectAbi::Pure,
-            TirExprKind::EffectAdapt { .. } => EffectAbi::WithCtx,
-            _ => {
-                let head = self.expand_head(expr.ty);
-                match self.state.tys.get(head) {
-                    TyKind::Fn { effects, .. } => self.unify.normalize_effect_row(effects).abi(),
-                    _ => EffectAbi::Pure,
-                }
+                .map(|s| s.runtime_abi.clone()),
+            TirExprKind::Local(lid) => self
+                .local_fn_abis
+                .get(lid)
+                .cloned()
+                .or_else(|| self.fn_abi_from_ty(expr.ty)),
+            TirExprKind::Closure { abi, .. } => {
+                let mut rabi = self.fn_abi_from_ty(expr.ty)?;
+                rabi.abi = *abi;
+                Some(rabi)
             }
+            TirExprKind::EffectAdapt {
+                outer_abi,
+                param_adapts,
+                ret_adapt,
+                ..
+            } => {
+                let mut rabi = self.fn_abi_from_ty(expr.ty).unwrap_or(FnRuntimeAbi {
+                    abi: *outer_abi,
+                    param_abis: Vec::new(),
+                    ret_abi: None,
+                });
+                rabi.abi = *outer_abi;
+                for (idx, pa) in param_adapts.iter().enumerate() {
+                    if let FnParamAdapt::AdaptFn {
+                        outer_abi: p_out,
+                        param_count,
+                        ..
+                    } = pa
+                        && let Some(slot) = rabi.param_abis.get_mut(idx)
+                    {
+                        *slot = Some((*p_out, *param_count));
+                    }
+                }
+                if let Some(ra) = ret_adapt {
+                    rabi.ret_abi = Some((ra.outer_abi, ra.param_count));
+                }
+                Some(rabi)
+            }
+            _ => self.fn_abi_from_ty(expr.ty),
         }
     }
 
-    fn adapt_fn_expr_if_needed(
-        &mut self,
-        mut expr: TirExpr,
-        expected_abi: EffectAbi,
-        param_count: usize,
-    ) -> TirExpr {
-        if expected_abi != EffectAbi::WithCtx {
+    fn adapt_fn_expr(&mut self, mut expr: TirExpr, target: &FnRuntimeAbi) -> TirExpr {
+        let Some(actual) = self.expr_runtime_abi(&expr) else {
+            return expr;
+        };
+        let outer_abi = target.abi;
+        let inner_abi = actual.abi;
+        let param_adapts: Vec<FnParamAdapt> = target
+            .param_abis
+            .iter()
+            .enumerate()
+            .map(|(idx, &t_opt)| {
+                let a_opt = actual.param_abis.get(idx).copied().flatten();
+                match (t_opt, a_opt) {
+                    (Some((t_abi, pcount)), Some((a_abi, _))) if t_abi != a_abi => {
+                        FnParamAdapt::AdaptFn {
+                            outer_abi: t_abi,
+                            inner_abi: a_abi,
+                            param_count: pcount,
+                        }
+                    }
+                    _ => FnParamAdapt::Pass,
+                }
+            })
+            .collect();
+        let ret_adapt = match (target.ret_abi, actual.ret_abi) {
+            (Some((t_abi, pcount)), Some((a_abi, _))) if t_abi != a_abi => {
+                Some(Box::new(FnReturnAdapt {
+                    outer_abi: t_abi,
+                    inner_abi: a_abi,
+                    param_count: pcount,
+                }))
+            }
+            _ => None,
+        };
+
+        let all_pass = param_adapts.iter().all(|p| matches!(p, FnParamAdapt::Pass));
+        if outer_abi == inner_abi && all_pass && ret_adapt.is_none() {
             return expr;
         }
-        let actual_abi = self.expr_fn_abi(&expr);
-        if actual_abi == EffectAbi::WithCtx {
-            return expr;
-        }
-        // Inline closure: upgrade directly to `WithCtx` with zero runtime wrapper overhead!
-        if let TirExprKind::Closure { abi, .. } = &mut expr.kind {
+        // Fast path: inline `Pure` closure upgraded directly to `WithCtx` with zero wrapper overhead
+        if outer_abi == EffectAbi::WithCtx
+            && inner_abi == EffectAbi::Pure
+            && all_pass
+            && ret_adapt.is_none()
+            && let TirExprKind::Closure { abi, .. } = &mut expr.kind
+        {
             *abi = EffectAbi::WithCtx;
             return expr;
         }
+
         let ty = expr.ty;
         let span = expr.span;
         TirExpr {
@@ -1930,7 +2195,10 @@ impl Checker<'_> {
             span,
             kind: TirExprKind::EffectAdapt {
                 inner: Box::new(expr),
-                param_count,
+                outer_abi,
+                inner_abi,
+                param_adapts,
+                ret_adapt,
             },
         }
     }
@@ -2227,6 +2495,9 @@ impl Checker<'_> {
                     };
                     if let Some(&lid) = self.rf.closure_param_locals.get(&(expr_id, idx)) {
                         self.local_tys.insert(lid, pty);
+                        if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
+                            self.local_fn_abis.insert(lid, p_rabi);
+                        }
                         tir_params.push((lid, p.name, pty));
                     }
                 }
@@ -2277,11 +2548,74 @@ impl Checker<'_> {
                     },
                 };
             }
-            (Expr::Array(elems), TyKind::Array(_)) if elems.is_empty() => {
+            (Expr::Array(elems), TyKind::Array(exp_elem)) => {
+                let mut tir_elems = Vec::with_capacity(elems.len());
+                for &e in elems {
+                    tir_elems.push(self.check_expr(e, exp_elem));
+                }
                 return TirExpr {
                     ty: expected_norm,
                     span,
-                    kind: TirExprKind::Array(Vec::new()),
+                    kind: TirExprKind::Array(tir_elems),
+                };
+            }
+            (Expr::Tuple(elems), TyKind::Tuple(exp_elems)) if elems.len() == exp_elems.len() => {
+                let mut tir_elems = Vec::with_capacity(elems.len());
+                for (&e, &et) in elems.iter().zip(&exp_elems) {
+                    tir_elems.push(self.check_expr(e, et));
+                }
+                return TirExpr {
+                    ty: expected_norm,
+                    span,
+                    kind: TirExprKind::Tuple(tir_elems),
+                };
+            }
+            (
+                Expr::Record {
+                    spread: None,
+                    fields,
+                },
+                TyKind::Record(row),
+            ) => {
+                let flat = self.unify.normalize_record_row(&row);
+                let mut tir_fields = Vec::with_capacity(fields.len());
+                let mut field_tys = fx_index_map();
+                let mut seen_literal_fields = fx_index_set();
+                for &(name, val_id) in fields {
+                    let (val, fty) = if let Some(&exp_fty) = flat.fields.get(&name) {
+                        (self.check_expr(val_id, exp_fty), exp_fty)
+                    } else {
+                        let v = self.synth_expr(val_id);
+                        let t = v.ty;
+                        (v, t)
+                    };
+                    if !seen_literal_fields.insert(name) {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0311,
+                                format!(
+                                    "duplicate field `{}` in record literal",
+                                    self.interner.resolve(name)
+                                ),
+                            )
+                            .with_primary_label(val.span, "duplicate record field"),
+                        );
+                    }
+                    field_tys.insert(name, fty);
+                    tir_fields.push((name, val));
+                }
+                let actual_rec = self
+                    .state
+                    .tys
+                    .alloc(TyKind::Record(RecordRow::closed(field_tys)));
+                self.unify(expected_norm, actual_rec, span);
+                return TirExpr {
+                    ty: expected_norm,
+                    span,
+                    kind: TirExprKind::Record {
+                        spread: None,
+                        fields: tir_fields,
+                    },
                 };
             }
             _ => {}
@@ -2292,15 +2626,10 @@ impl Checker<'_> {
         // Directional bottom-type coercion: diverging (`Never`) expressions satisfy any expected type,
         // while non-`Never` expressions are NEVER silently coerced into `Never`!
         if !matches!(self.state.tys.get(expr_head), TyKind::Never) {
-            let exp_fn_info = match self.state.tys.get(expected_head) {
-                TyKind::Fn {
-                    params, effects, ..
-                } => Some((self.unify.normalize_effect_row(effects).abi(), params.len())),
-                _ => None,
-            };
+            let target_rabi_before = self.fn_abi_from_ty(expected_head);
             self.unify(expected_norm, expr.ty, span);
-            if let Some((exp_abi, param_count)) = exp_fn_info {
-                return self.adapt_fn_expr_if_needed(expr, exp_abi, param_count);
+            if let Some(target_rabi) = target_rabi_before {
+                return self.adapt_fn_expr(expr, &target_rabi);
             }
         }
         expr
@@ -2823,7 +3152,7 @@ impl Checker<'_> {
                                 (self.state.tys.error, self.state.tys.never)
                             }
                         };
-                        self.merge_throw_ty(err_ty, span);
+                        self.merge_throw_ty(err_ty, span, true);
                         // ADR-0005: direct `await asyncFn(...)` can omit `$yuzuSpawn(...)`
                         if let TirExprKind::Call {
                             is_async_call: true,
@@ -2848,15 +3177,11 @@ impl Checker<'_> {
                 args,
             } => {
                 // Directly instantiate generic `fn` / `extern fn` calls with any explicit `type_args`
-                let mut direct_scheme_abi: Option<(EffectAbi, Vec<Option<EffectAbi>>)> = None;
                 let callee_expr = if matches!(self.hir.exprs[*callee], Expr::Path(_))
                     && let Some(&Res::Def(DefKind::Fn | DefKind::ExternFn, def_id)) =
                         self.rf.expr_res.get(callee)
                 {
                     let cspan = self.hir.source_map.expr_span(*callee);
-                    if let Some(s) = self.state.fn_schemes.get(&def_id) {
-                        direct_scheme_abi = Some((s.abi, s.param_abis.clone()));
-                    }
                     let ty = self.instantiate_fn(def_id, Some((expr_id, type_args)), span);
                     TirExpr {
                         ty,
@@ -2867,6 +3192,7 @@ impl Checker<'_> {
                     self.synth_expr(*callee)
                 };
 
+                let callee_rabi = self.expr_runtime_abi(&callee_expr);
                 let callee_head = self.expand_head(callee_expr.ty);
                 match self.state.tys.get(callee_head).clone() {
                     TyKind::Fn {
@@ -2875,9 +3201,9 @@ impl Checker<'_> {
                         ret,
                         effects,
                     } => {
-                        let callee_abi = direct_scheme_abi.as_ref().map_or_else(
+                        let callee_abi = callee_rabi.as_ref().map_or_else(
                             || self.unify.normalize_effect_row(&effects).abi(),
-                            |s| s.0,
+                            |s| s.abi,
                         );
                         if params.len() != args.len() {
                             self.state.diagnostics.push(
@@ -2896,19 +3222,18 @@ impl Checker<'_> {
                         for (idx, &arg_id) in args.iter().enumerate() {
                             if let Some(&exp_ty) = params.get(idx) {
                                 let mut arg_expr = self.check_expr(arg_id, exp_ty);
-                                if let Some(Some(declared_param_abi)) =
-                                    direct_scheme_abi.as_ref().and_then(|s| s.1.get(idx))
+                                if let Some((req_abi, pcount)) = callee_rabi
+                                    .as_ref()
+                                    .and_then(|s| s.param_abis.get(idx).copied().flatten())
                                 {
-                                    let phead = self.expand_head(exp_ty);
-                                    let pcount = match self.state.tys.get(phead) {
-                                        TyKind::Fn { params: fp, .. } => fp.len(),
-                                        _ => 0,
-                                    };
-                                    arg_expr = self.adapt_fn_expr_if_needed(
-                                        arg_expr,
-                                        *declared_param_abi,
-                                        pcount,
-                                    );
+                                    let mut target =
+                                        self.fn_abi_from_ty(exp_ty).unwrap_or(FnRuntimeAbi {
+                                            abi: req_abi,
+                                            param_abis: vec![None; pcount],
+                                            ret_abi: None,
+                                        });
+                                    target.abi = req_abi;
+                                    arg_expr = self.adapt_fn_expr(arg_expr, &target);
                                 }
                                 tir_args.push(arg_expr);
                             } else {
@@ -2941,7 +3266,7 @@ impl Checker<'_> {
                         } else {
                             ret_norm
                         };
-                        TirExpr {
+                        let call_expr = TirExpr {
                             ty: call_ty,
                             span,
                             kind: TirExprKind::Call {
@@ -2951,6 +3276,29 @@ impl Checker<'_> {
                                 immediate_await: false,
                                 args: tir_args,
                             },
+                        };
+                        // If an effect-polymorphic function (e.g. `idFn<..E>`) returns a function value
+                        // whose runtime ABI is `WithCtx` while the instantiated return type resolved to `Pure`,
+                        // wrap the returned function so callers using `Pure` ABI pass `undefined` as `$ctx`!
+                        if !is_async
+                            && let Some((actual_ret_abi, r_pcount)) =
+                                callee_rabi.as_ref().and_then(|s| s.ret_abi)
+                            && let Some(expected_ret_rabi) = self.fn_abi_from_ty(call_ty)
+                            && actual_ret_abi != expected_ret_rabi.abi
+                        {
+                            TirExpr {
+                                ty: call_ty,
+                                span,
+                                kind: TirExprKind::EffectAdapt {
+                                    inner: Box::new(call_expr),
+                                    outer_abi: expected_ret_rabi.abi,
+                                    inner_abi: actual_ret_abi,
+                                    param_adapts: vec![FnParamAdapt::Pass; r_pcount],
+                                    ret_adapt: None,
+                                },
+                            }
+                        } else {
+                            call_expr
                         }
                     }
                     TyKind::Error => TirExpr {
@@ -3161,7 +3509,8 @@ impl Checker<'_> {
             self.current_ret_ty = None;
             self.synth_expr(body_id)
         };
-        self.flush_ask_captures();
+        let _ = self.flush_ask_captures(true);
+        self.flush_throw_captures(has_explicit_eff);
         let closure_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
         self.loop_depth = prev_loop;
         self.current_ret_ty = prev_ret;
@@ -3170,17 +3519,46 @@ impl Checker<'_> {
             self.verify_fn_effects(&closure_ambient, &decl_effects, "<closure>", span, false);
             (tir_body, decl_effects)
         } else {
+            // Unconstrained `Task<T, E>` error type parameters cannot be silently dropped by closures
+            for &(tp, tspan) in &closure_ambient.throw_ty_params {
+                let tp_name = self
+                    .interner
+                    .resolve(self.resolved.type_params[tp.0 as usize].name)
+                    .to_owned();
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0402,
+                        format!(
+                            "cannot propagate unconstrained error type parameter `{tp_name}` in closure"
+                        ),
+                    )
+                    .with_primary_label(tspan, "unconstrained `Task` error awaited here"),
+                );
+            }
             // Synthesize closure's actual EffectRow from its body's ambient effects
             let mut ask_fields = fx_index_map();
             for (k, (v, _)) in closure_ambient.ask_fields {
                 ask_fields.insert(k, v);
             }
+            let mut ask_tail = closure_ambient
+                .ask_open_tails
+                .first()
+                .map_or(RowTail::Closed, |&(t, _)| t);
             let mut throw_cases = fx_index_map();
             for (tag, (p, _)) in closure_ambient.throw_cases {
                 throw_cases.insert(tag, p);
             }
+            let mut throw_tail = closure_ambient.throw_open_tails.first().map_or_else(
+                || {
+                    closure_ambient
+                        .throw_capture_vars
+                        .first()
+                        .map_or(RowTail::Closed, |&(rv, _)| RowTail::Infer(rv))
+                },
+                |&(t, _)| t,
+            );
             let mut tail = EffectTail::Closed;
-            for (pt, _) in closure_ambient.poly_tails {
+            for (pt, pspan) in closure_ambient.poly_tails {
                 let resolved = self.unify.normalize_effect_row(&EffectRow {
                     ask: None,
                     throw: None,
@@ -3189,24 +3567,39 @@ impl Checker<'_> {
                 if let Some(ar) = resolved.ask {
                     let rec = self.unify.normalize_record_row(&ar);
                     for (k, v) in rec.fields {
-                        ask_fields.entry(k).or_insert(v);
+                        if let Some(&prev) = ask_fields.get(&k) {
+                            self.unify(prev, v, pspan);
+                        } else {
+                            ask_fields.insert(k, v);
+                        }
+                    }
+                    if ask_tail == RowTail::Closed && rec.tail != RowTail::Closed {
+                        ask_tail = rec.tail;
                     }
                 }
                 if let Some(vr) = resolved.throw {
                     let var = self.unify.normalize_variant_row(&vr);
                     for (tag, p) in var.cases {
-                        throw_cases.entry(tag).or_insert(p);
+                        if let Some(&prev) = throw_cases.get(&tag) {
+                            match (prev, p) {
+                                (Some(t1), Some(t2)) => self.unify(t1, t2, pspan),
+                                (None, None) => {}
+                                _ => {}
+                            }
+                        } else {
+                            throw_cases.insert(tag, p);
+                        }
+                    }
+                    if throw_tail == RowTail::Closed && var.tail != RowTail::Closed {
+                        throw_tail = var.tail;
                     }
                 }
-                if matches!(resolved.tail, EffectTail::Param(_)) {
+                if matches!(resolved.tail, EffectTail::Param(_) | EffectTail::Infer(_)) {
                     tail = resolved.tail;
                 }
             }
-            let ask = (!ask_fields.is_empty()).then(|| RecordRow::closed(ask_fields));
-            let throw_tail = closure_ambient
-                .throw_open_tails
-                .first()
-                .map_or(RowTail::Closed, |&(t, _)| t);
+            let ask = (!ask_fields.is_empty() || ask_tail != RowTail::Closed)
+                .then(|| RecordRow::open(ask_fields, ask_tail));
             let throw = (!throw_cases.is_empty() || throw_tail != RowTail::Closed)
                 .then(|| VariantRow::open(throw_cases, throw_tail));
             (tir_body, EffectRow { ask, throw, tail })
@@ -3247,10 +3640,11 @@ impl Checker<'_> {
             Some(exp) => self.check_expr(body, exp),
             None => self.synth_expr(body),
         };
-        self.flush_ask_captures();
+        let _ = self.flush_ask_captures(true);
+        self.flush_throw_captures(false);
         let inner = std::mem::replace(&mut self.ambient, prev_ambient);
 
-        // Erase `Ask` fields satisfied by `env`, propagate remaining `Ask` fields to outer scope
+        // Erase `Ask` fields satisfied by `env`, propagate remaining `Ask` fields & open tails to outer scope
         let mut propagated_ask = false;
         for (field, (req_ty, req_span)) in inner.ask_fields {
             if let Some(&prov_ty) = provided_fields.get(&field) {
@@ -3260,10 +3654,18 @@ impl Checker<'_> {
                 self.record_ask_field(field, req_ty, req_span);
             }
         }
+        if !inner.ask_open_tails.is_empty() {
+            propagated_ask = true;
+            self.ambient.ask_open_tails.extend(inner.ask_open_tails);
+        }
         for (tag, (payload, tspan)) in inner.throw_cases {
             self.record_throw_case(tag, payload, tspan);
         }
         self.ambient.throw_open_tails.extend(inner.throw_open_tails);
+        self.ambient
+            .throw_capture_vars
+            .extend(inner.throw_capture_vars);
+        self.ambient.throw_ty_params.extend(inner.throw_ty_params);
         if !inner.poly_tails.is_empty() {
             propagated_ask = true;
             self.ambient.poly_tails.extend(inner.poly_tails);
@@ -3312,17 +3714,23 @@ impl Checker<'_> {
             Some(exp) => self.check_expr(body_id, exp),
             None => self.synth_expr(body_id),
         };
-        self.flush_ask_captures();
+        let open_asks = self.flush_ask_captures(false);
+        self.flush_throw_captures(false);
         let inner = std::mem::replace(&mut self.ambient, prev_ambient);
 
-        // Propagate all `Ask` requirements from `try` body to outer scope
+        // Propagate all `Ask` requirements (and still-open captures) from `try` body to outer scope
         for (field, (req_ty, req_span)) in inner.ask_fields {
             self.record_ask_field(field, req_ty, req_span);
         }
+        self.ambient.ask_open_tails.extend(inner.ask_open_tails);
+        self.ambient.ask_capture_vars.extend(open_asks);
         if inner.has_runtime_ctx {
             self.ambient.has_runtime_ctx = true;
         }
-        let body_has_open_tail = !inner.throw_open_tails.is_empty() || !inner.poly_tails.is_empty();
+        let body_has_open_tail = !inner.throw_open_tails.is_empty()
+            || !inner.throw_capture_vars.is_empty()
+            || !inner.throw_ty_params.is_empty()
+            || !inner.poly_tails.is_empty();
         self.ambient.poly_tails.extend(inner.poly_tails);
 
         // Construct the variant type thrown by `body`
@@ -3330,10 +3738,15 @@ impl Checker<'_> {
         for (&tag, &(payload, _)) in &inner.throw_cases {
             thrown_cases.insert(tag, payload);
         }
-        let thrown_tail = inner
-            .throw_open_tails
-            .first()
-            .map_or(RowTail::Closed, |&(t, _)| t);
+        let thrown_tail = inner.throw_open_tails.first().map_or_else(
+            || {
+                inner
+                    .throw_capture_vars
+                    .first()
+                    .map_or(RowTail::Closed, |&(rv, _)| RowTail::Infer(rv))
+            },
+            |&(t, _)| t,
+        );
         let thrown_ty = if thrown_cases.is_empty() && !body_has_open_tail {
             self.state.tys.never
         } else {
@@ -3419,6 +3832,10 @@ impl Checker<'_> {
                 }
             }
             self.ambient.throw_open_tails.extend(inner.throw_open_tails);
+            self.ambient
+                .throw_capture_vars
+                .extend(inner.throw_capture_vars);
+            self.ambient.throw_ty_params.extend(inner.throw_ty_params);
             all_caught
         };
 
@@ -3491,9 +3908,11 @@ impl Checker<'_> {
         let head = self.expand_head(inner.ty);
         match self.state.tys.get(head) {
             TyKind::Variant(_) | TyKind::Never | TyKind::Error => {
-                self.merge_throw_ty(head, span);
+                self.merge_throw_ty(head, span, false);
             }
-            TyKind::Infer(_) => {}
+            TyKind::Infer(_) => {
+                self.merge_throw_ty(head, span, true);
+            }
             _ => {
                 let found = self.state.tys.display(head, self.interner);
                 self.state.diagnostics.push(
@@ -3798,6 +4217,11 @@ impl Checker<'_> {
                     self.synth_expr(*value)
                 };
                 let tir_pat = self.bind_pat_ty(*pat, val_expr.ty, false);
+                if let TirPat::Ident(lid, _) = &tir_pat
+                    && let Some(rabi) = self.expr_runtime_abi(&val_expr)
+                {
+                    self.local_fn_abis.insert(*lid, rabi);
+                }
                 TirStmt::Let {
                     is_mut: *is_mut,
                     pat: tir_pat,
@@ -3904,7 +4328,8 @@ impl Checker<'_> {
                 let prev_ambient =
                     std::mem::replace(&mut self.ambient, AmbientEffects::new(true, outer_has_ctx));
                 let tir_body = self.check_expr(*body, self.state.tys.unit);
-                self.flush_ask_captures();
+                let open_asks = self.flush_ask_captures(false);
+                self.flush_throw_captures(true);
                 let inner = std::mem::replace(&mut self.ambient, prev_ambient);
                 self.current_ret_ty = prev_ret;
                 self.loop_depth = prev_loop;
@@ -3913,29 +4338,65 @@ impl Checker<'_> {
                 for (field, (req_ty, req_span)) in inner.ask_fields {
                     self.record_ask_field(field, req_ty, req_span);
                 }
+                self.ambient.ask_open_tails.extend(inner.ask_open_tails);
+                self.ambient.ask_capture_vars.extend(open_asks);
                 if inner.has_runtime_ctx {
                     self.ambient.has_runtime_ctx = true;
                 }
-                self.ambient.poly_tails.extend(inner.poly_tails);
 
-                // E0421: `detach` blocks must not leak any uncaught `Throw` effects
-                if !inner.throw_cases.is_empty() {
-                    for (tag, (_, tspan)) in inner.throw_cases {
-                        let tname = self.interner.resolve(tag).to_owned();
+                // E0421: `detach` blocks must not leak ANY uncaught `Throw` effects (including via `..E` or `Task<T, E>`)
+                let mut emitted_detach_err = false;
+                for (tag, (_, tspan)) in inner.throw_cases {
+                    emitted_detach_err = true;
+                    let tname = self.interner.resolve(tag).to_owned();
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0421,
+                            format!("unhandled `Throw` variant `#{tname}` inside `detach` block"),
+                        )
+                        .with_primary_label(tspan, "unhandled error inside `detach`")
+                        .with_note(
+                            "all errors inside `detach` must be caught with `try ... catch`",
+                        ),
+                    );
+                }
+                for (pt, pspan) in inner.poly_tails {
+                    let resolved = self.unify.normalize_effect_row(&EffectRow {
+                        ask: None,
+                        throw: None,
+                        tail: pt,
+                    });
+                    if let Some(ar) = resolved.ask {
+                        let rec = self.unify.normalize_record_row(&ar);
+                        for (k, v) in rec.fields {
+                            self.record_ask_field(k, v, pspan);
+                        }
+                        if let RowTail::Param(tp) = rec.tail {
+                            self.ambient
+                                .ask_open_tails
+                                .push((RowTail::Param(tp), pspan));
+                        }
+                    }
+                    let poly_can_throw = resolved.throw.is_some()
+                        || matches!(resolved.tail, EffectTail::Param(_) | EffectTail::Infer(_));
+                    if poly_can_throw {
+                        emitted_detach_err = true;
                         self.state.diagnostics.push(
                             Diagnostic::error(
                                 ErrorCode::E0421,
-                                format!(
-                                    "unhandled `Throw` variant `#{tname}` inside `detach` block"
-                                ),
+                                "unhandled polymorphic effect (`..E`) that may throw inside `detach` block",
                             )
-                            .with_primary_label(tspan, "unhandled error inside `detach`")
-                            .with_note(
-                                "all errors inside `detach` must be caught with `try ... catch`",
-                            ),
+                            .with_primary_label(pspan, "effect may throw inside `detach`")
+                            .with_note("catch all errors inside `detach` using `try { ... } catch _ { _ => () }`"),
                         );
                     }
-                } else if !inner.throw_open_tails.is_empty() {
+                    if matches!(resolved.tail, EffectTail::Param(_)) {
+                        self.ambient.poly_tails.push((resolved.tail, pspan));
+                    }
+                }
+                if !emitted_detach_err
+                    && (!inner.throw_open_tails.is_empty() || !inner.throw_ty_params.is_empty())
+                {
                     self.state.diagnostics.push(
                         Diagnostic::error(
                             ErrorCode::E0421,

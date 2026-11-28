@@ -1,0 +1,70 @@
+// mode: check-fail
+
+async fn work() -> Int {
+  1
+}
+
+async fn check() -> Bool {
+  true
+}
+
+// 1. Cross-iteration loop overwrite & unconsumed loop exit
+pub async fn loopOverwrite() -> Unit {
+  let mut t = work();
+  let _ = await t;
+  for _x in [1, 2, 3] {
+    t = work(); //~ ERROR E0430
+  }
+}
+
+// 2. Nested `if { break; }` abandoning loop-local Task, and `for` binder abandoned on `break`
+pub async fn nestedBreakDrop() -> Unit {
+  for x in [1, 2] {
+    let t = work(); //~ ERROR E0430
+    if x == 1 {
+      break;
+    }
+    let _ = await t;
+  }
+}
+
+pub async fn forBinderBreakDrop() -> Unit {
+  for t in [work()] { //~ ERROR E0430
+    break;
+  }
+}
+
+// 3. Short-circuit `&&` conditionally skipping `await t`
+pub async fn shortCircuitSkip(cond: Bool) -> Bool {
+  let t = check(); //~ ERROR E0430
+  cond && await t
+}
+
+// 4. Discarded closure capturing an unconsumed Task
+pub async fn discardedClosureCapture() -> Unit {
+  let t = work();
+  let _ = () => t; //~ ERROR E0430
+}
+
+// 5. Record field access dropping sibling Task, spread overwrite, and opaque container destructuring
+pub async fn siblingFieldDrop() -> Int {
+  let r = { task: work(), ok: 42 };
+  r.ok //~ ERROR E0430
+}
+
+pub async fn spreadOverwriteDrop() -> Int {
+  let r = { task: work(), ok: 42 };
+  let r2 = { ...r, task: work() }; //~ ERROR E0430
+  let { task, ok } = r2;
+  (await task) + ok
+}
+
+mod OpaqueWrap {
+  pub opaque type Wrap = (Task<Int, Never>, Int);
+
+  pub async fn dropOpaque() -> Int {
+    let w: Wrap = (work(), 42);
+    let (_, n) = w; //~ ERROR E0430
+    n
+  }
+}

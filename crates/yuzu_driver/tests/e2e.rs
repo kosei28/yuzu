@@ -928,3 +928,190 @@ pub async fn main() -> {
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn e2e_m3_reviewer_abi_caught_eq_and_extern_regressions() -> Result<(), Box<dyn std::error::Error>>
+{
+    let src = r#"
+fn idFn<..E>(f: (Int) -> Int ! { ..E }) -> (Int) -> Int ! { ..E } {
+  f
+}
+
+fn mapArray<T, U, ..E>(xs: Array<T>, f: (T) -> U ! { ..E }) -> Array<U> ! { ..E } {
+  let mut out: Array<U> = [];
+  for x in xs {
+    out = out ++ [f(x)];
+  }
+  out
+}
+
+fn double(x: Int) -> Int {
+  x * 2
+}
+
+fn runMapper(m: (Array<Int>, (Int) -> Int) -> Array<Int>) -> Array<Int> {
+  m([1, 2], (x) => x + 1)
+}
+
+fn pureFn(x: Int) -> Int {
+  x + 1
+}
+
+fn callRec(r: { f: (Int) -> Int ! { Ask<{ k: Int }> } }) -> Int ! { Ask<{ k: Int }> } {
+  r.f(10)
+}
+
+pub fn main() -> {
+  idRes: Int,
+  runMapperRes: Array<Int>,
+  localAliasRes: Array<Int>,
+  inlineRecRes: Int,
+  caughtEq: Bool,
+  caughtVal: [#A(Int)],
+} {
+  let f = idFn((x) => x + 1);
+  let idRes = f(10);
+
+  let runMapperRes = runMapper(mapArray);
+
+  let m = mapArray;
+  let _ = m([1], double);
+  let localAliasRes = m([2], double);
+
+  let inlineRecRes = provide { k: 5 } {
+    callRec({ f: pureFn })
+  };
+
+  let caughtVal: [#A(Int)] = try {
+    throw #A(42);
+    #A(0)
+  } catch _ {
+    other => other,
+  };
+  let caughtEq = caughtVal == #A(42);
+
+  {
+    idRes,
+    runMapperRes,
+    localAliasRes,
+    inlineRecRes,
+    caughtEq,
+    caughtVal,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("m3_reviewer_abi_and_eq", src)?;
+    assert_eq!(res["idRes"], 11);
+    assert_eq!(res["runMapperRes"], serde_json::json!([2, 3]));
+    assert_eq!(res["localAliasRes"], serde_json::json!([4]));
+    assert_eq!(res["inlineRecRes"], 11);
+    assert_eq!(res["caughtEq"], true);
+    assert_eq!(
+        res["caughtVal"],
+        serde_json::json!({ "type": "A", "value": 42 })
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_extern_without_jserror_preserves_raw_js_exception_and_no_double_wrap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_m3_extern_passthrough", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let out_dir = tmp.join("dist");
+    let pkg_dir = out_dir.join("node_modules/mock-cb");
+    fs::create_dir_all(&pkg_dir)?;
+
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{ "name": "mock-cb", "type": "module", "exports": "./index.mjs" }"#,
+    )?;
+    fs::write(
+        pkg_dir.join("index.mjs"),
+        r#"
+export function crashRaw() {
+  throw new TypeError("raw-js-crash");
+}
+
+export function invokeCb(cb) {
+  return cb(7);
+}
+"#,
+    )?;
+
+    let src = r#"
+from "std:ffi" use Unknown;
+
+from "npm:mock-cb" extern {
+  fn crashRaw() -> Int;
+  fn invokeCb(cb: (Int) -> Int ! { Throw<[#YuzuBoom(Int)]> }) -> Int ! { Throw<[#JsError(Unknown) | #YuzuBoom(Int)]> };
+}
+
+pub fn triggerRawCrash() -> Int {
+  try {
+    crashRaw()
+  } catch _ {
+    _ => 999,
+  }
+}
+
+pub fn callbackYuzuThrow() -> Int {
+  try {
+    invokeCb((n) => {
+      throw #YuzuBoom(n);
+    })
+  } catch _ {
+    #YuzuBoom(v) => v * 10,
+    #JsError(_)  => -1,
+  }
+}
+"#;
+    let src_path = tmp.join("main.yuzu");
+    fs::write(&src_path, src)?;
+
+    let (result, mjs_path) = build_file(&src_path, &out_dir)?;
+    assert!(
+        !result.has_errors(),
+        "unexpected errors in extern passthrough test: {:?}",
+        result.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing emitted .mjs")?;
+
+    let runner = format!(
+        r#"
+import * as m from {};
+let rawEscaped = false;
+try {{
+  m.triggerRawCrash();
+}} catch (e) {{
+  rawEscaped = (e instanceof TypeError) && e.message === "raw-js-crash";
+}}
+const cbRes = m.callbackYuzuThrow();
+console.log(JSON.stringify({{ rawEscaped, cbRes }}));
+"#,
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for extern passthrough:\nstdout: {}\nstderr: {}\njs:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(&mjs_path).unwrap_or_default()
+    );
+    let val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(val["rawEscaped"], true);
+    assert_eq!(val["cbRes"], 70);
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

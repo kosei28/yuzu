@@ -1,15 +1,15 @@
 //! Forward dataflow Must-Use static analysis for `Task<T, E>` (`E0430`).
 //!
-//! Ensures every `Task` value (or composite value containing a `Task`) is consumed on every
-//! normal control-flow path (via `await`, `return`, function argument, or transfer), while
-//! allowing exception (`throw` / failing `await`) edges to rely on the runtime `$yuzuSpawn`
-//! unhandled-rejection guard (spec §5.2, ADR-0005).
+//! Ensures every `Task` value (or composite value containing a `Task`, or closure capturing
+//! an unconsumed `Task`) is consumed on every normal control-flow path (via `await`, `return`,
+//! function argument, or transfer), while allowing exception (`throw` / failing `await`) edges
+//! to rely on the runtime `$yuzuSpawn` unhandled-rejection guard (spec §5.2, ADR-0005).
 
 use yuzu_base::{FxIndexMap, FxIndexSet, Interner, Span, Symbol, fx_index_map, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_ty::{
-    CanonTy, LocalId, TirExpr, TirExprKind, TirItem, TirModule, TirPat, TirProject, TirStmt, TyId,
-    TyInterner, TyKind,
+    CanonTy, LocalId, ResolvedBinOp, TirExpr, TirExprKind, TirItem, TirModule, TirPat, TirProject,
+    TirStmt, TyId, TyInterner, TyKind,
 };
 
 /// Run `Task<T, E>` Must-Use analysis across all modules in a [`TirProject`].
@@ -49,8 +49,36 @@ fn check_must_use_module_with_tys(
         tys,
         interner,
         diagnostics,
+        active_scopes: Vec::new(),
+        loop_stack: Vec::new(),
+        suppress_diagnostics: false,
     };
     checker.walk_items(&module.items);
+}
+
+/// Expand `TyKind::Alias` and `TyKind::Opaque` so pattern destructuring, `for`, field access,
+/// and record spread inspect the underlying structural container type.
+fn expand_container_ty(tys: &mut TyInterner, mut ty: TyId) -> TyId {
+    for _ in 0..64 {
+        match tys.get(ty).clone() {
+            TyKind::Alias { def_id, args } => {
+                if let Some(info) = tys.alias_defs.get(&def_id).cloned() {
+                    ty = tys.substitute(info.target, &info.type_params, &args);
+                } else {
+                    break;
+                }
+            }
+            TyKind::Opaque { def_id, args } => {
+                if let Some(info) = tys.opaque_defs.get(&def_id).cloned() {
+                    ty = tys.substitute(info.underlying, &info.type_params, &args);
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    ty
 }
 
 /// Returns `true` if `ty` is `Task<T, E>` or structurally contains a `Task<T, E>`
@@ -172,14 +200,33 @@ enum ControlExit {
     Diverges,
 }
 
+#[derive(Clone, Debug)]
+struct LoopContext {
+    /// Index into `active_scopes` where this loop's own locals begin.
+    scope_base: usize,
+    /// States recorded at `break` points inside this loop (merged into post-loop state).
+    break_states: Vec<FlowState>,
+    /// States recorded at `continue` points inside this loop (merged into next iteration).
+    continue_states: Vec<FlowState>,
+}
+
 struct MustUseChecker<'a> {
     module: &'a TirModule,
     tys: &'a mut TyInterner,
     interner: &'a Interner,
     diagnostics: &'a mut Vec<Diagnostic>,
+    active_scopes: Vec<Vec<LocalId>>,
+    loop_stack: Vec<LoopContext>,
+    suppress_diagnostics: bool,
 }
 
 impl MustUseChecker<'_> {
+    fn emit(&mut self, diag: Diagnostic) {
+        if !self.suppress_diagnostics {
+            self.diagnostics.push(diag);
+        }
+    }
+
     fn walk_items(&mut self, items: &[TirItem]) {
         for item in items {
             match item {
@@ -204,7 +251,9 @@ impl MustUseChecker<'_> {
                             param_ids.push(lid);
                         }
                     }
-                    let exit = self.check_expr(&f.body, &mut state);
+                    self.active_scopes.push(param_ids.clone());
+                    let (exit, _) = self.check_expr(&f.body, &mut state);
+                    self.active_scopes.pop();
                     if exit == ControlExit::Normal {
                         self.report_unconsumed_in(&state, &param_ids);
                     }
@@ -214,127 +263,212 @@ impl MustUseChecker<'_> {
         }
     }
 
-    fn check_expr(&mut self, expr: &TirExpr, state: &mut FlowState) -> ControlExit {
+    /// Returns `(control_exit, carries_must_use)` where `carries_must_use` is `true` if the
+    /// expression's result type contains a `Task` OR is a closure that captured an unconsumed `Task`.
+    fn check_expr(&mut self, expr: &TirExpr, state: &mut FlowState) -> (ControlExit, bool) {
+        let ty_is_task = contains_task(self.tys, expr.ty);
         match &expr.kind {
             TirExprKind::Local(lid) => {
+                let was_tracked = state.locals.contains_key(lid);
                 state.mark_consumed(*lid);
-                ControlExit::Normal
+                (ControlExit::Normal, ty_is_task || was_tracked)
             }
             TirExprKind::Literal(_)
             | TirExprKind::DefRef(_)
             | TirExprKind::StdBuiltin(_)
             | TirExprKind::PerformAsk
-            | TirExprKind::Error => ControlExit::Normal,
+            | TirExprKind::Error => (ControlExit::Normal, ty_is_task),
             TirExprKind::Variant { payload, .. } => {
                 if let Some(p) = payload {
-                    self.check_expr(p, state)
+                    let (exit, carries) = self.check_expr(p, state);
+                    (exit, ty_is_task || carries)
                 } else {
-                    ControlExit::Normal
+                    (ControlExit::Normal, ty_is_task)
                 }
             }
             TirExprKind::Record { spread, fields } => {
-                if let Some(s) = spread
-                    && self.check_expr(s, state) == ControlExit::Diverges
-                {
-                    return ControlExit::Diverges;
+                let mut carries = ty_is_task;
+                if let Some(sp) = spread {
+                    let (exit, sp_carries) = self.check_expr(sp, state);
+                    carries |= sp_carries;
+                    if exit == ControlExit::Diverges {
+                        return (ControlExit::Diverges, false);
+                    }
+                    // Reject overwriting a must-use `Task` field from the spread record without consuming it
+                    let sp_head = expand_container_ty(self.tys, sp.ty);
+                    if let TyKind::Record(row) = self.tys.get(sp_head).clone() {
+                        for (fname, val) in fields {
+                            if let Some(&prev_ty) = row.fields.get(fname)
+                                && contains_task(self.tys, prev_ty)
+                            {
+                                let label = self.interner.resolve(*fname).to_owned();
+                                self.emit(
+                                    Diagnostic::error(
+                                        ErrorCode::E0430,
+                                        format!(
+                                            "record spread overwrites must-use `Task` field `{label}` without consuming it"
+                                        ),
+                                    )
+                                    .with_primary_label(val.span, "overwrites must-use `Task` field here"),
+                                );
+                            }
+                        }
+                    }
                 }
                 for (_, v) in fields {
-                    if self.check_expr(v, state) == ControlExit::Diverges {
-                        return ControlExit::Diverges;
+                    let (exit, v_carries) = self.check_expr(v, state);
+                    carries |= v_carries;
+                    if exit == ControlExit::Diverges {
+                        return (ControlExit::Diverges, false);
                     }
                 }
-                ControlExit::Normal
+                (ControlExit::Normal, carries)
             }
             TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => {
+                let mut carries = ty_is_task;
                 for x in xs {
-                    if self.check_expr(x, state) == ControlExit::Diverges {
-                        return ControlExit::Diverges;
+                    let (exit, x_carries) = self.check_expr(x, state);
+                    carries |= x_carries;
+                    if exit == ControlExit::Diverges {
+                        return (ControlExit::Diverges, false);
                     }
                 }
-                ControlExit::Normal
+                (ControlExit::Normal, carries)
             }
             TirExprKind::Unary { expr: inner, .. }
             | TirExprKind::Await(inner)
-            | TirExprKind::EffectAdapt { inner, .. } => self.check_expr(inner, state),
+            | TirExprKind::EffectAdapt { inner, .. } => {
+                let (exit, inner_carries) = self.check_expr(inner, state);
+                let out_carries = if matches!(expr.kind, TirExprKind::Await(_)) {
+                    ty_is_task
+                } else {
+                    ty_is_task || inner_carries
+                };
+                (exit, out_carries)
+            }
             TirExprKind::Throw(inner) => {
                 let _ = self.check_expr(inner, state);
                 // Exception edge: `$yuzuSpawn` guards any still-running tasks at runtime!
-                ControlExit::Diverges
+                (ControlExit::Diverges, false)
             }
-            TirExprKind::Binary { lhs, rhs, .. } => {
-                if self.check_expr(lhs, state) == ControlExit::Diverges {
-                    return ControlExit::Diverges;
+            TirExprKind::Binary { op, lhs, rhs } => {
+                let (l_exit, _) = self.check_expr(lhs, state);
+                if l_exit == ControlExit::Diverges {
+                    return (ControlExit::Diverges, false);
                 }
-                self.check_expr(rhs, state)
+                if matches!(op, ResolvedBinOp::BoolAnd | ResolvedBinOp::BoolOr) {
+                    // Short-circuit: `rhs` may be skipped, so merge conservatively!
+                    let mut rhs_state = state.clone();
+                    let _ = self.check_expr(rhs, &mut rhs_state);
+                    state.merge_from(&rhs_state);
+                    return (ControlExit::Normal, ty_is_task);
+                }
+                let (r_exit, _) = self.check_expr(rhs, state);
+                (r_exit, ty_is_task)
             }
-            TirExprKind::Field { base, .. } => self.check_expr(base, state),
-            TirExprKind::Call { callee, args, .. } => {
-                if self.check_expr(callee, state) == ControlExit::Diverges {
-                    return ControlExit::Diverges;
+            TirExprKind::Field { base, field } => {
+                let (exit, _) = self.check_expr(base, state);
+                if exit == ControlExit::Diverges {
+                    return (ControlExit::Diverges, false);
                 }
-                for a in args {
-                    if self.check_expr(a, state) == ControlExit::Diverges {
-                        return ControlExit::Diverges;
+                // Accessing one field of a record that contains OTHER must-use `Task` fields drops them!
+                let base_head = expand_container_ty(self.tys, base.ty);
+                if let TyKind::Record(row) = self.tys.get(base_head).clone() {
+                    for (&other_name, &other_ty) in &row.fields {
+                        if other_name != *field && contains_task(self.tys, other_ty) {
+                            let accessed = self.interner.resolve(*field).to_owned();
+                            let dropped = self.interner.resolve(other_name).to_owned();
+                            self.emit(
+                                Diagnostic::error(
+                                    ErrorCode::E0430,
+                                    format!(
+                                        "accessing field `{accessed}` discards sibling must-use `Task` field `{dropped}`"
+                                    ),
+                                )
+                                .with_primary_label(expr.span, "sibling `Task` field dropped here")
+                                .with_note("destructure the record with `let { ... } = r;` so every `Task` field is consumed"),
+                            );
+                        }
                     }
                 }
-                ControlExit::Normal
+                (ControlExit::Normal, ty_is_task)
+            }
+            TirExprKind::Call { callee, args, .. } => {
+                let (c_exit, _) = self.check_expr(callee, state);
+                if c_exit == ControlExit::Diverges {
+                    return (ControlExit::Diverges, false);
+                }
+                for a in args {
+                    let (a_exit, _) = self.check_expr(a, state);
+                    if a_exit == ControlExit::Diverges {
+                        return (ControlExit::Diverges, false);
+                    }
+                }
+                (ControlExit::Normal, ty_is_task)
             }
             TirExprKind::Block { stmts, tail } => {
-                let mut scope_locals = Vec::new();
+                self.active_scopes.push(Vec::new());
                 for stmt in stmts {
-                    let exit = self.check_stmt(stmt, state, &mut scope_locals);
+                    let exit = self.check_stmt(stmt, state);
                     if exit == ControlExit::Diverges {
-                        // Clean up block-local entries from state before returning
+                        let scope_locals = self.active_scopes.pop().unwrap_or_default();
                         for lid in scope_locals {
                             state.locals.shift_remove(&lid);
                         }
-                        return ControlExit::Diverges;
+                        return (ControlExit::Diverges, false);
                     }
                 }
-                let exit = if let Some(t) = tail {
+                let (exit, tail_carries) = if let Some(t) = tail {
                     self.check_expr(t, state)
                 } else {
-                    ControlExit::Normal
+                    (ControlExit::Normal, false)
                 };
+                let scope_locals = self.active_scopes.pop().unwrap_or_default();
                 if exit == ControlExit::Normal {
                     self.report_unconsumed_in(state, &scope_locals);
                 }
                 for lid in scope_locals {
                     state.locals.shift_remove(&lid);
                 }
-                exit
+                (exit, ty_is_task || tail_carries)
             }
             TirExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                if self.check_expr(cond, state) == ControlExit::Diverges {
-                    return ControlExit::Diverges;
+                let (c_exit, _) = self.check_expr(cond, state);
+                if c_exit == ControlExit::Diverges {
+                    return (ControlExit::Diverges, false);
                 }
                 let mut then_state = state.clone();
-                let then_exit = self.check_expr(then_branch, &mut then_state);
+                let (then_exit, then_carries) = self.check_expr(then_branch, &mut then_state);
                 let mut else_state = state.clone();
-                let else_exit = if let Some(eb) = else_branch {
+                let (else_exit, else_carries) = if let Some(eb) = else_branch {
                     self.check_expr(eb, &mut else_state)
                 } else {
-                    ControlExit::Normal
+                    (ControlExit::Normal, false)
                 };
                 match (then_exit, else_exit) {
                     (ControlExit::Normal, ControlExit::Normal) => {
                         then_state.merge_from(&else_state);
                         *state = then_state;
-                        ControlExit::Normal
+                        (
+                            ControlExit::Normal,
+                            ty_is_task || then_carries || else_carries,
+                        )
                     }
                     (ControlExit::Normal, ControlExit::Diverges) => {
                         *state = then_state;
-                        ControlExit::Normal
+                        (ControlExit::Normal, ty_is_task || then_carries)
                     }
                     (ControlExit::Diverges, ControlExit::Normal) => {
                         *state = else_state;
-                        ControlExit::Normal
+                        (ControlExit::Normal, ty_is_task || else_carries)
                     }
-                    (ControlExit::Diverges, ControlExit::Diverges) => ControlExit::Diverges,
+                    (ControlExit::Diverges, ControlExit::Diverges) => {
+                        (ControlExit::Diverges, false)
+                    }
                 }
             }
             TirExprKind::Match {
@@ -342,33 +476,34 @@ impl MustUseChecker<'_> {
                 scrutinee_ty,
                 arms,
             } => {
-                if self.check_expr(scrutinee, state) == ControlExit::Diverges {
-                    return ControlExit::Diverges;
+                let (s_exit, _) = self.check_expr(scrutinee, state);
+                if s_exit == ControlExit::Diverges {
+                    return (ControlExit::Diverges, false);
                 }
                 let base_state = state.clone();
                 let mut merged: Option<FlowState> = None;
+                let mut any_carries = ty_is_task;
                 for arm in arms {
                     let mut arm_state = base_state.clone();
-                    let mut arm_locals = Vec::new();
-                    self.bind_pat(
-                        &arm.pat,
-                        *scrutinee_ty,
-                        arm.span,
-                        &mut arm_state,
-                        &mut arm_locals,
-                    );
+                    self.active_scopes.push(Vec::new());
+                    self.bind_pat(&arm.pat, *scrutinee_ty, false, arm.span, &mut arm_state);
                     let mut exit = ControlExit::Normal;
+                    let mut arm_carries = false;
                     if let Some(g) = &arm.guard {
-                        exit = self.check_expr(g, &mut arm_state);
+                        exit = self.check_expr(g, &mut arm_state).0;
                     }
                     if exit == ControlExit::Normal {
-                        exit = self.check_expr(&arm.body, &mut arm_state);
+                        let (e, c) = self.check_expr(&arm.body, &mut arm_state);
+                        exit = e;
+                        arm_carries = c;
                     }
+                    let arm_locals = self.active_scopes.pop().unwrap_or_default();
                     if exit == ControlExit::Normal {
                         self.report_unconsumed_in(&arm_state, &arm_locals);
                         for lid in arm_locals {
                             arm_state.locals.shift_remove(&lid);
                         }
+                        any_carries |= arm_carries;
                         match &mut merged {
                             Some(m) => m.merge_from(&arm_state),
                             None => merged = Some(arm_state),
@@ -377,9 +512,9 @@ impl MustUseChecker<'_> {
                 }
                 if let Some(m) = merged {
                     *state = m;
-                    ControlExit::Normal
+                    (ControlExit::Normal, any_carries)
                 } else {
-                    ControlExit::Diverges
+                    (ControlExit::Diverges, false)
                 }
             }
             TirExprKind::Try {
@@ -390,37 +525,37 @@ impl MustUseChecker<'_> {
             } => {
                 let pre_try_state = state.clone();
                 let mut body_state = state.clone();
-                let body_exit = self.check_expr(body, &mut body_state);
+                let (body_exit, body_carries) = self.check_expr(body, &mut body_state);
 
                 let mut merged: Option<FlowState> = if body_exit == ControlExit::Normal {
                     Some(body_state)
                 } else {
                     None
                 };
+                let mut any_carries =
+                    ty_is_task || (body_exit == ControlExit::Normal && body_carries);
 
-                // Catch arms execute if `body` threw; outer pre-try tasks remain tracked across catch
                 for arm in arms {
                     let mut arm_state = pre_try_state.clone();
-                    let mut arm_locals = Vec::new();
-                    self.bind_pat(
-                        &arm.pat,
-                        *scrutinee_ty,
-                        arm.span,
-                        &mut arm_state,
-                        &mut arm_locals,
-                    );
+                    self.active_scopes.push(Vec::new());
+                    self.bind_pat(&arm.pat, *scrutinee_ty, false, arm.span, &mut arm_state);
                     let mut exit = ControlExit::Normal;
+                    let mut arm_carries = false;
                     if let Some(g) = &arm.guard {
-                        exit = self.check_expr(g, &mut arm_state);
+                        exit = self.check_expr(g, &mut arm_state).0;
                     }
                     if exit == ControlExit::Normal {
-                        exit = self.check_expr(&arm.body, &mut arm_state);
+                        let (e, c) = self.check_expr(&arm.body, &mut arm_state);
+                        exit = e;
+                        arm_carries = c;
                     }
+                    let arm_locals = self.active_scopes.pop().unwrap_or_default();
                     if exit == ControlExit::Normal {
                         self.report_unconsumed_in(&arm_state, &arm_locals);
                         for lid in arm_locals {
                             arm_state.locals.shift_remove(&lid);
                         }
+                        any_carries |= arm_carries;
                         match &mut merged {
                             Some(m) => m.merge_from(&arm_state),
                             None => merged = Some(arm_state),
@@ -430,20 +565,21 @@ impl MustUseChecker<'_> {
 
                 if let Some(m) = merged {
                     *state = m;
-                    ControlExit::Normal
+                    (ControlExit::Normal, any_carries)
                 } else {
-                    ControlExit::Diverges
+                    (ControlExit::Diverges, false)
                 }
             }
             TirExprKind::Provide { env, body, .. } => {
-                if self.check_expr(env, state) == ControlExit::Diverges {
-                    return ControlExit::Diverges;
+                let (e_exit, _) = self.check_expr(env, state);
+                if e_exit == ControlExit::Diverges {
+                    return (ControlExit::Diverges, false);
                 }
                 self.check_expr(body, state)
             }
             TirExprKind::Closure { params, body, .. } => {
-                // Mark any outer Task locals captured by this closure as consumed by the closure
-                self.mark_captured_locals(body, state);
+                // Transfer any captured outer unconsumed `Task` obligation onto the closure value itself!
+                let captured_unconsumed = self.mark_captured_locals(body, state);
                 // Independently check the closure's own body & parameters
                 let mut closure_state = FlowState::default();
                 let mut param_ids = Vec::new();
@@ -460,32 +596,34 @@ impl MustUseChecker<'_> {
                         param_ids.push(lid);
                     }
                 }
-                let exit = self.check_expr(body, &mut closure_state);
+                let saved_scopes = std::mem::take(&mut self.active_scopes);
+                let saved_loops = std::mem::take(&mut self.loop_stack);
+                self.active_scopes.push(param_ids.clone());
+                let (exit, _) = self.check_expr(body, &mut closure_state);
+                self.active_scopes = saved_scopes;
+                self.loop_stack = saved_loops;
                 if exit == ControlExit::Normal {
                     self.report_unconsumed_in(&closure_state, &param_ids);
                 }
-                ControlExit::Normal
+                (ControlExit::Normal, ty_is_task || captured_unconsumed)
             }
         }
     }
 
-    fn check_stmt(
-        &mut self,
-        stmt: &TirStmt,
-        state: &mut FlowState,
-        scope_locals: &mut Vec<LocalId>,
-    ) -> ControlExit {
+    fn check_stmt(&mut self, stmt: &TirStmt, state: &mut FlowState) -> ControlExit {
         match stmt {
             TirStmt::Let { pat, value, .. } => {
-                if self.check_expr(value, state) == ControlExit::Diverges {
+                let (exit, carries) = self.check_expr(value, state);
+                if exit == ControlExit::Diverges {
                     return ControlExit::Diverges;
                 }
-                self.bind_pat(pat, value.ty, value.span, state, scope_locals);
+                self.bind_pat(pat, value.ty, carries, value.span, state);
                 ControlExit::Normal
             }
             TirStmt::Assign { target, value } => {
                 // Evaluate RHS first so `t = consume(t)` is valid
-                if self.check_expr(value, state) == ControlExit::Diverges {
+                let (exit, carries) = self.check_expr(value, state);
+                if exit == ControlExit::Diverges {
                     return ControlExit::Diverges;
                 }
                 if let Some(&track) = state.locals.get(target)
@@ -495,7 +633,7 @@ impl MustUseChecker<'_> {
                         .name
                         .map_or("<task>", |sym| self.interner.resolve(sym))
                         .to_owned();
-                    self.diagnostics.push(
+                    self.emit(
                         Diagnostic::error(
                             ErrorCode::E0430,
                             format!(
@@ -506,9 +644,13 @@ impl MustUseChecker<'_> {
                         .with_secondary_label(track.span, "unconsumed `Task` bound here"),
                     );
                 }
-                if let Some(&lty) = self.module.local_tys.get(target)
-                    && contains_task(self.tys, lty)
-                {
+                let target_is_task = self
+                    .module
+                    .local_tys
+                    .get(target)
+                    .copied()
+                    .is_some_and(|lty| contains_task(self.tys, lty));
+                if target_is_task || carries {
                     let name = state.locals.get(target).and_then(|t| t.name);
                     state.locals.insert(
                         *target,
@@ -522,48 +664,94 @@ impl MustUseChecker<'_> {
                 ControlExit::Normal
             }
             TirStmt::For { pat, iter, body } => {
-                if self.check_expr(iter, state) == ControlExit::Diverges {
+                let (i_exit, _) = self.check_expr(iter, state);
+                if i_exit == ControlExit::Diverges {
                     return ControlExit::Diverges;
                 }
-                let elem_ty = match self.tys.get(iter.ty) {
+                let iter_head = expand_container_ty(self.tys, iter.ty);
+                let elem_ty = match self.tys.get(iter_head) {
                     TyKind::Array(elem) => *elem,
                     _ => self.tys.error,
                 };
                 let pre_loop = state.clone();
-                let mut body_state = state.clone();
-                let mut iter_locals = Vec::new();
-                self.bind_pat(pat, elem_ty, iter.span, &mut body_state, &mut iter_locals);
-                let exit = self.check_expr(body, &mut body_state);
-                if exit == ControlExit::Normal {
-                    self.report_unconsumed_in(&body_state, &iter_locals);
+
+                // Pass 1 (silent): discover outer locals made unconsumed by iteration 1 or `continue`
+                let prev_suppress = self.suppress_diagnostics;
+                self.suppress_diagnostics = true;
+                let (pass1_end, pass1_ctx) =
+                    self.run_for_iteration(pat, elem_ty, iter.span, body, &pre_loop);
+                self.suppress_diagnostics = prev_suppress;
+
+                let mut loop_entry = pre_loop.clone();
+                if let Some(s) = pass1_end {
+                    loop_entry.merge_from(&s);
                 }
-                for lid in iter_locals {
-                    body_state.locals.shift_remove(&lid);
+                for cs in &pass1_ctx.continue_states {
+                    loop_entry.merge_from(cs);
                 }
-                // Loop may run 0 times, so outer tasks remain unconsumed unless already consumed before loop
-                *state = pre_loop;
+
+                // Pass 2 (emitting diagnostics): catches cross-iteration overwrites & all loop body leaks!
+                let (pass2_end, pass2_ctx) =
+                    self.run_for_iteration(pat, elem_ty, iter.span, body, &loop_entry);
+
+                // Post-loop state merges 0-iteration (`pre_loop`), normal loop completion, and all `break` paths
+                let mut post = pre_loop;
+                if let Some(s) = pass2_end {
+                    post.merge_from(&s);
+                }
+                for bs in &pass2_ctx.break_states {
+                    post.merge_from(bs);
+                }
+                *state = post;
                 ControlExit::Normal
             }
             TirStmt::While { cond, body } => {
-                if self.check_expr(cond, state) == ControlExit::Diverges {
+                let (c_exit, _) = self.check_expr(cond, state);
+                if c_exit == ControlExit::Diverges {
                     return ControlExit::Diverges;
                 }
                 let pre_loop = state.clone();
-                let mut body_state = state.clone();
-                let _ = self.check_expr(body, &mut body_state);
-                *state = pre_loop;
+
+                // Pass 1 (silent) -> compute conservative `loop_entry`
+                let prev_suppress = self.suppress_diagnostics;
+                self.suppress_diagnostics = true;
+                let (pass1_end, pass1_ctx) = self.run_while_iteration(cond, body, &pre_loop);
+                self.suppress_diagnostics = prev_suppress;
+
+                let mut loop_entry = pre_loop.clone();
+                if let Some(s) = pass1_end {
+                    loop_entry.merge_from(&s);
+                }
+                for cs in &pass1_ctx.continue_states {
+                    loop_entry.merge_from(cs);
+                }
+
+                // Pass 2 (emitting diagnostics)
+                let (pass2_end, pass2_ctx) = self.run_while_iteration(cond, body, &loop_entry);
+
+                let mut post = pre_loop;
+                if let Some(s) = pass2_end {
+                    post.merge_from(&s);
+                }
+                for bs in &pass2_ctx.break_states {
+                    post.merge_from(bs);
+                }
+                *state = post;
                 ControlExit::Normal
             }
             TirStmt::Detach { body } => {
-                // `detach` runs asynchronously; check its body in a fresh scope while marking captured tasks
-                self.mark_captured_locals(body, state);
+                let _ = self.mark_captured_locals(body, state);
                 let mut detach_state = FlowState::default();
+                let saved_scopes = std::mem::take(&mut self.active_scopes);
+                let saved_loops = std::mem::take(&mut self.loop_stack);
                 let _ = self.check_expr(body, &mut detach_state);
+                self.active_scopes = saved_scopes;
+                self.loop_stack = saved_loops;
                 ControlExit::Normal
             }
             TirStmt::Return(expr) => {
                 if let Some(e) = expr
-                    && self.check_expr(e, state) == ControlExit::Diverges
+                    && self.check_expr(e, state).0 == ControlExit::Diverges
                 {
                     return ControlExit::Diverges;
                 }
@@ -578,14 +766,32 @@ impl MustUseChecker<'_> {
                 ControlExit::Diverges
             }
             TirStmt::Break | TirStmt::Continue => {
-                // Abandoning block-local unconsumed tasks on `break`/`continue` is an error
-                self.report_unconsumed_in(state, scope_locals);
+                // Check ALL locals bound inside the enclosing loop (across nested `if`/blocks AND `for` binder!)
+                if let Some(lctx) = self.loop_stack.last() {
+                    let base = lctx.scope_base;
+                    let mut loop_locals = Vec::new();
+                    for scope in self.active_scopes.iter().skip(base) {
+                        loop_locals.extend(scope.iter().copied());
+                    }
+                    self.report_unconsumed_in(state, &loop_locals);
+                    let mut outer_snapshot = state.clone();
+                    for lid in &loop_locals {
+                        outer_snapshot.locals.shift_remove(lid);
+                    }
+                    if let Some(lctx_mut) = self.loop_stack.last_mut() {
+                        if matches!(stmt, TirStmt::Break) {
+                            lctx_mut.break_states.push(outer_snapshot);
+                        } else {
+                            lctx_mut.continue_states.push(outer_snapshot);
+                        }
+                    }
+                }
                 ControlExit::Diverges
             }
             TirStmt::Expr(expr) => {
-                let exit = self.check_expr(expr, state);
-                if exit == ControlExit::Normal && contains_task(self.tys, expr.ty) {
-                    self.diagnostics.push(
+                let (exit, carries) = self.check_expr(expr, state);
+                if exit == ControlExit::Normal && carries {
+                    self.emit(
                         Diagnostic::error(
                             ErrorCode::E0430,
                             "must-use `Task` value discarded by expression statement",
@@ -604,18 +810,85 @@ impl MustUseChecker<'_> {
         }
     }
 
+    fn run_for_iteration(
+        &mut self,
+        pat: &TirPat,
+        elem_ty: TyId,
+        iter_span: Span,
+        body: &TirExpr,
+        entry: &FlowState,
+    ) -> (Option<FlowState>, LoopContext) {
+        let mut body_state = entry.clone();
+        let scope_base = self.active_scopes.len();
+        self.active_scopes.push(Vec::new());
+        self.loop_stack.push(LoopContext {
+            scope_base,
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        self.bind_pat(pat, elem_ty, false, iter_span, &mut body_state);
+        let (exit, _) = self.check_expr(body, &mut body_state);
+        let iter_locals = self.active_scopes.pop().unwrap_or_default();
+        let loop_ctx = self.loop_stack.pop().unwrap_or(LoopContext {
+            scope_base,
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        if exit == ControlExit::Normal {
+            self.report_unconsumed_in(&body_state, &iter_locals);
+            for lid in iter_locals {
+                body_state.locals.shift_remove(&lid);
+            }
+            (Some(body_state), loop_ctx)
+        } else {
+            (None, loop_ctx)
+        }
+    }
+
+    fn run_while_iteration(
+        &mut self,
+        cond: &TirExpr,
+        body: &TirExpr,
+        entry: &FlowState,
+    ) -> (Option<FlowState>, LoopContext) {
+        let mut body_state = entry.clone();
+        let scope_base = self.active_scopes.len();
+        self.loop_stack.push(LoopContext {
+            scope_base,
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        let (c_exit, _) = self.check_expr(cond, &mut body_state);
+        let exit = if c_exit == ControlExit::Normal {
+            self.check_expr(body, &mut body_state).0
+        } else {
+            ControlExit::Diverges
+        };
+        let loop_ctx = self.loop_stack.pop().unwrap_or(LoopContext {
+            scope_base,
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        if exit == ControlExit::Normal {
+            (Some(body_state), loop_ctx)
+        } else {
+            (None, loop_ctx)
+        }
+    }
+
     fn bind_pat(
         &mut self,
         pat: &TirPat,
         ty: TyId,
+        carries_task: bool,
         span: Span,
         state: &mut FlowState,
-        scope_locals: &mut Vec<LocalId>,
     ) {
+        let exp_ty = expand_container_ty(self.tys, ty);
         match pat {
             TirPat::Wildcard => {
-                if contains_task(self.tys, ty) {
-                    self.diagnostics.push(
+                if carries_task || contains_task(self.tys, exp_ty) {
+                    self.emit(
                         Diagnostic::error(
                             ErrorCode::E0430,
                             "must-use `Task` value cannot be discarded with `_`",
@@ -628,8 +901,8 @@ impl MustUseChecker<'_> {
                 }
             }
             TirPat::Ident(lid, name) => {
-                let local_ty = self.module.local_tys.get(lid).copied().unwrap_or(ty);
-                if contains_task(self.tys, local_ty) {
+                let local_ty = self.module.local_tys.get(lid).copied().unwrap_or(exp_ty);
+                if carries_task || contains_task(self.tys, local_ty) {
                     state.locals.insert(
                         *lid,
                         LocalTrack {
@@ -638,22 +911,24 @@ impl MustUseChecker<'_> {
                             name: Some(*name),
                         },
                     );
-                    if !scope_locals.contains(lid) {
-                        scope_locals.push(*lid);
+                    if let Some(scope) = self.active_scopes.last_mut()
+                        && !scope.contains(lid)
+                    {
+                        scope.push(*lid);
                     }
                 }
             }
             TirPat::Tuple(elems) => {
-                let elem_tys = match self.tys.get(ty).clone() {
+                let elem_tys = match self.tys.get(exp_ty).clone() {
                     TyKind::Tuple(ts) => ts,
                     _ => vec![self.tys.error; elems.len()],
                 };
                 for (sub, sub_ty) in elems.iter().zip(elem_tys) {
-                    self.bind_pat(sub, sub_ty, span, state, scope_locals);
+                    self.bind_pat(sub, sub_ty, false, span, state);
                 }
             }
             TirPat::Record { fields, has_rest } => {
-                let rec_fields = match self.tys.get(ty).clone() {
+                let rec_fields = match self.tys.get(exp_ty).clone() {
                     TyKind::Record(row) => row.fields,
                     _ => fx_index_map(),
                 };
@@ -661,13 +936,13 @@ impl MustUseChecker<'_> {
                 for (fname, sub) in fields {
                     bound.insert(*fname);
                     let fty = rec_fields.get(fname).copied().unwrap_or(self.tys.error);
-                    self.bind_pat(sub, fty, span, state, scope_locals);
+                    self.bind_pat(sub, fty, false, span, state);
                 }
                 if *has_rest {
                     for (&fname, &fty) in &rec_fields {
                         if !bound.contains(&fname) && contains_task(self.tys, fty) {
                             let label = self.interner.resolve(fname).to_owned();
-                            self.diagnostics.push(
+                            self.emit(
                                 Diagnostic::error(
                                     ErrorCode::E0430,
                                     format!(
@@ -682,7 +957,7 @@ impl MustUseChecker<'_> {
             }
             TirPat::Variant { tag, payload } => {
                 if let Some(sub) = payload {
-                    let pty = match self.tys.get(ty).clone() {
+                    let pty = match self.tys.get(exp_ty).clone() {
                         TyKind::Variant(row) => row
                             .cases
                             .get(tag)
@@ -691,12 +966,12 @@ impl MustUseChecker<'_> {
                             .unwrap_or(self.tys.error),
                         _ => self.tys.error,
                     };
-                    self.bind_pat(sub, pty, span, state, scope_locals);
+                    self.bind_pat(sub, pty, false, span, state);
                 }
             }
             TirPat::Or(alts) => {
                 for alt in alts {
-                    self.bind_pat(alt, ty, span, state, scope_locals);
+                    self.bind_pat(alt, exp_ty, carries_task, span, state);
                 }
             }
             TirPat::Literal(_) => {}
@@ -712,7 +987,7 @@ impl MustUseChecker<'_> {
                     .name
                     .map_or("<task>", |sym| self.interner.resolve(sym))
                     .to_owned();
-                self.diagnostics.push(
+                self.emit(
                     Diagnostic::error(
                         ErrorCode::E0430,
                         format!("must-use `Task` variable `{name}` is not consumed on all paths"),
@@ -724,95 +999,113 @@ impl MustUseChecker<'_> {
         }
     }
 
-    fn mark_captured_locals(&self, expr: &TirExpr, state: &mut FlowState) {
+    /// Marks captured outer `Task` locals as consumed and returns `true` if any captured local
+    /// was still `Unconsumed` (so the enclosing closure carries the Must-Use obligation!).
+    fn mark_captured_locals(&self, expr: &TirExpr, state: &mut FlowState) -> bool {
         match &expr.kind {
-            TirExprKind::Local(lid) => state.mark_consumed(*lid),
-            TirExprKind::Variant { payload, .. } => {
-                if let Some(p) = payload {
-                    self.mark_captured_locals(p, state);
-                }
+            TirExprKind::Local(lid) => {
+                let was_unconsumed = state
+                    .locals
+                    .get(lid)
+                    .is_some_and(|t| t.state == TaskState::Unconsumed);
+                state.mark_consumed(*lid);
+                was_unconsumed
             }
+            TirExprKind::Variant { payload, .. } => payload
+                .as_deref()
+                .is_some_and(|p| self.mark_captured_locals(p, state)),
             TirExprKind::Record { spread, fields } => {
-                if let Some(s) = spread {
-                    self.mark_captured_locals(s, state);
-                }
+                let mut captured = spread
+                    .as_deref()
+                    .is_some_and(|s| self.mark_captured_locals(s, state));
                 for (_, v) in fields {
-                    self.mark_captured_locals(v, state);
+                    captured |= self.mark_captured_locals(v, state);
                 }
+                captured
             }
             TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => {
+                let mut captured = false;
                 for x in xs {
-                    self.mark_captured_locals(x, state);
+                    captured |= self.mark_captured_locals(x, state);
                 }
+                captured
             }
             TirExprKind::Unary { expr: inner, .. }
             | TirExprKind::Throw(inner)
             | TirExprKind::Await(inner)
             | TirExprKind::EffectAdapt { inner, .. } => self.mark_captured_locals(inner, state),
             TirExprKind::Binary { lhs, rhs, .. } => {
-                self.mark_captured_locals(lhs, state);
-                self.mark_captured_locals(rhs, state);
+                let l = self.mark_captured_locals(lhs, state);
+                let r = self.mark_captured_locals(rhs, state);
+                l || r
             }
             TirExprKind::Field { base, .. } => self.mark_captured_locals(base, state),
             TirExprKind::Call { callee, args, .. } => {
-                self.mark_captured_locals(callee, state);
+                let mut captured = self.mark_captured_locals(callee, state);
                 for a in args {
-                    self.mark_captured_locals(a, state);
+                    captured |= self.mark_captured_locals(a, state);
                 }
+                captured
             }
             TirExprKind::Block { stmts, tail } => {
+                let mut captured = false;
                 for s in stmts {
-                    self.mark_captured_stmt(s, state);
+                    captured |= self.mark_captured_stmt(s, state);
                 }
                 if let Some(t) = tail {
-                    self.mark_captured_locals(t, state);
+                    captured |= self.mark_captured_locals(t, state);
                 }
+                captured
             }
             TirExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                self.mark_captured_locals(cond, state);
-                self.mark_captured_locals(then_branch, state);
+                let mut captured = self.mark_captured_locals(cond, state);
+                captured |= self.mark_captured_locals(then_branch, state);
                 if let Some(e) = else_branch {
-                    self.mark_captured_locals(e, state);
+                    captured |= self.mark_captured_locals(e, state);
                 }
+                captured
             }
             TirExprKind::Match {
                 scrutinee, arms, ..
             } => {
-                self.mark_captured_locals(scrutinee, state);
+                let mut captured = self.mark_captured_locals(scrutinee, state);
                 for arm in arms {
                     if let Some(g) = &arm.guard {
-                        self.mark_captured_locals(g, state);
+                        captured |= self.mark_captured_locals(g, state);
                     }
-                    self.mark_captured_locals(&arm.body, state);
+                    captured |= self.mark_captured_locals(&arm.body, state);
                 }
+                captured
             }
             TirExprKind::Try { body, arms, .. } => {
-                self.mark_captured_locals(body, state);
+                let mut captured = self.mark_captured_locals(body, state);
                 for arm in arms {
                     if let Some(g) = &arm.guard {
-                        self.mark_captured_locals(g, state);
+                        captured |= self.mark_captured_locals(g, state);
                     }
-                    self.mark_captured_locals(&arm.body, state);
+                    captured |= self.mark_captured_locals(&arm.body, state);
                 }
+                captured
             }
             TirExprKind::Provide { env, body, .. } => {
-                self.mark_captured_locals(env, state);
-                self.mark_captured_locals(body, state);
+                let e = self.mark_captured_locals(env, state);
+                let b = self.mark_captured_locals(body, state);
+                e || b
             }
             TirExprKind::Closure { body, .. } => self.mark_captured_locals(body, state),
             TirExprKind::Literal(_)
             | TirExprKind::DefRef(_)
             | TirExprKind::StdBuiltin(_)
             | TirExprKind::PerformAsk
-            | TirExprKind::Error => {}
+            | TirExprKind::Error => false,
         }
     }
 
-    fn mark_captured_stmt(&self, stmt: &TirStmt, state: &mut FlowState) {
+    fn mark_captured_stmt(&self, stmt: &TirStmt, state: &mut FlowState) -> bool {
         match stmt {
             TirStmt::Let { value, .. }
             | TirStmt::Assign { value, .. }
@@ -820,19 +1113,19 @@ impl MustUseChecker<'_> {
             | TirStmt::Throw(value)
             | TirStmt::Detach { body: value } => self.mark_captured_locals(value, state),
             TirStmt::For { iter, body, .. } => {
-                self.mark_captured_locals(iter, state);
-                self.mark_captured_locals(body, state);
+                let i = self.mark_captured_locals(iter, state);
+                let b = self.mark_captured_locals(body, state);
+                i || b
             }
             TirStmt::While { cond, body } => {
-                self.mark_captured_locals(cond, state);
-                self.mark_captured_locals(body, state);
+                let c = self.mark_captured_locals(cond, state);
+                let b = self.mark_captured_locals(body, state);
+                c || b
             }
-            TirStmt::Return(e) => {
-                if let Some(expr) = e {
-                    self.mark_captured_locals(expr, state);
-                }
-            }
-            TirStmt::Break | TirStmt::Continue => {}
+            TirStmt::Return(e) => e
+                .as_ref()
+                .is_some_and(|expr| self.mark_captured_locals(expr, state)),
+            TirStmt::Break | TirStmt::Continue => false,
         }
     }
 }

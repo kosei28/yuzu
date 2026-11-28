@@ -5,6 +5,13 @@ export function $yuzuSpawn(promise) {
   return promise;
 }
 
+export function $yuzuThrow(variant) {
+  return Object.defineProperty({ ...variant }, "$yuzuThrow", {
+    value: true,
+    enumerable: false,
+  });
+}
+
 export function $yuzuEq(a, b) {
   if (a === b) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {

@@ -51,6 +51,9 @@ pub struct UnifyTable {
     /// Coinductive assumption set keyed by canonical structural keys (handles generic recursive aliases).
     active_pairs: FxIndexSet<(CanonTy, CanonTy)>,
     unfold_depth: u32,
+    /// Non-zero when unifying inside an existing compound container (Record/Tuple/Array/Variant/etc.),
+    /// where `Pure` vs `WithCtx` function ABI coercion cannot insert an adapter.
+    container_depth: u32,
 }
 
 impl UnifyTable {
@@ -81,6 +84,27 @@ impl UnifyTable {
     pub fn link_eff_var(&mut self, ev: EffVarId, row: EffectRow) {
         if let Some(slot) = self.eff_vars.get_mut(ev.0 as usize) {
             *slot = EffVarState::Linked(row);
+        }
+    }
+
+    /// Close an unbound record row variable `rv` (links its remaining open tail to `RowTail::Closed`).
+    pub fn close_record_row_var(&mut self, rv: RowVarId) {
+        let flat = self.normalize_record_row(&RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
+        if let RowTail::Infer(tail_rv) = flat.tail
+            && let Some(slot) = self.row_vars.get_mut(tail_rv.0 as usize)
+        {
+            *slot = RowVarState::LinkedRecord(RecordRow::closed(fx_index_map()));
+        }
+    }
+
+    /// Close an unbound variant row variable `rv` (links its remaining open tail to `RowTail::Closed`).
+    pub fn close_variant_row_var(&mut self, rv: RowVarId) {
+        let flat =
+            self.normalize_variant_row(&VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
+        if let RowTail::Infer(tail_rv) = flat.tail
+            && let Some(slot) = self.row_vars.get_mut(tail_rv.0 as usize)
+        {
+            *slot = RowVarState::LinkedVariant(VariantRow::closed(fx_index_map()));
         }
     }
 
@@ -219,15 +243,41 @@ impl UnifyTable {
                 is_async,
                 params,
                 ret,
-                ..
-            } => CanonTy::Fn(
-                *is_async,
-                params
-                    .iter()
-                    .map(|&p| self.canonical_ty(tys, p, next))
-                    .collect(),
-                Box::new(self.canonical_ty(tys, *ret, next)),
-            ),
+                effects,
+            } => {
+                let eff = self.normalize_effect_row(effects);
+                let ask_canon = eff.ask.as_ref().map(|r| {
+                    let flat = self.normalize_record_row(r);
+                    let mut fs: Vec<(Symbol, CanonTy)> = flat
+                        .fields
+                        .iter()
+                        .map(|(&k, &v)| (k, self.canonical_ty(tys, v, next)))
+                        .collect();
+                    fs.sort_by_key(|(k, _)| *k);
+                    (fs, flat.tail)
+                });
+                let throw_canon = eff.throw.as_ref().map(|v| {
+                    let flat = self.normalize_variant_row(v);
+                    let mut cs: Vec<(Symbol, Option<CanonTy>)> = flat
+                        .cases
+                        .iter()
+                        .map(|(&k, &p)| (k, p.map(|t| self.canonical_ty(tys, t, next))))
+                        .collect();
+                    cs.sort_by_key(|(k, _)| *k);
+                    (cs, flat.tail)
+                });
+                CanonTy::Fn(
+                    *is_async,
+                    params
+                        .iter()
+                        .map(|&p| self.canonical_ty(tys, p, next))
+                        .collect(),
+                    Box::new(self.canonical_ty(tys, *ret, next)),
+                    ask_canon,
+                    throw_canon,
+                    eff.tail,
+                )
+            }
             TyKind::Opaque { def_id, args } => {
                 CanonTy::Opaque(*def_id, self.canonical_args(tys, args, next))
             }
@@ -524,11 +574,32 @@ impl UnifyTable {
                     .flatten()
                     .any(|&v| self.occurs_ty_inner(tys, needle, v, seen))
             }
-            TyKind::Fn { params, ret, .. } => {
+            TyKind::Fn {
+                params,
+                ret,
+                effects,
+                ..
+            } => {
+                let eff = self.normalize_effect_row(effects);
+                let in_ask = eff.ask.as_ref().is_some_and(|r| {
+                    self.normalize_record_row(r)
+                        .fields
+                        .values()
+                        .any(|&v| self.occurs_ty_inner(tys, needle, v, seen))
+                });
+                let in_throw = eff.throw.as_ref().is_some_and(|v| {
+                    self.normalize_variant_row(v)
+                        .cases
+                        .values()
+                        .flatten()
+                        .any(|&p| self.occurs_ty_inner(tys, needle, p, seen))
+                });
                 params
                     .iter()
                     .any(|&p| self.occurs_ty_inner(tys, needle, p, seen))
                     || self.occurs_ty_inner(tys, needle, *ret, seen)
+                    || in_ask
+                    || in_throw
             }
             TyKind::Opaque { args, .. }
             | TyKind::Extern { args, .. }
@@ -616,11 +687,36 @@ impl UnifyTable {
                         .flatten()
                         .any(|&v| self.occurs_row_inner(tys, needle, v, seen))
             }
-            TyKind::Fn { params, ret, .. } => {
+            TyKind::Fn {
+                params,
+                ret,
+                effects,
+                ..
+            } => {
+                let eff = self.normalize_effect_row(effects);
+                let in_ask = eff.ask.as_ref().is_some_and(|r| {
+                    let flat = self.normalize_record_row(r);
+                    flat.tail == RowTail::Infer(needle)
+                        || flat
+                            .fields
+                            .values()
+                            .any(|&v| self.occurs_row_inner(tys, needle, v, seen))
+                });
+                let in_throw = eff.throw.as_ref().is_some_and(|v| {
+                    let flat = self.normalize_variant_row(v);
+                    flat.tail == RowTail::Infer(needle)
+                        || flat
+                            .cases
+                            .values()
+                            .flatten()
+                            .any(|&p| self.occurs_row_inner(tys, needle, p, seen))
+                });
                 params
                     .iter()
                     .any(|&p| self.occurs_row_inner(tys, needle, p, seen))
                     || self.occurs_row_inner(tys, needle, *ret, seen)
+                    || in_ask
+                    || in_throw
             }
             TyKind::Opaque { args, .. }
             | TyKind::Extern { args, .. }
@@ -860,10 +956,17 @@ impl UnifyTable {
             | (TyKind::BigInt, TyKind::BigInt)
             | (TyKind::String, TyKind::String)
             | (TyKind::Unknown, TyKind::Unknown) => {}
-            // `Never` is equivalent to the empty closed variant `[]`
+            // `Never` is equivalent to the empty closed variant `[]` (and closes an empty open `[..?v]`)
             (TyKind::Never, TyKind::Variant(v)) | (TyKind::Variant(v), TyKind::Never) => {
                 let flat = self.normalize_variant_row(&v);
-                if !(flat.cases.is_empty() && flat.tail == RowTail::Closed) {
+                if flat.cases.is_empty() && flat.tail == RowTail::Closed {
+                    // exact match
+                } else if flat.cases.is_empty()
+                    && let RowTail::Infer(rv) = flat.tail
+                {
+                    self.row_vars[rv.0 as usize] =
+                        RowVarState::LinkedVariant(VariantRow::closed(fx_index_map()));
+                } else {
                     self.emit_mismatch(tys, interner, a, b, span, diagnostics);
                 }
             }
@@ -878,9 +981,11 @@ impl UnifyTable {
                     args: a2,
                 },
             ) if d1 == d2 && a1.len() == a2.len() => {
+                self.container_depth += 1;
                 for (x1, x2) in a1.into_iter().zip(a2) {
                     self.unify_generic_arg(tys, ctx, x1, x2, span, diagnostics);
                 }
+                self.container_depth -= 1;
             }
             (TyKind::Opaque { def_id, .. }, _) | (_, TyKind::Opaque { def_id, .. }) => {
                 let opaque_name = tys
@@ -911,31 +1016,45 @@ impl UnifyTable {
                     args: a2,
                 },
             ) if d1 == d2 && a1.len() == a2.len() => {
+                self.container_depth += 1;
                 for (x1, x2) in a1.into_iter().zip(a2) {
                     self.unify_generic_arg(tys, ctx, x1, x2, span, diagnostics);
                 }
+                self.container_depth -= 1;
             }
             (TyKind::Array(e1), TyKind::Array(e2)) => {
+                self.container_depth += 1;
                 self.unify(tys, ctx, e1, e2, span, diagnostics);
+                self.container_depth -= 1;
             }
             (TyKind::Dict(k1, v1), TyKind::Dict(k2, v2)) => {
+                self.container_depth += 1;
                 self.unify(tys, ctx, k1, k2, span, diagnostics);
                 self.unify(tys, ctx, v1, v2, span, diagnostics);
+                self.container_depth -= 1;
             }
             (TyKind::Task { ok: o1, err: e1 }, TyKind::Task { ok: o2, err: e2 }) => {
+                self.container_depth += 1;
                 self.unify(tys, ctx, o1, o2, span, diagnostics);
                 self.unify(tys, ctx, e1, e2, span, diagnostics);
+                self.container_depth -= 1;
             }
             (TyKind::Tuple(t1), TyKind::Tuple(t2)) if t1.len() == t2.len() => {
+                self.container_depth += 1;
                 for (e1, e2) in t1.into_iter().zip(t2) {
                     self.unify(tys, ctx, e1, e2, span, diagnostics);
                 }
+                self.container_depth -= 1;
             }
             (TyKind::Record(r1), TyKind::Record(r2)) => {
+                self.container_depth += 1;
                 self.unify_record_rows(tys, ctx, &r1, &r2, span, diagnostics);
+                self.container_depth -= 1;
             }
             (TyKind::Variant(v1), TyKind::Variant(v2)) => {
+                self.container_depth += 1;
                 self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
+                self.container_depth -= 1;
             }
             (
                 TyKind::Fn {
@@ -951,10 +1070,32 @@ impl UnifyTable {
                     effects: e2,
                 },
             ) if a1 == a2 && p1.len() == p2.len() => {
+                // Contravariant parameters (`expected_param <: actual_param`)
                 for (x1, x2) in p1.into_iter().zip(p2) {
-                    self.unify(tys, ctx, x1, x2, span, diagnostics);
+                    self.unify(tys, ctx, x2, x1, span, diagnostics);
                 }
+                // Covariant return type
                 self.unify(tys, ctx, r1, r2, span, diagnostics);
+                // Inside an existing compound container (Record/Tuple/Array/Variant/etc.),
+                // `Pure` vs `WithCtx` function ABI cannot be silently adapted in place.
+                if self.container_depth > 0 {
+                    let e1_norm = self.normalize_effect_row(&e1);
+                    let e2_norm = self.normalize_effect_row(&e2);
+                    if !matches!(e1_norm.tail, EffectTail::Infer(_) | EffectTail::Error)
+                        && !matches!(e2_norm.tail, EffectTail::Infer(_) | EffectTail::Error)
+                        && e1_norm.abi() != e2_norm.abi()
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0401,
+                                "cannot coerce function Effect ABI (`Pure` vs `Ask`/`..E`) inside an existing compound value",
+                            )
+                            .with_primary_label(span, "incompatible function ABI inside container")
+                            .with_note("construct the record/tuple/array inline or wrap the function in a closure"),
+                        );
+                    }
+                }
+                // Covariant effect row (`actual ⊆ expected`)
                 self.unify_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
             }
             _ => {
@@ -1002,19 +1143,23 @@ impl UnifyTable {
         }
 
         let mut extra_ask_fields: FxIndexMap<Symbol, TyId> = fx_index_map();
+        let mut extra_ask_tail: RowTail = RowTail::Closed;
         let mut extra_throw_cases: FxIndexMap<Symbol, Option<TyId>> = fx_index_map();
+        let mut extra_throw_tail: RowTail = RowTail::Closed;
 
-        // Ask compatibility: every field required by `act.ask` must be allowed by `exp.ask` (or absorbed by `exp.tail`)
+        // Ask compatibility: every field & open tail required by `act.ask` must be allowed by `exp.ask` (or `exp.tail`)
         match (&exp.ask, &act.ask) {
             (_, None) => {}
             (Some(er), Some(ar)) => {
                 let er_flat = self.normalize_record_row(er);
                 let ar_flat = self.normalize_record_row(ar);
+                let mut unified_whole = false;
                 for (&k, &act_ty) in &ar_flat.fields {
                     if let Some(&exp_ty) = er_flat.fields.get(&k) {
                         self.unify(tys, ctx, exp_ty, act_ty, span, diagnostics);
                     } else if matches!(er_flat.tail, RowTail::Infer(_)) {
                         self.unify_record_rows(tys, ctx, &er_flat, &ar_flat, span, diagnostics);
+                        unified_whole = true;
                         break;
                     } else if matches!(exp.tail, EffectTail::Infer(_)) {
                         extra_ask_fields.insert(k, act_ty);
@@ -1031,6 +1176,42 @@ impl UnifyTable {
                         );
                     }
                 }
+                if !unified_whole {
+                    match ar_flat.tail {
+                        RowTail::Closed | RowTail::Error => {}
+                        RowTail::Param(p) => {
+                            if er_flat.tail == RowTail::Param(p) {
+                                // exact open row match
+                            } else if matches!(er_flat.tail, RowTail::Infer(_)) {
+                                self.unify_record_rows(
+                                    tys,
+                                    ctx,
+                                    &er_flat,
+                                    &ar_flat,
+                                    span,
+                                    diagnostics,
+                                );
+                            } else if matches!(exp.tail, EffectTail::Infer(_)) {
+                                extra_ask_tail = RowTail::Param(p);
+                            } else {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0401,
+                                        "function requires open `Ask` row not allowed by expected signature",
+                                    )
+                                    .with_primary_label(span, "incompatible open `Ask` row"),
+                                );
+                            }
+                        }
+                        RowTail::Infer(rv) => {
+                            if matches!(exp.tail, EffectTail::Infer(_)) {
+                                extra_ask_tail = RowTail::Infer(rv);
+                            } else if er_flat.tail == RowTail::Closed {
+                                self.close_record_row_var(rv);
+                            }
+                        }
+                    }
+                }
             }
             (None, Some(ar)) => {
                 let ar_flat = self.normalize_record_row(ar);
@@ -1038,6 +1219,7 @@ impl UnifyTable {
                     for (&k, &v) in &ar_flat.fields {
                         extra_ask_fields.insert(k, v);
                     }
+                    extra_ask_tail = ar_flat.tail;
                 } else {
                     for &k in ar_flat.fields.keys() {
                         diagnostics.push(
@@ -1051,16 +1233,32 @@ impl UnifyTable {
                             .with_primary_label(span, "unexpected `Ask` effect"),
                         );
                     }
+                    match ar_flat.tail {
+                        RowTail::Param(_) => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0401,
+                                    "function requires polymorphic `Ask` row where pure function is expected",
+                                )
+                                .with_primary_label(span, "unexpected open `Ask` effect"),
+                            );
+                        }
+                        RowTail::Infer(rv) => {
+                            self.close_record_row_var(rv);
+                        }
+                        RowTail::Closed | RowTail::Error => {}
+                    }
                 }
             }
         }
 
-        // Throw compatibility: every tag thrown by `act.throw` must be allowed by `exp.throw` (or absorbed by `exp.tail`)
+        // Throw compatibility: every tag & open tail thrown by `act.throw` must be allowed by `exp.throw` (or `exp.tail`)
         match (&exp.throw, &act.throw) {
             (_, None) => {}
             (Some(ev), Some(av)) => {
                 let ev_flat = self.normalize_variant_row(ev);
                 let av_flat = self.normalize_variant_row(av);
+                let mut unified_whole = false;
                 for (&tag, &act_p) in &av_flat.cases {
                     if let Some(&exp_p) = ev_flat.cases.get(&tag) {
                         match (exp_p, act_p) {
@@ -1083,6 +1281,7 @@ impl UnifyTable {
                         }
                     } else if matches!(ev_flat.tail, RowTail::Infer(_)) {
                         self.unify_variant_rows(tys, ctx, &ev_flat, &av_flat, span, diagnostics);
+                        unified_whole = true;
                         break;
                     } else if matches!(exp.tail, EffectTail::Infer(_)) {
                         extra_throw_cases.insert(tag, act_p);
@@ -1099,6 +1298,42 @@ impl UnifyTable {
                         );
                     }
                 }
+                if !unified_whole {
+                    match av_flat.tail {
+                        RowTail::Closed | RowTail::Error => {}
+                        RowTail::Param(p) => {
+                            if ev_flat.tail == RowTail::Param(p) {
+                                // exact open row match
+                            } else if matches!(ev_flat.tail, RowTail::Infer(_)) {
+                                self.unify_variant_rows(
+                                    tys,
+                                    ctx,
+                                    &ev_flat,
+                                    &av_flat,
+                                    span,
+                                    diagnostics,
+                                );
+                            } else if matches!(exp.tail, EffectTail::Infer(_)) {
+                                extra_throw_tail = RowTail::Param(p);
+                            } else {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0402,
+                                        "function throws open variant row not allowed by expected signature",
+                                    )
+                                    .with_primary_label(span, "incompatible open `Throw` row"),
+                                );
+                            }
+                        }
+                        RowTail::Infer(rv) => {
+                            if matches!(exp.tail, EffectTail::Infer(_)) {
+                                extra_throw_tail = RowTail::Infer(rv);
+                            } else if ev_flat.tail == RowTail::Closed {
+                                self.close_variant_row_var(rv);
+                            }
+                        }
+                    }
+                }
             }
             (None, Some(av)) => {
                 let av_flat = self.normalize_variant_row(av);
@@ -1106,6 +1341,7 @@ impl UnifyTable {
                     for (&tag, &p) in &av_flat.cases {
                         extra_throw_cases.insert(tag, p);
                     }
+                    extra_throw_tail = av_flat.tail;
                 } else {
                     for &tag in av_flat.cases.keys() {
                         diagnostics.push(
@@ -1119,14 +1355,30 @@ impl UnifyTable {
                             .with_primary_label(span, "unexpected `Throw` effect"),
                         );
                     }
+                    match av_flat.tail {
+                        RowTail::Param(_) => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0402,
+                                    "function throws polymorphic variant row where no `Throw` effect is allowed",
+                                )
+                                .with_primary_label(span, "unexpected open `Throw` effect"),
+                            );
+                        }
+                        RowTail::Infer(rv) => {
+                            self.close_variant_row_var(rv);
+                        }
+                        RowTail::Closed | RowTail::Error => {}
+                    }
                 }
             }
         }
 
         // Effect tail compatibility
-        let extra_ask = (!extra_ask_fields.is_empty()).then(|| RecordRow::closed(extra_ask_fields));
-        let extra_throw =
-            (!extra_throw_cases.is_empty()).then(|| VariantRow::closed(extra_throw_cases));
+        let extra_ask = (!extra_ask_fields.is_empty() || extra_ask_tail != RowTail::Closed)
+            .then(|| RecordRow::open(extra_ask_fields, extra_ask_tail));
+        let extra_throw = (!extra_throw_cases.is_empty() || extra_throw_tail != RowTail::Closed)
+            .then(|| VariantRow::open(extra_throw_cases, extra_throw_tail));
         match (exp.tail, act.tail) {
             (EffectTail::Infer(ev), other) => {
                 if other != EffectTail::Infer(ev) || extra_ask.is_some() || extra_throw.is_some() {
