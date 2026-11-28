@@ -1,0 +1,22 @@
+// mode: check-fail
+
+fn badComptimeFn<comptime T: type>(x: Int) -> { x: Int } {
+  x //~ ERROR E0300
+}
+
+pub fn badElse(c: Bool, x: Int) -> { x: Int } {
+  let _a = badComptimeFn<Int>(x);
+  if c {
+    { x: 1 }
+  } else {
+    x //~ ERROR E0300
+  }
+}
+
+pub fn badComptimeIf(x: Int) -> { x: Int } {
+  comptime if true {
+    x //~ ERROR E0300
+  } else {
+    { x: 0 }
+  }
+}

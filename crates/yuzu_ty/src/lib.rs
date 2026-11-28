@@ -10,17 +10,26 @@
 
 #![forbid(unsafe_code)]
 
+pub mod comptime_api;
 pub mod infer;
+mod json_spec;
 pub mod tir;
 pub mod ty;
 pub mod unify;
 
-pub use infer::{CheckOutput, check_module, check_project};
+pub use comptime_api::{
+    ComptimeEngine, ComptimeEnv, ComptimeHost, ComptimeValue, FuelBudget, NoopComptimeEngine,
+    SpecializeKey, SpecializeReserve, SpecializedFnInfo,
+};
+pub use infer::{
+    CheckOutput, check_module, check_module_with_comptime, check_project,
+    check_project_with_comptime,
+};
 pub use tir::*;
 pub use ty::{
-    AliasDefInfo, CanonArg, CanonTy, EffVarId, EffectAbi, EffectRow, EffectTail, GenericArg,
-    OpaqueDefInfo, RecordRow, RowKind, RowTail, RowVarId, TyId, TyInterner, TyKind, TyVarId,
-    VariantRow,
+    AliasDefInfo, CanonArg, CanonRecordRow, CanonTy, CanonVariantRow, EffVarId, EffectAbi,
+    EffectRow, EffectTail, GenericArg, JSON_VALUE_DEF_ID, OpaqueDefInfo, RecordRow, RowKind,
+    RowTail, RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
 };
 pub use unify::{UnifyCtx, UnifyTable};
 pub use yuzu_resolve::{

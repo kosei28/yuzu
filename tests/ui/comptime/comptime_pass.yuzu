@@ -1,0 +1,44 @@
+// mode: build-pass
+
+from "std:type" use Type;
+from "std:json" use Json;
+
+pub mod Port {
+  pub opaque type T = Int;
+
+  pub comptime fn lit(n: Int) -> T {
+    if n < 1 || n > 65535 {
+      Compile::error("Port must be 1..=65535");
+    }
+    n
+  }
+
+  pub fn toInt(p: T) -> Int {
+    p
+  }
+}
+
+pub const HTTP_PORT: Port::T = Port::lit(8080);
+
+fn recordFieldNames<comptime T: type>() -> Array<String> {
+  comptime if Type::isRecord(T) {
+    let mut names: Array<String> = [];
+    comptime for f in Type::fields(T) {
+      names = names ++ [f.name];
+    }
+    names
+  } else {
+    Compile::error("expected a record type")
+  }
+}
+
+type User = { name: String, age: Int, nick: Option<String> };
+
+pub fn run(raw: String) -> (Int, Array<String>, String) ! {
+  Throw<[#InvalidJson | #TypeMismatch(String)]>
+} {
+  let u = Json::decode<User>(raw);
+  let names = recordFieldNames<User>();
+  let encoded = Json::encode<User>(u);
+  (Port::toInt(HTTP_PORT), names, encoded)
+}

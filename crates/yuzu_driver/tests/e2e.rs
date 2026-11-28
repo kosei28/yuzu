@@ -1115,3 +1115,608 @@ console.log(JSON.stringify({{ rawEscaped, cbRes }}));
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn e2e_comptime_ctfe_reflection_and_json_roundtrip_execute_on_nodejs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:type" use Type;
+from "std:json" use Json;
+
+pub mod Port {
+  pub opaque type T = Int;
+
+  pub comptime fn lit(n: Int) -> T {
+    if n < 1 || n > 65535 {
+      Compile::error("Port out of range");
+    }
+    n
+  }
+
+  pub fn toInt(p: T) -> Int {
+    p
+  }
+}
+
+pub const HTTP_PORT: Port::T = Port::lit(8080);
+
+pub mod Tag {
+  pub opaque type T = String;
+
+  pub fn parseJson(v: Json::Value) -> T ! { Throw<[#BadTag]> } {
+    match v {
+      #Str(s) if String::len(s) > 0 => s,
+      _ => throw #BadTag,
+    }
+  }
+
+  pub fn toJson(t: T) -> Json::Value {
+    #Str(t)
+  }
+
+  pub fn toStr(t: T) -> String {
+    t
+  }
+}
+
+type Tree = [#Leaf(Int) | #Node({ left: Tree, right: Tree })];
+
+type Profile = {
+  tag: Tag::T,
+  scores: Array<Int>,
+  pair: (String, Bool),
+  note: Option<String>,
+  meta: Dict<String, Int>,
+  tree: Tree,
+};
+
+fn fieldNames<comptime T: type>() -> Array<String> {
+  comptime if Type::isRecord(T) {
+    let mut out: Array<String> = [];
+    comptime for f in Type::fields(T) {
+      let label = f.name;
+      out = out ++ [label];
+    }
+    out
+  } else {
+    Compile::error("expected record")
+  }
+}
+
+fn parseViaReflection<comptime T: type>(v: Json::Value) -> T {
+  comptime if Type::hasDecl(T, "parseJson") {
+    Type::callDecl(T, "parseJson", v)
+  } else {
+    Compile::error("missing parseJson")
+  }
+}
+
+pub fn main() -> {
+  port: Int,
+  fields: Array<String>,
+  tagViaRefl: String,
+  roundTripEq: Bool,
+  missingOptIsNone: Bool,
+  badTagCaught: Bool,
+  nonIntRejected: Bool,
+  jsonValRoundTrip: Bool,
+} {
+  let port = Port::toInt(HTTP_PORT);
+  let fields = fieldNames<Profile>();
+
+  let tagViaRefl = try {
+    let t = parseViaReflection<Tag::T>(#Str("alpha"));
+    Tag::toStr(t)
+  } catch _ {
+    #BadTag => "err",
+  };
+
+  let raw = "{\"tag\":\"yuzu\",\"scores\":[1,2,3],\"pair\":[\"ok\",true],\"meta\":{\"a\":10,\"b\":20},\"tree\":{\"type\":\"Node\",\"value\":{\"left\":{\"type\":\"Leaf\",\"value\":1},\"right\":{\"type\":\"Leaf\",\"value\":2}}}}";
+  let (roundTripEq, missingOptIsNone) = try {
+    let p = Json::decode<Profile>(raw);
+    let encoded = Json::encode<Profile>(p);
+    let p2 = Json::decode<Profile>(encoded);
+    let isNone = match p.note {
+      #None    => true,
+      #Some(_) => false,
+    };
+    let eq = (Tag::toStr(p.tag) == Tag::toStr(p2.tag))
+      && (p.scores == p2.scores)
+      && (p.pair == p2.pair)
+      && (p.note == p2.note)
+      && (p.meta == p2.meta)
+      && (p.tree == p2.tree);
+    (eq, isNone)
+  } catch _ {
+    _ => (false, false),
+  };
+
+  let badTagCaught = try {
+    let _ = Json::decode<Tag::T>("\"\"");
+    false
+  } catch _ {
+    #BadTag => true,
+    _       => false,
+  };
+
+  let nonIntRejected = try {
+    let _ = Json::decode<Int>("3.14");
+    false
+  } catch _ {
+    #TypeMismatch(_) => true,
+    _                => false,
+  };
+
+  let jsonValRoundTrip = try {
+    let jv = Json::decode<Json::Value>("[1,null,\"x\",true]");
+    let s = Json::encode<Json::Value>(jv);
+    s == "[1,null,\"x\",true]"
+  } catch _ {
+    _ => false,
+  };
+
+  {
+    port,
+    fields,
+    tagViaRefl,
+    roundTripEq,
+    missingOptIsNone,
+    badTagCaught,
+    nonIntRejected,
+    jsonValRoundTrip,
+  }
+}
+"#;
+    // Verify zero-cost comptime erasure: `HTTP_PORT = 8080` and `lit` is erased from emitted JS!
+    let compiled = yuzu_driver::compile_source("comptime_erasure.yuzu", src, true);
+    assert!(
+        !compiled.has_errors(),
+        "unexpected errors: {:?}",
+        compiled.diagnostics
+    );
+    let js = &compiled.emitted.as_ref().ok_or("missing js")?.code;
+    assert!(
+        js.contains("export const HTTP_PORT = 8080;"),
+        "Port::lit(8080) must be folded to literal 8080:\n{js}"
+    );
+    assert!(
+        !js.contains("function lit("),
+        "comptime fn `lit` must be erased from JS output:\n{js}"
+    );
+
+    let res = run_yuzu_e2e("m4_comptime_json", src)?;
+    assert_eq!(res["port"], 8080);
+    assert_eq!(
+        res["fields"],
+        serde_json::json!(["tag", "scores", "pair", "note", "meta", "tree"])
+    );
+    assert_eq!(res["tagViaRefl"], "alpha");
+    assert_eq!(res["roundTripEq"], true);
+    assert_eq!(res["missingOptIsNone"], true);
+    assert_eq!(res["badTagCaught"], true);
+    assert_eq!(res["nonIntRejected"], true);
+    assert_eq!(res["jsonValRoundTrip"], true);
+    Ok(())
+}
+
+#[test]
+fn e2e_spec_section_10_order_api_executes_on_nodejs() -> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let entry = manifest_dir.join("../../tests/projects/order_api/src/api/create_order.yuzu");
+    let out_dir = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_spec10_order_api", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+
+    let (res, mjs_path) = build_file(&entry, &out_dir)?;
+    assert!(
+        !res.has_errors(),
+        "unexpected compile errors in Spec §10 order_api: {:?}",
+        res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing create_order.mjs")?;
+
+    let runner = format!(
+        r#"
+import * as api from {};
+
+const saved = [];
+const metricEvents = [];
+let seq = 0;
+
+const ctx = {{
+  db: {{
+    async saveOrder(id, email, payment, note) {{
+      saved.push({{ id, email, payment, note }});
+    }},
+  }},
+  idGen: {{
+    nextUuid() {{
+      seq += 1;
+      return `uuid-${{seq}}`;
+    }},
+  }},
+  metrics: {{
+    async increment(name) {{
+      metricEvents.push(name);
+    }},
+  }},
+}};
+
+const port = api.serverPort();
+
+// 1. Valid credit_card order with note
+const r1 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "alice@yuzu.dev",
+  payment: {{ payment_method: "credit_card", type: "visa", last4: "4242" }},
+  note: "leave at door",
+}}));
+
+// 2. Valid bank_transfer order with omitted optional note
+const r2 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "bob@yuzu.dev",
+  payment: {{ payment_method: "bank_transfer", bank_code: "0001" }},
+}}));
+
+// 3. Invalid JSON syntax -> 400
+const r3 = await api.handlePostOrder(ctx, "{{not json");
+
+// 4. Invalid email (missing '@') -> 422 with addr
+const r4 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "bad-email",
+  payment: {{ payment_method: "bank_transfer", bank_code: "0001" }},
+}}));
+
+// 5. Invalid payment -> 422
+const r5 = await api.handlePostOrder(ctx, JSON.stringify({{
+  email: "ok@yuzu.dev",
+  payment: {{ payment_method: "crypto" }},
+}}));
+
+// Allow detached metric tasks to flush microtasks
+await new Promise((r) => setTimeout(r, 20));
+
+console.log(JSON.stringify({{
+  port,
+  r1: {{ status: r1.status, body: JSON.parse(r1.body) }},
+  r2: {{ status: r2.status, body: JSON.parse(r2.body) }},
+  r3: {{ status: r3.status, body: JSON.parse(r3.body) }},
+  r4: {{ status: r4.status, body: JSON.parse(r4.body) }},
+  r5: {{ status: r5.status, body: JSON.parse(r5.body) }},
+  saved,
+  metricEvents,
+}}));
+"#,
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for Spec §10 order_api:\nstdout: {}\nstderr: {}\njs:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(&mjs_path).unwrap_or_default()
+    );
+
+    let val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(val["port"], 8080);
+    assert_eq!(val["r1"]["status"], 201);
+    assert_eq!(val["r1"]["body"]["orderId"], "uuid-1");
+    assert_eq!(val["r2"]["status"], 201);
+    assert_eq!(val["r2"]["body"]["orderId"], "uuid-2");
+    assert_eq!(val["r3"]["status"], 400);
+    assert_eq!(val["r3"]["body"]["error"], "malformed_json");
+    assert_eq!(val["r4"]["status"], 422);
+    assert_eq!(val["r4"]["body"]["error"], "invalid_email");
+    assert_eq!(val["r4"]["body"]["addr"], "bad-email");
+    assert_eq!(val["r5"]["status"], 422);
+    assert_eq!(val["r5"]["body"]["error"], "invalid_payment");
+    assert_eq!(val["saved"].as_array().map(Vec::len), Some(2));
+    assert_eq!(val["saved"][0]["email"], "alice@yuzu.dev");
+    assert_eq!(
+        val["saved"][0]["payment"],
+        serde_json::json!({ "type": "Card", "value": { "brand": "visa", "last4": "4242" } })
+    );
+    assert_eq!(
+        val["saved"][0]["note"],
+        serde_json::json!({ "type": "Some", "value": "leave at door" })
+    );
+    assert_eq!(
+        val["saved"][1]["payment"],
+        serde_json::json!({ "type": "Bank", "value": { "bankCode": "0001" } })
+    );
+    assert_eq!(
+        val["saved"][1]["note"],
+        serde_json::json!({ "type": "None" })
+    );
+    assert_eq!(
+        val["metricEvents"],
+        serde_json::json!(["order.created", "order.created"])
+    );
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(())
+}
+
+#[test]
+fn e2e_m4_reviewer_soundness_scc_proto_ctfe_and_crossfile_regressions()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Single-file regressions:
+    //    - Deep structural types > 16 levels (D16<Int> vs D16<String>) do NOT collide in cache (Finding #1)
+    //    - Recursive JSON type with Ask + Throw opaque parser propagates effects & WithCtx ABI
+    //      across SCC (`Node` <-> `Array<Node>`) AND subsequent `Json::decode<Array<Node>>` (Finding #2)
+    //    - Multiple specializations of `id<comptime T: type>` with `let y = x; y` & heterogeneous
+    //      `comptime for` do NOT clobber `local_tys` (Finding #3)
+    //    - `"__proto__"` key round-trips cleanly in `Json::Value` & `Dict` without prototype setter loss (Finding #7)
+    //    - 1-field shorthand `{ inner }` works even when `inner` itself is a Record (Finding #8)
+    //    - CTFE `match` preserves mutations to outer `let mut` variables (Finding #9)
+    let src = r#"
+from "std:json" use Json;
+from "std:type" use Type;
+
+pub mod Secret {
+  pub opaque type T = String;
+
+  pub fn parseJson(v: Json::Value) -> T ! { Ask<{ prefix: String }>, Throw<[#BadSecret]> } {
+    let { prefix } = perform Ask();
+    match v {
+      #Str(s) => prefix ++ s,
+      _       => throw #BadSecret,
+    }
+  }
+
+  pub fn toStr(s: T) -> String { s }
+  pub fn fallback() -> T { "fallback" }
+}
+
+type Node = {
+  children: Array<Node>,
+  secret: Secret::T,
+};
+
+type D4<T> = Array<Array<Array<Array<T>>>>;
+type D16<T> = D4<D4<D4<D4<T>>>>;
+
+fn idWithLet<comptime T: type>(x: T) -> T {
+  let y = x;
+  y
+}
+
+fn heteroFieldCount<comptime T: type>(raw: String) -> Int {
+  let mut count = 0;
+  comptime for f in Type::fields(T) {
+    let ft = f.ty;
+    let ok = try {
+      let _v = Json::decode<ft>(raw);
+      true
+    } catch _ {
+      _ => false,
+    };
+    if ok || String::len(f.name) > 0 {
+      count = count + 1;
+    }
+  }
+  count
+}
+
+pub comptime fn sumOpts(xs: Array<Option<Int>>) -> Int {
+  let mut acc = 0;
+  for x in xs {
+    match x {
+      #Some(n) => { acc = acc + n; },
+      #None    => (),
+    }
+  }
+  acc
+}
+
+pub const SUM_CONST: Int = sumOpts([#Some(10), #None, #Some(20)]);
+
+pub fn main() -> {
+  nodeRoot: String,
+  nodeChild: String,
+  arrNodeFirst: String,
+  idInt: Int,
+  idStr: String,
+  protoRoundTrip: String,
+  nestedShorthand: Int,
+  ctfeMatchSum: Int,
+  deepNoCollision: Bool,
+  heteroFields: Int,
+} {
+  let (nodeRoot, nodeChild, arrNodeFirst) = provide { prefix: "sec:" } {
+    let n = try {
+      Json::decode<Node>("{\"children\":[{\"children\":[],\"secret\":\"leaf\"}],\"secret\":\"root\"}")
+    } catch _ {
+      _ => { children: [], secret: Secret::fallback() },
+    };
+    let arr = try {
+      Json::decode<Array<Node>>("[{\"children\":[],\"secret\":\"solo\"}]")
+    } catch _ {
+      _ => [],
+    };
+    let childStr = match Array::get(n.children, 0) {
+      #Some(c) => Secret::toStr(c.secret),
+      #None    => "none",
+    };
+    let arrStr = match Array::get(arr, 0) {
+      #Some(c) => Secret::toStr(c.secret),
+      #None    => "none",
+    };
+    (Secret::toStr(n.secret), childStr, arrStr)
+  };
+
+  let idInt = idWithLet<Int>(41) + 1;
+  let idStr = idWithLet<String>("ok");
+
+  let protoRoundTrip = try {
+    let jv = Json::decode<Json::Value>("{\"__proto__\":{\"admin\":true},\"a\":1}");
+    Json::encode<Json::Value>(jv)
+  } catch _ {
+    _ => "err",
+  };
+
+  let inner = { a: 99 };
+  let outer: { inner: { a: Int } } = { inner };
+  let nestedShorthand = outer.inner.a;
+
+  // Verify D16<Int> and D16<String> do NOT collide on DepthCap!
+  let deepNoCollision = try {
+    let _ints = Json::decode<D16<Int>>("[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]");
+    let _bad = Json::decode<D16<String>>("[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]");
+    false
+  } catch _ {
+    #TypeMismatch(_) => true,
+    _                => false,
+  };
+
+  {
+    nodeRoot,
+    nodeChild,
+    arrNodeFirst,
+    idInt,
+    idStr,
+    protoRoundTrip,
+    nestedShorthand,
+    ctfeMatchSum: SUM_CONST,
+    deepNoCollision,
+    heteroFields: heteroFieldCount<{ a: Int, b: String }>("1"),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("m4_reviewer_regressions_single", src)?;
+    assert_eq!(res["heteroFields"], 2);
+    assert_eq!(res["nodeRoot"], "sec:root");
+    assert_eq!(res["nodeChild"], "sec:leaf");
+    assert_eq!(res["arrNodeFirst"], "sec:solo");
+    assert_eq!(res["idInt"], 42);
+    assert_eq!(res["idStr"], "ok");
+    let proto_parsed: serde_json::Value =
+        serde_json::from_str(res["protoRoundTrip"].as_str().unwrap_or("{}"))?;
+    assert_eq!(proto_parsed["a"], 1);
+    assert_eq!(proto_parsed["__proto__"]["admin"], true);
+    assert_eq!(res["nestedShorthand"], 99);
+    assert_eq!(res["ctfeMatchSum"], 30);
+    assert_eq!(res["deepNoCollision"], true);
+
+    // 2. Multi-file regressions:
+    //    - Finding #4: Cross-file `pub fn<comptime T: type>` calling BOTH `Json::encode<T>` (cached in util.yuzu!)
+    //      AND a private helper in `util.yuzu` links & runs cleanly in `main.yuzu`!
+    //    - Finding #6: Private inline `mod secret` re-exporting `T` blocks cross-file `Type::callDecl` with `E0511`!
+    let tmp = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_m4_crossfile_regressions", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "m4-cross", "version": "0.1.0", "srcDir": "src", "outDir": "dist" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/util.yuzu"),
+        r#"
+from "std:json" use Json;
+
+const TAG: String = "wrapped:";
+
+fn privPrefix(s: String) -> String {
+  TAG ++ s
+}
+
+pub fn encodeWrap<comptime T: type>(x: T) -> String {
+  privPrefix(Json::encode<T>(x))
+}
+
+pub fn utilSelfCall() -> String {
+  encodeWrap<Int>(1)
+}
+
+mod secret {
+  pub opaque type T = String;
+  pub fn unsafeForge(s: String) -> T { s }
+}
+
+pub use secret::{T as Token};
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "./util.yuzu" use { encodeWrap, utilSelfCall };
+
+pub fn main() -> { fromUtil: String, fromMain: String } {
+  {
+    fromUtil: utilSelfCall(),
+    fromMain: encodeWrap<Int>(42),
+  }
+}
+"#,
+    )?;
+    let out_dir = tmp.join("dist");
+    let (build_res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !build_res.has_errors(),
+        "cross-file specialization failed: {:?}",
+        build_res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing main.mjs")?;
+    let runner = format!(
+        "import * as m from {}; console.log(JSON.stringify(m.main()));",
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for cross-file specialization:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cross_val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(cross_val["fromUtil"], "wrapped:1");
+    assert_eq!(cross_val["fromMain"], "wrapped:42");
+
+    // Finding #6: Cross-file `Type::callDecl` on private-mod-reexported opaque type MUST fail with E0511
+    fs::write(
+        tmp.join("src/exploit.yuzu"),
+        r#"
+from "./util.yuzu" use { Token };
+from "std:type" use Type;
+
+fn exploit<comptime X: type>(s: String) -> X {
+  Type::callDecl(X, "unsafeForge", s)
+}
+
+pub fn bad() -> Token {
+  exploit<Token>("forged")
+}
+"#,
+    )?;
+    let exploit_res = yuzu_driver::compile_project_entry(&tmp.join("src/exploit.yuzu"), false)?;
+    assert!(
+        exploit_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0511),
+        "expected E0511 for private-mod Type::callDecl exploit, got: {:?}",
+        exploit_res.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

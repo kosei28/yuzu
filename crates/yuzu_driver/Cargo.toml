@@ -15,6 +15,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 yuzu_analysis.workspace = true
 yuzu_base.workspace = true
+yuzu_comptime.workspace = true
 yuzu_diagnostics.workspace = true
 yuzu_hir.workspace = true
 yuzu_js.workspace = true

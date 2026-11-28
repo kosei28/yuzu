@@ -1,0 +1,9 @@
+// mode: check-fail
+
+fn boom<comptime T: type>() -> Int {
+  boom<Array<T>>() //~ ERROR E0504
+}
+
+pub fn run() -> Int {
+  boom<Int>()
+}

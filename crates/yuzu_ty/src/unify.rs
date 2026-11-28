@@ -191,7 +191,33 @@ impl UnifyTable {
     /// Compute a depth-bounded structural canonical key with all inference links resolved.
     #[must_use]
     pub fn canonical_ty(&self, tys: &TyInterner, id: TyId, max_depth: u32) -> CanonTy {
+        let mut truncated = false;
+        self.canonical_ty_inner(tys, id, max_depth, &mut truncated)
+    }
+
+    /// Compute an exact (non-truncated) canonical key for specialization caches.
+    /// Returns `None` if structural depth exceeds `max_depth` (preventing lossy cache collisions).
+    #[must_use]
+    pub fn canonical_ty_exact(
+        &self,
+        tys: &TyInterner,
+        id: TyId,
+        max_depth: u32,
+    ) -> Option<CanonTy> {
+        let mut truncated = false;
+        let canon = self.canonical_ty_inner(tys, id, max_depth, &mut truncated);
+        (!truncated).then_some(canon)
+    }
+
+    fn canonical_ty_inner(
+        &self,
+        tys: &TyInterner,
+        id: TyId,
+        max_depth: u32,
+        truncated: &mut bool,
+    ) -> CanonTy {
         if max_depth == 0 {
+            *truncated = true;
             return CanonTy::DepthCap;
         }
         let id = self.resolve(tys, id);
@@ -207,24 +233,26 @@ impl UnifyTable {
             TyKind::Tuple(elems) => CanonTy::Tuple(
                 elems
                     .iter()
-                    .map(|&e| self.canonical_ty(tys, e, next))
+                    .map(|&e| self.canonical_ty_inner(tys, e, next, truncated))
                     .collect(),
             ),
-            TyKind::Array(e) => CanonTy::Array(Box::new(self.canonical_ty(tys, *e, next))),
+            TyKind::Array(e) => {
+                CanonTy::Array(Box::new(self.canonical_ty_inner(tys, *e, next, truncated)))
+            }
             TyKind::Dict(k, v) => CanonTy::Dict(
-                Box::new(self.canonical_ty(tys, *k, next)),
-                Box::new(self.canonical_ty(tys, *v, next)),
+                Box::new(self.canonical_ty_inner(tys, *k, next, truncated)),
+                Box::new(self.canonical_ty_inner(tys, *v, next, truncated)),
             ),
             TyKind::Task { ok, err } => CanonTy::Task(
-                Box::new(self.canonical_ty(tys, *ok, next)),
-                Box::new(self.canonical_ty(tys, *err, next)),
+                Box::new(self.canonical_ty_inner(tys, *ok, next, truncated)),
+                Box::new(self.canonical_ty_inner(tys, *err, next, truncated)),
             ),
             TyKind::Record(row) => {
                 let flat = self.normalize_record_row(row);
                 let mut fs: Vec<(Symbol, CanonTy)> = flat
                     .fields
                     .iter()
-                    .map(|(&k, &v)| (k, self.canonical_ty(tys, v, next)))
+                    .map(|(&k, &v)| (k, self.canonical_ty_inner(tys, v, next, truncated)))
                     .collect();
                 fs.sort_by_key(|(k, _)| *k);
                 CanonTy::Record(fs, flat.tail)
@@ -234,7 +262,12 @@ impl UnifyTable {
                 let mut cs: Vec<(Symbol, Option<CanonTy>)> = flat
                     .cases
                     .iter()
-                    .map(|(&k, &v)| (k, v.map(|t| self.canonical_ty(tys, t, next))))
+                    .map(|(&k, &v)| {
+                        (
+                            k,
+                            v.map(|t| self.canonical_ty_inner(tys, t, next, truncated)),
+                        )
+                    })
                     .collect();
                 cs.sort_by_key(|(k, _)| *k);
                 CanonTy::Variant(cs, flat.tail)
@@ -251,7 +284,7 @@ impl UnifyTable {
                     let mut fs: Vec<(Symbol, CanonTy)> = flat
                         .fields
                         .iter()
-                        .map(|(&k, &v)| (k, self.canonical_ty(tys, v, next)))
+                        .map(|(&k, &v)| (k, self.canonical_ty_inner(tys, v, next, truncated)))
                         .collect();
                     fs.sort_by_key(|(k, _)| *k);
                     (fs, flat.tail)
@@ -261,7 +294,12 @@ impl UnifyTable {
                     let mut cs: Vec<(Symbol, Option<CanonTy>)> = flat
                         .cases
                         .iter()
-                        .map(|(&k, &p)| (k, p.map(|t| self.canonical_ty(tys, t, next))))
+                        .map(|(&k, &p)| {
+                            (
+                                k,
+                                p.map(|t| self.canonical_ty_inner(tys, t, next, truncated)),
+                            )
+                        })
                         .collect();
                     cs.sort_by_key(|(k, _)| *k);
                     (cs, flat.tail)
@@ -270,23 +308,26 @@ impl UnifyTable {
                     *is_async,
                     params
                         .iter()
-                        .map(|&p| self.canonical_ty(tys, p, next))
+                        .map(|&p| self.canonical_ty_inner(tys, p, next, truncated))
                         .collect(),
-                    Box::new(self.canonical_ty(tys, *ret, next)),
+                    Box::new(self.canonical_ty_inner(tys, *ret, next, truncated)),
                     ask_canon,
                     throw_canon,
                     eff.tail,
                 )
             }
-            TyKind::Opaque { def_id, args } => {
-                CanonTy::Opaque(*def_id, self.canonical_args(tys, args, next))
-            }
-            TyKind::Extern { def_id, args } => {
-                CanonTy::Extern(*def_id, self.canonical_args(tys, args, next))
-            }
-            TyKind::Alias { def_id, args } => {
-                CanonTy::Alias(*def_id, self.canonical_args(tys, args, next))
-            }
+            TyKind::Opaque { def_id, args } => CanonTy::Opaque(
+                *def_id,
+                self.canonical_args_inner(tys, args, next, truncated),
+            ),
+            TyKind::Extern { def_id, args } => CanonTy::Extern(
+                *def_id,
+                self.canonical_args_inner(tys, args, next, truncated),
+            ),
+            TyKind::Alias { def_id, args } => CanonTy::Alias(
+                *def_id,
+                self.canonical_args_inner(tys, args, next, truncated),
+            ),
             TyKind::Unknown => CanonTy::Unknown,
             TyKind::Param(tp) => CanonTy::Param(*tp),
             TyKind::Infer(v) => CanonTy::Infer(*v),
@@ -294,16 +335,24 @@ impl UnifyTable {
         }
     }
 
-    fn canonical_args(&self, tys: &TyInterner, args: &[GenericArg], depth: u32) -> Vec<CanonArg> {
+    fn canonical_args_inner(
+        &self,
+        tys: &TyInterner,
+        args: &[GenericArg],
+        depth: u32,
+        truncated: &mut bool,
+    ) -> Vec<CanonArg> {
         args.iter()
             .map(|a| match a {
-                GenericArg::Type(t) => CanonArg::Type(self.canonical_ty(tys, *t, depth)),
+                GenericArg::Type(t) => {
+                    CanonArg::Type(self.canonical_ty_inner(tys, *t, depth, truncated))
+                }
                 GenericArg::RecordRow(r) => {
                     let flat = self.normalize_record_row(r);
                     let mut fs: Vec<(Symbol, CanonTy)> = flat
                         .fields
                         .iter()
-                        .map(|(&k, &v)| (k, self.canonical_ty(tys, v, depth)))
+                        .map(|(&k, &v)| (k, self.canonical_ty_inner(tys, v, depth, truncated)))
                         .collect();
                     fs.sort_by_key(|(k, _)| *k);
                     CanonArg::RecordRow(fs, flat.tail)
@@ -313,7 +362,12 @@ impl UnifyTable {
                     let mut cs: Vec<(Symbol, Option<CanonTy>)> = flat
                         .cases
                         .iter()
-                        .map(|(&k, &p)| (k, p.map(|t| self.canonical_ty(tys, t, depth))))
+                        .map(|(&k, &p)| {
+                            (
+                                k,
+                                p.map(|t| self.canonical_ty_inner(tys, t, depth, truncated)),
+                            )
+                        })
                         .collect();
                     cs.sort_by_key(|(k, _)| *k);
                     CanonArg::VariantRow(cs, flat.tail)

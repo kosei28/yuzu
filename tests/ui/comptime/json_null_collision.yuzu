@@ -1,0 +1,12 @@
+// mode: check-fail
+
+from "std:json" use Json;
+
+pub fn badNestedOption(raw: String) -> Option<Option<Int>> ! { Throw<[#InvalidJson | #TypeMismatch(String)]> } {
+  let _first = Json::decode<Option<Option<Int>>>(raw); //~ ERROR E0502
+  Json::decode<Option<Option<Int>>>(raw) //~ ERROR E0502
+}
+
+pub fn badOptionJsonValue(raw: String) -> Option<Json::Value> ! { Throw<[#InvalidJson | #TypeMismatch(String)]> } {
+  Json::decode<Option<Json::Value>>(raw) //~ ERROR E0502
+}

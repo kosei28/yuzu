@@ -1,0 +1,16 @@
+// mode: check-fail
+
+pub mod Port {
+  pub opaque type T = Int;
+
+  pub comptime fn lit(n: Int) -> T {
+    if n < 1 || n > 65535 {
+      Compile::error("Port out of range");
+    }
+    n
+  }
+}
+
+pub fn makeDynamic(x: Int) -> Port::T {
+  Port::lit(x) //~ ERROR E0503
+}

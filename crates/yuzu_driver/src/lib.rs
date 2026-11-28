@@ -19,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use yuzu_analysis::{analyze_module, analyze_project};
 use yuzu_base::{FileId, FxIndexMap, Interner, SourceFile, Span, fx_index_map};
+use yuzu_comptime::DefaultComptimeEngine;
 use yuzu_diagnostics::{Diagnostic, DiagnosticSink, ErrorCode, Severity};
 use yuzu_hir::{ItemKind, ModuleHir, Visibility, lower_file};
 use yuzu_js::{EmitContext, EmitOutput, ExternalDefAccess, emit_module, emit_module_with_context};
@@ -27,9 +28,10 @@ use yuzu_resolve::{
     resolve_module, resolve_project, topo_sort_files,
 };
 use yuzu_syntax::parse;
-use yuzu_ty::{check_module, check_project};
+use yuzu_ty::{FuelBudget, check_module_with_comptime, check_project_with_comptime};
 
 pub use manifest::{LoadedManifest, Manifest, find_manifest_path, load_manifest};
+pub use yuzu_ty::FuelBudget as ComptimeBudget;
 
 /// Driver-level I/O or configuration error.
 #[derive(Debug, Error)]
@@ -85,6 +87,17 @@ pub fn compile_source(
     source: impl Into<String>,
     emit_js: bool,
 ) -> CompileResult {
+    compile_source_with_budget(name, source, emit_js, FuelBudget::default())
+}
+
+/// Compile a single in-memory `.yuzu` source with an explicit [`FuelBudget`].
+#[must_use]
+pub fn compile_source_with_budget(
+    name: impl Into<String>,
+    source: impl Into<String>,
+    emit_js: bool,
+    budget: FuelBudget,
+) -> CompileResult {
     let file_id = FileId::new(0);
     let file = SourceFile::new(file_id, name, source);
     let mut interner = Interner::new();
@@ -99,7 +112,8 @@ pub fn compile_source(
     let resolved = resolve_module(&lowered.hir, &mut interner);
     sink.extend(resolved.diagnostics.iter().cloned());
 
-    let checked = check_module(&lowered.hir, &resolved, &mut interner);
+    let mut comptime = DefaultComptimeEngine::new(budget);
+    let checked = check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut comptime);
     sink.extend(checked.diagnostics);
 
     let analysis_diags = analyze_module(&checked.tir, &checked.tys, &interner);
@@ -125,6 +139,15 @@ pub fn compile_source(
 pub fn compile_project_entry(
     entry_path: &Path,
     emit_js: bool,
+) -> Result<ProjectCompileResult, DriverError> {
+    compile_project_entry_with_budget(entry_path, emit_js, FuelBudget::default())
+}
+
+/// Check or compile an entry `.yuzu` project with an explicit [`FuelBudget`].
+pub fn compile_project_entry_with_budget(
+    entry_path: &Path,
+    emit_js: bool,
+    budget: FuelBudget,
 ) -> Result<ProjectCompileResult, DriverError> {
     let canonical_entry = canonicalize_best_effort(entry_path);
     let mut sink = DiagnosticSink::new();
@@ -249,7 +272,9 @@ pub fn compile_project_entry(
     let resolved = resolve_project(&hir_refs, &order, &import_map, &mut interner);
     sink.extend(resolved.diagnostics.iter().cloned());
 
-    let checked = check_project(&hir_refs, &resolved, &mut interner);
+    let mut comptime = DefaultComptimeEngine::new(budget);
+    let mut checked =
+        check_project_with_comptime(&hir_refs, &resolved, &mut interner, &mut comptime);
     sink.extend(checked.diagnostics.iter().cloned());
 
     let analysis_diags = analyze_project(&checked, &interner);
@@ -270,7 +295,13 @@ pub fn compile_project_entry(
             out_rel_paths.insert(fid, mjs_rel);
         }
 
-        let export_table = build_export_access_table(&resolved, &interner);
+        let mut export_table = build_export_access_table(&resolved, &interner);
+        export_cross_file_specialized_privates(
+            &mut checked,
+            &resolved,
+            &mut export_table,
+            &mut interner,
+        );
         for &fid in &order {
             let Some(tir_mod) = checked.modules.get(&fid) else {
                 continue;
@@ -296,7 +327,16 @@ pub fn build_file(
     input_path: &Path,
     out_dir: &Path,
 ) -> Result<(ProjectCompileResult, Option<PathBuf>), DriverError> {
-    let result = compile_project_entry(input_path, true)?;
+    build_file_with_budget(input_path, out_dir, FuelBudget::default())
+}
+
+/// Build a `.yuzu` file and all transitive local dependencies with an explicit [`FuelBudget`].
+pub fn build_file_with_budget(
+    input_path: &Path,
+    out_dir: &Path,
+    budget: FuelBudget,
+) -> Result<(ProjectCompileResult, Option<PathBuf>), DriverError> {
+    let result = compile_project_entry_with_budget(input_path, true, budget)?;
     if result.has_errors() || result.emitted.is_empty() {
         return Ok((result, None));
     }
@@ -309,6 +349,7 @@ pub fn build_file(
     let mut any_runtime = false;
     let mut any_core = false;
     let mut any_async = false;
+    let mut any_json = false;
     let mut entry_mjs = None;
 
     for (&fid, (rel_path, out)) in &result.emitted {
@@ -326,18 +367,19 @@ pub fn build_file(
         any_runtime |= out.needs_runtime;
         any_core |= out.needs_core;
         any_async |= out.needs_async;
+        any_json |= out.needs_json;
         if fid == result.entry_file {
             entry_mjs = Some(full_out);
         }
     }
 
-    if any_runtime || any_core || any_async {
+    if any_runtime || any_core || any_async || any_json {
         let std_dir = out_dir.join("_std");
         fs::create_dir_all(&std_dir).map_err(|source| DriverError::Io {
             path: std_dir.clone(),
             source,
         })?;
-        if any_runtime {
+        if any_runtime || any_json {
             let rt_path = std_dir.join("runtime.mjs");
             fs::write(&rt_path, yuzu_std::RUNTIME_MJS).map_err(|source| DriverError::Io {
                 path: rt_path,
@@ -355,6 +397,13 @@ pub fn build_file(
             let async_path = std_dir.join("async.mjs");
             fs::write(&async_path, yuzu_std::ASYNC_MJS).map_err(|source| DriverError::Io {
                 path: async_path,
+                source,
+            })?;
+        }
+        if any_json {
+            let json_path = std_dir.join("json_bridge.mjs");
+            fs::write(&json_path, yuzu_std::JSON_BRIDGE_MJS).map_err(|source| DriverError::Io {
+                path: json_path,
                 source,
             })?;
         }
@@ -421,6 +470,178 @@ fn collect_imports_in_items(
             }
             _ => {}
         }
+    }
+}
+
+/// When a cross-file `pub fn<comptime T: type>` is specialized into a caller file, its body
+/// may legally reference private helper functions or `const`s defined in the template's module.
+/// Synthesize internal `$yuzu_priv_<id>` exports on the defining file so ESM links cleanly.
+fn export_cross_file_specialized_privates(
+    checked: &mut yuzu_ty::TirProject,
+    resolved: &ResolvedProject,
+    export_table: &mut FxIndexMap<DefId, (FileId, String, Vec<String>)>,
+    interner: &mut Interner,
+) {
+    let mut needed: Vec<(FileId, DefId)> = Vec::new();
+    for (&cur_file, tir_mod) in &checked.modules {
+        let mut refs = Vec::new();
+        collect_def_refs_in_items(&tir_mod.items, &mut refs);
+        for def_id in refs {
+            if export_table.contains_key(&def_id) {
+                continue;
+            }
+            if let Some(def_info) = resolved.defs.get(def_id.0 as usize)
+                && def_info.file != cur_file
+                && matches!(
+                    def_info.kind,
+                    DefKind::Fn | DefKind::ExternFn | DefKind::Const
+                )
+            {
+                needed.push((def_info.file, def_id));
+            }
+        }
+    }
+    for (owner_file, def_id) in needed {
+        if export_table.contains_key(&def_id) {
+            continue;
+        }
+        let alias_str = format!("$yuzu_priv_{}", def_id.0);
+        let alias_sym = interner.intern(&alias_str);
+        if let Some(owner_mod) = checked.modules.get_mut(&owner_file) {
+            owner_mod.reexports.push(yuzu_ty::TirReexport {
+                owner: ScopeOwner::File(owner_file),
+                target: def_id,
+                alias: alias_sym,
+                from_file: None,
+                is_namespace: false,
+            });
+            export_table.insert(def_id, (owner_file, alias_str, Vec::new()));
+        }
+    }
+}
+
+fn collect_def_refs_in_items(items: &[yuzu_ty::TirItem], out: &mut Vec<DefId>) {
+    for item in items {
+        match item {
+            yuzu_ty::TirItem::Mod(m) => collect_def_refs_in_items(&m.items, out),
+            yuzu_ty::TirItem::Const(c) => collect_def_refs_in_expr(&c.value, out),
+            yuzu_ty::TirItem::Fn(f) => collect_def_refs_in_expr(&f.body, out),
+            yuzu_ty::TirItem::ExternBlock(_) => {}
+        }
+    }
+}
+
+fn collect_def_refs_in_expr(expr: &yuzu_ty::TirExpr, out: &mut Vec<DefId>) {
+    match &expr.kind {
+        yuzu_ty::TirExprKind::DefRef(d) => out.push(*d),
+        yuzu_ty::TirExprKind::Variant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_def_refs_in_expr(p, out);
+            }
+        }
+        yuzu_ty::TirExprKind::Record { spread, fields } => {
+            if let Some(s) = spread {
+                collect_def_refs_in_expr(s, out);
+            }
+            for (_, v) in fields {
+                collect_def_refs_in_expr(v, out);
+            }
+        }
+        yuzu_ty::TirExprKind::Array(xs) | yuzu_ty::TirExprKind::Tuple(xs) => {
+            for x in xs {
+                collect_def_refs_in_expr(x, out);
+            }
+        }
+        yuzu_ty::TirExprKind::Unary { expr: inner, .. }
+        | yuzu_ty::TirExprKind::Throw(inner)
+        | yuzu_ty::TirExprKind::Await(inner)
+        | yuzu_ty::TirExprKind::Field { base: inner, .. }
+        | yuzu_ty::TirExprKind::EffectAdapt { inner, .. }
+        | yuzu_ty::TirExprKind::Closure { body: inner, .. } => {
+            collect_def_refs_in_expr(inner, out);
+        }
+        yuzu_ty::TirExprKind::Binary { lhs, rhs, .. } => {
+            collect_def_refs_in_expr(lhs, out);
+            collect_def_refs_in_expr(rhs, out);
+        }
+        yuzu_ty::TirExprKind::Call { callee, args, .. } => {
+            collect_def_refs_in_expr(callee, out);
+            for a in args {
+                collect_def_refs_in_expr(a, out);
+            }
+        }
+        yuzu_ty::TirExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                collect_def_refs_in_stmt(s, out);
+            }
+            if let Some(t) = tail {
+                collect_def_refs_in_expr(t, out);
+            }
+        }
+        yuzu_ty::TirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_def_refs_in_expr(cond, out);
+            collect_def_refs_in_expr(then_branch, out);
+            if let Some(e) = else_branch {
+                collect_def_refs_in_expr(e, out);
+            }
+        }
+        yuzu_ty::TirExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_def_refs_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_def_refs_in_expr(g, out);
+                }
+                collect_def_refs_in_expr(&arm.body, out);
+            }
+        }
+        yuzu_ty::TirExprKind::Try { body, arms, .. } => {
+            collect_def_refs_in_expr(body, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_def_refs_in_expr(g, out);
+                }
+                collect_def_refs_in_expr(&arm.body, out);
+            }
+        }
+        yuzu_ty::TirExprKind::Provide { env, body, .. } => {
+            collect_def_refs_in_expr(env, out);
+            collect_def_refs_in_expr(body, out);
+        }
+        yuzu_ty::TirExprKind::Literal(_)
+        | yuzu_ty::TirExprKind::Local(_)
+        | yuzu_ty::TirExprKind::StdBuiltin(_)
+        | yuzu_ty::TirExprKind::PerformAsk
+        | yuzu_ty::TirExprKind::Error => {}
+    }
+}
+
+fn collect_def_refs_in_stmt(stmt: &yuzu_ty::TirStmt, out: &mut Vec<DefId>) {
+    match stmt {
+        yuzu_ty::TirStmt::Let { value, .. }
+        | yuzu_ty::TirStmt::Assign { value, .. }
+        | yuzu_ty::TirStmt::Expr(value)
+        | yuzu_ty::TirStmt::Throw(value)
+        | yuzu_ty::TirStmt::Detach { body: value } => collect_def_refs_in_expr(value, out),
+        yuzu_ty::TirStmt::For { iter, body, .. } => {
+            collect_def_refs_in_expr(iter, out);
+            collect_def_refs_in_expr(body, out);
+        }
+        yuzu_ty::TirStmt::While { cond, body } => {
+            collect_def_refs_in_expr(cond, out);
+            collect_def_refs_in_expr(body, out);
+        }
+        yuzu_ty::TirStmt::Return(e) => {
+            if let Some(expr) = e {
+                collect_def_refs_in_expr(expr, out);
+            }
+        }
+        yuzu_ty::TirStmt::Break | yuzu_ty::TirStmt::Continue => {}
     }
 }
 

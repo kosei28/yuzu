@@ -11,7 +11,9 @@ use ariadne::{Cache, Color, Label, Report, ReportKind, Source};
 use clap::{Parser, Subcommand, ValueEnum};
 use yuzu_base::{FileId, FxIndexMap, SourceFile, fx_index_map};
 use yuzu_diagnostics::{Diagnostic, ErrorCode, LabelStyle, Severity};
-use yuzu_driver::{build_file, compile_project_entry};
+use yuzu_driver::{
+    ComptimeBudget, build_file, build_file_with_budget, compile_project_entry_with_budget,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "yuzu", version, about = "Yuzu programming language compiler")]
@@ -33,6 +35,8 @@ enum Commands {
         file: PathBuf,
         #[arg(long, value_enum, default_value_t = MessageFormat::Human)]
         message_format: MessageFormat,
+        #[arg(long)]
+        comptime_limit: Option<u64>,
     },
     /// Compile a Yuzu file (and its imported modules) to ES Modules (.mjs)
     Build {
@@ -41,6 +45,8 @@ enum Commands {
         out_dir: PathBuf,
         #[arg(long, value_enum, default_value_t = MessageFormat::Human)]
         message_format: MessageFormat,
+        #[arg(long)]
+        comptime_limit: Option<u64>,
     },
     /// Compile and execute a Yuzu file's exported `main()` via Node.js
     Run { file: PathBuf },
@@ -64,8 +70,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
         Commands::Check {
             file,
             message_format,
+            comptime_limit,
         } => {
-            let res = compile_project_entry(&file, false)?;
+            let budget = comptime_limit
+                .map_or_else(ComptimeBudget::default, ComptimeBudget::with_step_limit);
+            let res = compile_project_entry_with_budget(&file, false, budget)?;
             render_diagnostics(&res.files, &res.diagnostics, message_format)?;
             Ok(if res.has_errors() {
                 ExitCode::from(1)
@@ -77,8 +86,11 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             file,
             out_dir,
             message_format,
+            comptime_limit,
         } => {
-            let (res, out_path) = build_file(&file, &out_dir)?;
+            let budget = comptime_limit
+                .map_or_else(ComptimeBudget::default, ComptimeBudget::with_step_limit);
+            let (res, out_path) = build_file_with_budget(&file, &out_dir, budget)?;
             render_diagnostics(&res.files, &res.diagnostics, message_format)?;
             if res.has_errors() {
                 return Ok(ExitCode::from(1));
