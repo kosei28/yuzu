@@ -1,0 +1,59 @@
+name: Issue Dependency Sync
+
+on:
+  issues:
+    types: [closed]
+  schedule:
+    - cron: "0 0 * * *"
+
+permissions:
+  issues: write
+  pull-requests: read
+
+jobs:
+  sync:
+    name: Unblock dependent issues & recover stale claims
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync blocked issues
+        if: github.event_name == 'issues'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          repo = os.environ["REPO"]
+          blocked = json.loads(subprocess.check_output([
+              "gh", "issue", "list", "--repo", repo,
+              "--state", "open", "--label", "status:blocked",
+              "--json", "number,body", "--limit", "100"
+          ], text=True))
+
+          for issue in blocked:
+              body = issue.get("body") or ""
+              deps = re.findall(r"Depends on #(\d+)", body)
+              if not deps:
+                  continue
+              all_closed = True
+              for dep in deps:
+                  state = subprocess.check_output([
+                      "gh", "issue", "view", dep, "--repo", repo,
+                      "--json", "state", "--jq", ".state"
+                  ], text=True).strip()
+                  if state != "CLOSED":
+                      all_closed = False
+                      break
+              if all_closed:
+                  num = str(issue["number"])
+                  print(f"Unblocking #{num}")
+                  subprocess.run([
+                      "gh", "issue", "edit", num, "--repo", repo,
+                      "--remove-label", "status:blocked",
+                      "--add-label", "status:ready"
+                  ], check=True)
+                  subprocess.run([
+                      "gh", "issue", "comment", num, "--repo", repo,
+                      "--body", "All dependencies are closed; automatically moved from `status:blocked` to `status:ready`."
+                  ], check=True)
+          PY
