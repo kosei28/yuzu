@@ -87,6 +87,17 @@ impl HygieneScope {
         }
     }
 
+    /// Create a [`HygieneScope`] pre-seeded with outer/top-level JS names so local bindings
+    /// never shadow them (preventing JS TDZ crashes and accidental capture across flattened blocks).
+    #[must_use]
+    pub fn with_reserved<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut scope = Self::new();
+        for name in names {
+            scope.used.insert(name.to_owned());
+        }
+        scope
+    }
+
     /// Register a [`LocalId`] with its Yuzu source name, disambiguating shadows deterministically.
     pub fn bind_local(&mut self, id: LocalId, raw_name: &str) -> String {
         let base = sanitize_ident(raw_name);

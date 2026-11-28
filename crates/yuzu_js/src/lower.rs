@@ -35,6 +35,11 @@ pub fn emit_module(module: &TirModule, interner: &Interner) -> EmitOutput {
 
     let mut stmts = Vec::new();
     emitter.emit_items(&module.items, &mut stmts, true);
+    for reexp in &module.reexports {
+        let local = emitter.def_name(reexp.target);
+        let exported = emitter.interner.resolve(reexp.alias).to_owned();
+        stmts.push(JsStmt::ExportAlias { local, exported });
+    }
 
     let mut imports = Vec::new();
     if !emitter.runtime_imports.is_empty() {
@@ -150,7 +155,8 @@ impl Emitter<'_> {
                     });
                 }
                 TirItem::Const(c) => {
-                    let prev_hygiene = std::mem::take(&mut self.hygiene);
+                    let fresh = self.new_fn_hygiene();
+                    let prev_hygiene = std::mem::replace(&mut self.hygiene, fresh);
                     let mut init_stmts = Vec::new();
                     let val = self.lower_expr_to_value(&c.value, &mut init_stmts);
                     out.extend(init_stmts);
@@ -170,8 +176,13 @@ impl Emitter<'_> {
         }
     }
 
+    fn new_fn_hygiene(&self) -> HygieneScope {
+        HygieneScope::with_reserved(self.def_names.values().map(String::as_str))
+    }
+
     fn emit_fn(&mut self, f: &TirFn, out: &mut Vec<JsStmt>, is_root: bool) {
-        let prev_hygiene = std::mem::take(&mut self.hygiene);
+        let fresh = self.new_fn_hygiene();
+        let prev_hygiene = std::mem::replace(&mut self.hygiene, fresh);
         let params: Vec<String> = f
             .params
             .iter()
@@ -313,6 +324,49 @@ impl Emitter<'_> {
                 }
             }
             TirExprKind::Binary { op, lhs, rhs } => {
+                // Preserve strict short-circuit semantics for `&&` / `||` when RHS needs statements
+                if matches!(op, ResolvedBinOp::BoolAnd | ResolvedBinOp::BoolOr) {
+                    let l = self.lower_expr_to_value(lhs, stmts);
+                    let mut rhs_stmts = Vec::new();
+                    let r = self.lower_expr_to_value(rhs, &mut rhs_stmts);
+                    if rhs_stmts.is_empty() {
+                        let js_op = if *op == ResolvedBinOp::BoolAnd {
+                            "&&"
+                        } else {
+                            "||"
+                        };
+                        return JsExpr::Binary {
+                            op: js_op,
+                            lhs: Box::new(l),
+                            rhs: Box::new(r),
+                        };
+                    }
+                    let tmp = self.hygiene.fresh_temp();
+                    stmts.push(JsStmt::VarDecl {
+                        is_export: false,
+                        is_const: false,
+                        pat: JsPat::Ident(tmp.clone()),
+                        init: Some(l),
+                    });
+                    let cond = if *op == ResolvedBinOp::BoolAnd {
+                        JsExpr::Ident(tmp.clone())
+                    } else {
+                        JsExpr::Unary {
+                            op: "!",
+                            expr: Box::new(JsExpr::Ident(tmp.clone())),
+                        }
+                    };
+                    rhs_stmts.push(JsStmt::Assign {
+                        target: tmp.clone(),
+                        value: r,
+                    });
+                    stmts.push(JsStmt::If {
+                        cond,
+                        then_body: rhs_stmts,
+                        else_body: None,
+                    });
+                    return JsExpr::Ident(tmp);
+                }
                 let l = self.lower_expr_to_value(lhs, stmts);
                 let r = self.lower_expr_to_value(rhs, stmts);
                 match op {

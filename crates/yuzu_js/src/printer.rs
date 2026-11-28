@@ -170,8 +170,23 @@ impl Printer {
             }
             JsStmt::Expr(expr) => {
                 self.write_indent();
+                let needs_parens = matches!(expr, JsExpr::Object(_));
+                if needs_parens {
+                    self.out.push('(');
+                }
                 self.print_expr(expr);
+                if needs_parens {
+                    self.out.push(')');
+                }
                 self.out.push_str(";\n");
+            }
+            JsStmt::ExportAlias { local, exported } => {
+                self.write_indent();
+                if local == exported {
+                    let _ = writeln!(self.out, "export {{ {local} }};");
+                } else {
+                    let _ = writeln!(self.out, "export {{ {local} as {exported} }};");
+                }
             }
         }
     }
@@ -296,10 +311,11 @@ impl Printer {
             }
             JsExpr::Unary { op, expr } => {
                 self.out.push_str(op);
-                let needs_parens = matches!(
-                    expr.as_ref(),
-                    JsExpr::Binary { .. } | JsExpr::Unary { .. } | JsExpr::Arrow { .. }
-                );
+                let needs_parens = match expr.as_ref() {
+                    JsExpr::Binary { .. } | JsExpr::Unary { .. } | JsExpr::Arrow { .. } => true,
+                    JsExpr::Number(s) | JsExpr::BigInt(s) => s.starts_with('-'),
+                    _ => false,
+                };
                 if needs_parens {
                     self.out.push('(');
                 }
@@ -360,7 +376,7 @@ fn escape_js_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\0' => out.push_str("\\0"),
+            '\0' => out.push_str("\\u0000"),
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }

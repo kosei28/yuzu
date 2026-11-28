@@ -4,15 +4,16 @@ use yuzu_diagnostics::ErrorCode;
 
 use crate::SyntaxKind;
 
-use super::Parser;
+use super::{CompletedMarker, Parser};
 
 impl Parser<'_> {
-    pub(super) fn parse_block(&mut self) {
+    pub(super) fn parse_block(&mut self) -> CompletedMarker {
         let m = self.start();
         if !self.expect(SyntaxKind::L_BRACE) {
-            self.complete(m, SyntaxKind::BLOCK);
-            return;
+            return self.complete(m, SyntaxKind::BLOCK);
         }
+        let prev = self.allow_brace_closure;
+        self.allow_brace_closure = true;
         while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
             let before = self.pos;
             self.parse_stmt_or_tail_expr();
@@ -23,8 +24,9 @@ impl Parser<'_> {
                 self.complete(err, SyntaxKind::ERROR_NODE);
             }
         }
+        self.allow_brace_closure = prev;
         self.expect(SyntaxKind::R_BRACE);
-        self.complete(m, SyntaxKind::BLOCK);
+        self.complete(m, SyntaxKind::BLOCK)
     }
 
     fn parse_stmt_or_tail_expr(&mut self) {
@@ -62,7 +64,7 @@ impl Parser<'_> {
             SyntaxKind::KW_WHILE => {
                 let m = self.start();
                 self.bump();
-                self.parse_expr();
+                self.parse_header_expr();
                 self.parse_block();
                 self.complete(m, SyntaxKind::WHILE_STMT);
             }
@@ -148,7 +150,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::KW_FOR);
         self.parse_pat();
         self.expect(SyntaxKind::KW_IN);
-        self.parse_expr();
+        self.parse_header_expr();
         self.parse_block();
         self.complete(m, SyntaxKind::FOR_STMT);
     }

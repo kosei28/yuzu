@@ -93,6 +93,16 @@ pub struct ModMember {
 /// Member table keyed by enclosing module (`None` = file root).
 pub type ModMembersMap = FxIndexMap<Option<DefId>, FxIndexMap<Symbol, ModMember>>;
 
+/// Local `use` / `pub use` re-export recorded for codegen.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Reexport {
+    pub owner_mod: Option<DefId>,
+    pub target_kind: DefKind,
+    pub target_id: DefId,
+    pub alias: Symbol,
+    pub visibility: Visibility,
+}
+
 /// Output of resolving a single [`ModuleHir`].
 #[derive(Clone, Debug)]
 pub struct ResolvedModule {
@@ -100,9 +110,11 @@ pub struct ResolvedModule {
     pub item_defs: FxIndexMap<ItemId, DefId>,
     /// Members of each inline `mod` (keyed by module `DefId`, or `None` for file root).
     pub mod_members: ModMembersMap,
+    pub reexports: Vec<Reexport>,
     pub expr_res: FxIndexMap<ExprId, Res>,
     pub type_res: FxIndexMap<TypeExprId, Res>,
     pub pat_locals: FxIndexMap<PatId, LocalId>,
+    pub stmt_locals: FxIndexMap<StmtId, LocalId>,
     pub param_locals: FxIndexMap<(ItemId, usize), LocalId>,
     pub closure_param_locals: FxIndexMap<(ExprId, usize), LocalId>,
     pub assign_targets: FxIndexMap<StmtId, LocalId>,
@@ -119,9 +131,11 @@ pub fn resolve_module(hir: &ModuleHir, interner: &Interner) -> ResolvedModule {
         defs: Vec::new(),
         item_defs: fx_index_map(),
         mod_members: fx_index_map(),
+        reexports: Vec::new(),
         expr_res: fx_index_map(),
         type_res: fx_index_map(),
         pat_locals: fx_index_map(),
+        stmt_locals: fx_index_map(),
         param_locals: fx_index_map(),
         closure_param_locals: fx_index_map(),
         assign_targets: fx_index_map(),
@@ -142,9 +156,11 @@ pub fn resolve_module(hir: &ModuleHir, interner: &Interner) -> ResolvedModule {
         defs: r.defs,
         item_defs: r.item_defs,
         mod_members: r.mod_members,
+        reexports: r.reexports,
         expr_res: r.expr_res,
         type_res: r.type_res,
         pat_locals: r.pat_locals,
+        stmt_locals: r.stmt_locals,
         param_locals: r.param_locals,
         closure_param_locals: r.closure_param_locals,
         assign_targets: r.assign_targets,
@@ -159,9 +175,11 @@ struct Resolver<'a> {
     defs: Vec<DefInfo>,
     item_defs: FxIndexMap<ItemId, DefId>,
     mod_members: ModMembersMap,
+    reexports: Vec<Reexport>,
     expr_res: FxIndexMap<ExprId, Res>,
     type_res: FxIndexMap<TypeExprId, Res>,
     pat_locals: FxIndexMap<PatId, LocalId>,
+    stmt_locals: FxIndexMap<StmtId, LocalId>,
     param_locals: FxIndexMap<(ItemId, usize), LocalId>,
     closure_param_locals: FxIndexMap<(ExprId, usize), LocalId>,
     assign_targets: FxIndexMap<StmtId, LocalId>,
@@ -308,14 +326,36 @@ impl Resolver<'_> {
                                 .mod_members
                                 .entry(owner_mod)
                                 .or_insert_with(fx_index_map);
-                            members.insert(
-                                binding.alias,
-                                ModMember {
-                                    kind,
-                                    def_id: target_id,
+                            if let Some(prev) = members.get(&binding.alias) {
+                                let prev_span = self.defs[prev.def_id.0 as usize].span;
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0202,
+                                        format!(
+                                            "duplicate binding `{}` in module scope",
+                                            self.interner.resolve(binding.alias)
+                                        ),
+                                    )
+                                    .with_primary_label(span, "re-imported here")
+                                    .with_secondary_label(prev_span, "first defined here"),
+                                );
+                            } else {
+                                members.insert(
+                                    binding.alias,
+                                    ModMember {
+                                        kind,
+                                        def_id: target_id,
+                                        visibility: item.visibility,
+                                    },
+                                );
+                                self.reexports.push(Reexport {
+                                    owner_mod,
+                                    target_kind: kind,
+                                    target_id,
+                                    alias: binding.alias,
                                     visibility: item.visibility,
-                                },
-                            );
+                                });
+                            }
                         }
                     }
                 }
@@ -406,7 +446,24 @@ impl Resolver<'_> {
                 return Res::Prim(prim);
             }
         }
-        self.resolve_path(segments, span)
+        let res = self.resolve_path(segments, span);
+        if let Res::Def(kind, _) = res
+            && !matches!(
+                kind,
+                DefKind::TypeAlias | DefKind::OpaqueType | DefKind::ExternType
+            )
+        {
+            let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
+            self.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0200,
+                    format!("expected a type, found {kind:?} `{}`", full.join("::")),
+                )
+                .with_primary_label(span, "not a type"),
+            );
+            return Res::Error;
+        }
+        res
     }
 
     fn resolve_expr(&mut self, expr_id: ExprId) {
@@ -548,7 +605,8 @@ impl Resolver<'_> {
                 self.resolve_type(c.ty);
                 self.resolve_expr(c.value);
                 let span = self.hir.source_map.stmt_span(stmt_id);
-                self.alloc_local(c.name, false, span);
+                let lid = self.alloc_local(c.name, false, span);
+                self.stmt_locals.insert(stmt_id, lid);
             }
             Stmt::Assign {
                 target,
@@ -656,14 +714,36 @@ impl Resolver<'_> {
         {
             return Res::Local(lid);
         }
-        if segments.len() == 2 {
+        // Check lexical module chain first so local modules can shadow prelude names
+        let shadowed_in_lexical = segments.first().is_some_and(|first| {
+            self.mod_stack.iter().rev().any(|mod_opt| {
+                self.mod_members
+                    .get(mod_opt)
+                    .is_some_and(|m| m.contains_key(first))
+            })
+        });
+        if !shadowed_in_lexical && segments.len() == 2 {
             let m = self.interner.resolve(segments[0]);
             let f = self.interner.resolve(segments[1]);
             if let Some(builtin) = StdBuiltinFn::lookup(m, f) {
                 return Res::StdFn(builtin);
             }
         }
-        self.resolve_path(segments, span)
+        let res = self.resolve_path(segments, span);
+        if let Res::Def(kind, _) = res
+            && !matches!(kind, DefKind::Fn | DefKind::Const)
+        {
+            let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
+            self.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0200,
+                    format!("expected a value, found {kind:?} `{}`", full.join("::")),
+                )
+                .with_primary_label(span, "not a value"),
+            );
+            return Res::Error;
+        }
+        res
     }
 
     /// Resolve a possibly qualified path using lexical inline `mod` scoping and `pub` checks.

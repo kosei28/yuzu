@@ -184,6 +184,10 @@ impl UnifyTable {
                 self.unify(tys, interner, k1, k2, span, diagnostics);
                 self.unify(tys, interner, v1, v2, span, diagnostics);
             }
+            (TyKind::Task { ok: o1, err: e1 }, TyKind::Task { ok: o2, err: e2 }) => {
+                self.unify(tys, interner, o1, o2, span, diagnostics);
+                self.unify(tys, interner, e1, e2, span, diagnostics);
+            }
             (TyKind::Tuple(t1), TyKind::Tuple(t2)) if t1.len() == t2.len() => {
                 for (e1, e2) in t1.into_iter().zip(t2) {
                     self.unify(tys, interner, e1, e2, span, diagnostics);

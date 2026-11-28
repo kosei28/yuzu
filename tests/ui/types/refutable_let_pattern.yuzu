@@ -1,0 +1,7 @@
+// mode: check-fail
+// expect-error: E0300
+
+pub fn bad() -> Int {
+  let 42 = "hi"; //~ ERROR E0300: refutable pattern
+  1
+}

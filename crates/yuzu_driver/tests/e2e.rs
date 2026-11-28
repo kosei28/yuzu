@@ -190,3 +190,109 @@ pub fn main() -> {
     assert_eq!(res["arrOob"], serde_json::json!({ "type": "None" }));
     Ok(())
 }
+
+#[test]
+fn e2e_reviewer_regressions_execute_cleanly_on_nodejs() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+type OutInt = AliasInt;
+type AliasInt = Int;
+
+const BASE: OutInt = 10;
+
+fn foo(n: Int) -> Int {
+  n * 3
+}
+
+mod internal {
+  pub fn doubleIt(x: Int) -> Int {
+    x * 2
+  }
+}
+
+pub use internal::{doubleIt as exportedDouble};
+
+fn earlyRet(x: Int) -> Int {
+  if (x < 0) {
+    return -1;
+  }
+  x * 2
+}
+
+pub fn main() -> {
+  parenIf: Int,
+  parenWhile: Int,
+  localConst: Int,
+  shortCircuit: Int,
+  shadowBase: Int,
+  noTdz: Int,
+  doubleNeg: Int,
+  earlyNeg: Int,
+  reexported: Int,
+} {
+  // Parenthesized control-flow headers
+  let parenIf = if (BASE > 5) { 100 } else { 0 };
+  let mut w = 0;
+  while (w < 3) {
+    w = w + 1;
+  }
+  let parenWhile = w;
+
+  // Local const statement
+  const LOCAL_K: Int = 7;
+  let localConst = LOCAL_K + 1;
+
+  // Short-circuit `&&` and `||` with side-effecting block RHS
+  let mut sideEffect = 0;
+  let _a = false && {
+    sideEffect = sideEffect + 1;
+    true
+  };
+  let _b = true || {
+    sideEffect = sideEffect + 10;
+    false
+  };
+  let shortCircuit = sideEffect;
+
+  // Shadowing top-level const/fn inside flattened block must not capture or TDZ
+  let shadowBase = {
+    let BASE = 99;
+    BASE
+  } + BASE;
+
+  let firstCall = foo(4);
+  let foo = 5;
+  let noTdz = firstCall + foo;
+
+  // `-(-1)` must not emit `--1`, and statement-position record must be parenthesized
+  let doubleNeg = -(-1) + -(-4);
+  { a: 1, b: 2 };
+
+  let earlyNeg = earlyRet(-5);
+  let reexported = exportedDouble(21);
+
+  {
+    parenIf,
+    parenWhile,
+    localConst,
+    shortCircuit,
+    shadowBase,
+    noTdz,
+    doubleNeg,
+    earlyNeg,
+    reexported,
+  }
+}
+"#;
+
+    let res = run_yuzu_e2e("reviewer_regressions", src)?;
+    assert_eq!(res["parenIf"], 100);
+    assert_eq!(res["parenWhile"], 3);
+    assert_eq!(res["localConst"], 8);
+    assert_eq!(res["shortCircuit"], 0);
+    assert_eq!(res["shadowBase"], 109);
+    assert_eq!(res["noTdz"], 17);
+    assert_eq!(res["doubleNeg"], 5);
+    assert_eq!(res["earlyNeg"], -1);
+    assert_eq!(res["reexported"], 42);
+    Ok(())
+}

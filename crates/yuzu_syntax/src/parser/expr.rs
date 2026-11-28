@@ -34,6 +34,14 @@ impl Parser<'_> {
         self.parse_expr_bp(0)
     }
 
+    pub(super) fn parse_header_expr(&mut self) -> Option<CompletedMarker> {
+        let prev = self.allow_brace_closure;
+        self.allow_brace_closure = false;
+        let res = self.parse_expr_bp(0);
+        self.allow_brace_closure = prev;
+        res
+    }
+
     fn parse_expr_bp(&mut self, min_bp: u8) -> Option<CompletedMarker> {
         let mut lhs = self.parse_prefix_or_postfix()?;
         let mut prev_non_assoc_bp: Option<u8> = None;
@@ -166,18 +174,7 @@ impl Parser<'_> {
                 if self.is_record_literal_start() {
                     Some(self.parse_record_expr())
                 } else {
-                    let m = self.start();
-                    self.bump();
-                    while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
-                        let before = self.pos;
-                        self.parse_block_item_inline();
-                        if self.pos == before {
-                            self.error_at_current(ErrorCode::E0104, "unexpected token in block");
-                            self.bump();
-                        }
-                    }
-                    self.expect(SyntaxKind::R_BRACE);
-                    Some(self.complete(m, SyntaxKind::BLOCK))
+                    Some(self.parse_block())
                 }
             }
             SyntaxKind::L_BRACKET => {
@@ -242,7 +239,7 @@ impl Parser<'_> {
             SyntaxKind::KW_PROVIDE => {
                 let m = self.start();
                 self.bump();
-                self.parse_expr();
+                self.parse_header_expr();
                 self.parse_block();
                 Some(self.complete(m, SyntaxKind::PROVIDE_EXPR))
             }
@@ -256,130 +253,6 @@ impl Parser<'_> {
                 self.error_at_current(ErrorCode::E0104, "expected expression");
                 None
             }
-        }
-    }
-
-    fn parse_block_item_inline(&mut self) {
-        // Reuses statement parser inside expression-position block
-        // Wrap single statement via stmt logic
-        match self.current() {
-            SyntaxKind::KW_LET
-            | SyntaxKind::KW_CONST
-            | SyntaxKind::KW_FOR
-            | SyntaxKind::KW_WHILE
-            | SyntaxKind::KW_DETACH
-            | SyntaxKind::KW_RETURN
-            | SyntaxKind::KW_THROW
-            | SyntaxKind::KW_BREAK
-            | SyntaxKind::KW_CONTINUE => {
-                // Delegate via block statement helper
-                self.parse_inline_block_stmt();
-            }
-            SyntaxKind::KW_COMPTIME if self.nth(1) == SyntaxKind::KW_FOR => {
-                self.parse_inline_block_stmt();
-            }
-            SyntaxKind::IDENT if self.nth(1) == SyntaxKind::EQ => {
-                self.parse_inline_block_stmt();
-            }
-            _ => {
-                if let Some(expr) = self.parse_expr() {
-                    if self.at(SyntaxKind::SEMI) {
-                        let stmt = self.precede(expr);
-                        self.bump();
-                        self.complete(stmt, SyntaxKind::EXPR_STMT);
-                    }
-                }
-            }
-        }
-    }
-
-    fn parse_inline_block_stmt(&mut self) {
-        match self.current() {
-            SyntaxKind::KW_LET => {
-                let m = self.start();
-                self.bump();
-                self.eat(SyntaxKind::KW_MUT);
-                self.parse_pat();
-                if self.eat(SyntaxKind::COLON) {
-                    self.parse_type();
-                }
-                self.expect(SyntaxKind::EQ);
-                self.parse_expr();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::LET_STMT);
-            }
-            SyntaxKind::KW_CONST => {
-                let m = self.start();
-                self.bump();
-                self.expect(SyntaxKind::IDENT);
-                self.expect(SyntaxKind::COLON);
-                self.parse_type();
-                self.expect(SyntaxKind::EQ);
-                self.parse_expr();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::CONST_DECL);
-            }
-            SyntaxKind::KW_FOR | SyntaxKind::KW_COMPTIME => {
-                let m = self.start();
-                self.eat(SyntaxKind::KW_COMPTIME);
-                self.expect(SyntaxKind::KW_FOR);
-                self.parse_pat();
-                self.expect(SyntaxKind::KW_IN);
-                self.parse_expr();
-                self.parse_block();
-                self.complete(m, SyntaxKind::FOR_STMT);
-            }
-            SyntaxKind::KW_WHILE => {
-                let m = self.start();
-                self.bump();
-                self.parse_expr();
-                self.parse_block();
-                self.complete(m, SyntaxKind::WHILE_STMT);
-            }
-            SyntaxKind::KW_DETACH => {
-                let m = self.start();
-                self.bump();
-                self.parse_block();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::DETACH_STMT);
-            }
-            SyntaxKind::KW_RETURN => {
-                let m = self.start();
-                self.bump();
-                if !self.at(SyntaxKind::SEMI) && !self.at(SyntaxKind::R_BRACE) {
-                    self.parse_expr();
-                }
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::RETURN_STMT);
-            }
-            SyntaxKind::KW_THROW => {
-                let m = self.start();
-                self.bump();
-                self.parse_expr();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::THROW_STMT);
-            }
-            SyntaxKind::KW_BREAK => {
-                let m = self.start();
-                self.bump();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::BREAK_STMT);
-            }
-            SyntaxKind::KW_CONTINUE => {
-                let m = self.start();
-                self.bump();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::CONTINUE_STMT);
-            }
-            SyntaxKind::IDENT if self.nth(1) == SyntaxKind::EQ => {
-                let m = self.start();
-                self.bump();
-                self.bump();
-                self.parse_expr();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::ASSIGN_STMT);
-            }
-            _ => {}
         }
     }
 
@@ -416,7 +289,7 @@ impl Parser<'_> {
         let m = self.start();
         self.eat(SyntaxKind::KW_COMPTIME);
         self.expect(SyntaxKind::KW_IF);
-        self.parse_expr();
+        self.parse_header_expr();
         self.parse_block();
         if self.eat(SyntaxKind::KW_ELSE) {
             if self.at(SyntaxKind::KW_IF)
@@ -433,7 +306,7 @@ impl Parser<'_> {
     fn parse_match_expr(&mut self) -> CompletedMarker {
         let m = self.start();
         self.bump(); // `match`
-        self.parse_expr();
+        self.parse_header_expr();
         self.expect(SyntaxKind::L_BRACE);
         while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
             let before = self.pos;

@@ -65,6 +65,7 @@ pub fn parse(file_id: FileId, source: &str) -> Parse {
         pos: 0,
         events: Vec::new(),
         diagnostics: lexed.diagnostics,
+        allow_brace_closure: true,
     };
     parser.parse_source_file();
 
@@ -105,6 +106,9 @@ struct Parser<'a> {
     pos: usize,
     events: Vec<Event>,
     diagnostics: Vec<Diagnostic>,
+    /// False inside control-flow header expressions (`if`/`while`/`for`/`match`/`provide`)
+    /// so `(cond) { ... }` or `(a, b) { ... }` is never misparsed as a block-bodied closure.
+    allow_brace_closure: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -292,19 +296,72 @@ impl<'a> Parser<'a> {
         }
         let mut i = 1usize;
         let mut depth = 1u32;
+        let mut valid_params = true;
+        let mut expect_param_ident = true;
+
         while depth > 0 {
             match self.nth(i) {
                 SyntaxKind::EOF => return false,
-                SyntaxKind::L_PAREN => depth += 1,
-                SyntaxKind::R_PAREN => depth -= 1,
-                _ => {}
+                SyntaxKind::L_PAREN => {
+                    valid_params = false;
+                    depth += 1;
+                }
+                SyntaxKind::R_PAREN => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                SyntaxKind::IDENT if depth == 1 && expect_param_ident => {
+                    expect_param_ident = false;
+                    // Optional `: Type` skipped until `,` or `)` at depth 1
+                    if self.nth(i + 1) == SyntaxKind::COLON {
+                        i += 2;
+                        let mut nested = 0u32;
+                        loop {
+                            match self.nth(i) {
+                                SyntaxKind::EOF => return false,
+                                SyntaxKind::L_PAREN
+                                | SyntaxKind::L_BRACE
+                                | SyntaxKind::L_BRACKET
+                                | SyntaxKind::LT => nested += 1,
+                                SyntaxKind::R_BRACE | SyntaxKind::R_BRACKET | SyntaxKind::GT => {
+                                    nested = nested.saturating_sub(1);
+                                }
+                                SyntaxKind::R_PAREN => {
+                                    if nested == 0 {
+                                        break;
+                                    }
+                                    nested -= 1;
+                                }
+                                SyntaxKind::COMMA if nested == 0 => break,
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
+                SyntaxKind::COMMA if depth == 1 && !expect_param_ident => {
+                    expect_param_ident = true;
+                }
+                _ => {
+                    valid_params = false;
+                }
             }
             i += 1;
         }
-        matches!(
-            self.nth(i),
-            SyntaxKind::FAT_ARROW | SyntaxKind::ARROW | SyntaxKind::L_BRACE
-        )
+
+        if !valid_params {
+            return false;
+        }
+
+        match self.nth(i) {
+            SyntaxKind::FAT_ARROW | SyntaxKind::ARROW => true,
+            SyntaxKind::L_BRACE => self.allow_brace_closure,
+            _ => false,
+        }
     }
 
     /// Lookahead: check if `{` in `PrimaryExpr` position starts a record literal rather than a block.
@@ -550,6 +607,12 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
 
         let p2 = parse(FileId::new(0), "fn f(x: Int) -> Int { x |> inc }");
         assert!(p2.diagnostics().iter().any(|d| d.code == ErrorCode::E0107));
+
+        let p3 = parse(
+            FileId::new(0),
+            "fn f(a: Int, b: Int) -> Int { if (a > 0) { match (a, b) { (1, 2) => 3, _ => 4 } } else { 0 } }",
+        );
+        assert!(p3.diagnostics().is_empty(), "{:?}", p3.diagnostics());
     }
 
     proptest! {

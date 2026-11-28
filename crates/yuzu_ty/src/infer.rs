@@ -1,6 +1,6 @@
 //! Bidirectional type inference, deferred operator constraint resolution, and TIR construction.
 
-use yuzu_base::{FxIndexMap, Interner, Span, fx_index_map};
+use yuzu_base::{FxIndexMap, FxIndexSet, Interner, Span, fx_index_map, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::*;
 use yuzu_resolve::{DefId, DefKind, LocalId, PrimTy, Res, ResolvedModule, StdBuiltinFn};
@@ -30,18 +30,38 @@ pub fn check_module(
         interner,
         tys: TyInterner::new(),
         unify: UnifyTable::new(),
+        alias_exprs: fx_index_map(),
+        resolving_aliases: fx_index_set(),
         def_tys: fx_index_map(),
         local_tys: fx_index_map(),
         current_ret_ty: None,
+        loop_depth: 0,
         diagnostics: Vec::new(),
     };
 
+    checker.collect_type_aliases(&hir.root_items);
     checker.collect_signatures(&hir.root_items);
     let tir_items = checker.check_items(&hir.root_items);
+    let reexports = resolved
+        .reexports
+        .iter()
+        .filter(|r| {
+            r.owner_mod.is_none()
+                && r.visibility == Visibility::Public
+                && matches!(r.target_kind, DefKind::Fn | DefKind::Const | DefKind::Mod)
+        })
+        .map(|r| TirReexport {
+            target: r.target_id,
+            alias: r.alias,
+        })
+        .collect();
 
     CheckOutput {
         tys: checker.tys,
-        tir: TirModule { items: tir_items },
+        tir: TirModule {
+            items: tir_items,
+            reexports,
+        },
         diagnostics: checker.diagnostics,
     }
 }
@@ -52,21 +72,59 @@ struct Checker<'a> {
     interner: &'a mut Interner,
     tys: TyInterner,
     unify: UnifyTable,
+    alias_exprs: FxIndexMap<DefId, TypeExprId>,
+    resolving_aliases: FxIndexSet<DefId>,
     def_tys: FxIndexMap<DefId, TyId>,
     local_tys: FxIndexMap<LocalId, TyId>,
     current_ret_ty: Option<TyId>,
+    loop_depth: u32,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl Checker<'_> {
+    fn collect_type_aliases(&mut self, items: &[ItemId]) {
+        for &item_id in items {
+            match &self.hir.items[item_id].kind {
+                ItemKind::Mod(m) => self.collect_type_aliases(&m.items),
+                ItemKind::TypeAlias(t) => {
+                    if let Some(&def_id) = self.resolved.item_defs.get(&item_id) {
+                        self.alias_exprs.insert(def_id, t.ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn resolve_type_alias(&mut self, def_id: DefId, span: Span) -> TyId {
+        if let Some(&cached) = self.def_tys.get(&def_id) {
+            return cached;
+        }
+        if !self.resolving_aliases.insert(def_id) {
+            self.diagnostics.push(
+                Diagnostic::error(ErrorCode::E0330, "cyclic type alias detected")
+                    .with_primary_label(span, "type alias cycles on itself"),
+            );
+            return self.tys.error;
+        }
+        let ty = if let Some(&ty_expr_id) = self.alias_exprs.get(&def_id) {
+            self.lower_type_expr(ty_expr_id)
+        } else {
+            self.tys.error
+        };
+        self.resolving_aliases.shift_remove(&def_id);
+        self.def_tys.insert(def_id, ty);
+        ty
+    }
+
     fn collect_signatures(&mut self, items: &[ItemId]) {
         for &item_id in items {
             match &self.hir.items[item_id].kind {
                 ItemKind::Mod(m) => self.collect_signatures(&m.items),
-                ItemKind::TypeAlias(t) => {
+                ItemKind::TypeAlias(_) => {
                     if let Some(&def_id) = self.resolved.item_defs.get(&item_id) {
-                        let ty = self.lower_type_expr(t.ty);
-                        self.def_tys.insert(def_id, ty);
+                        let span = self.hir.source_map.item_span(item_id);
+                        self.resolve_type_alias(def_id, span);
                     }
                 }
                 ItemKind::Const(c) => {
@@ -97,7 +155,34 @@ impl Checker<'_> {
         }
     }
 
+    fn require_type_arg(
+        &mut self,
+        args: &[TypeArg],
+        index: usize,
+        name: &str,
+        expected_count: usize,
+        span: Span,
+    ) -> TyId {
+        match args.get(index) {
+            Some(TypeArg::Type(t)) => self.lower_type_expr(*t),
+            _ => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0301,
+                        format!(
+                            "`{name}` expects {expected_count} type argument(s), found {}",
+                            args.len()
+                        ),
+                    )
+                    .with_primary_label(span, "missing or invalid type argument"),
+                );
+                self.tys.error
+            }
+        }
+    }
+
     fn lower_type_expr(&mut self, ty_id: TypeExprId) -> TyId {
+        let span = self.hir.source_map.type_span(ty_id);
         match &self.hir.types[ty_id] {
             TypeExpr::Unit => self.tys.unit,
             TypeExpr::Error => self.tys.error,
@@ -105,19 +190,59 @@ impl Checker<'_> {
                 let ts: Vec<TyId> = elems.iter().map(|&e| self.lower_type_expr(e)).collect();
                 self.tys.alloc(TyKind::Tuple(ts))
             }
-            TypeExpr::Record { fields, .. } => {
+            TypeExpr::Record { fields, tail } => {
+                if tail.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0310,
+                            "open record row tails (`..R`) are not yet supported in M1",
+                        )
+                        .with_primary_label(span, "open row tail"),
+                    );
+                }
                 let mut map = fx_index_map();
                 for &(k, v) in fields {
                     let vty = self.lower_type_expr(v);
-                    map.insert(k, vty);
+                    if map.insert(k, vty).is_some() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0311,
+                                format!(
+                                    "duplicate field `{}` in record type",
+                                    self.interner.resolve(k)
+                                ),
+                            )
+                            .with_primary_label(span, "duplicate record field"),
+                        );
+                    }
                 }
                 self.tys.alloc(TyKind::Record(RecordRow::closed(map)))
             }
-            TypeExpr::Variant { cases, .. } => {
+            TypeExpr::Variant { cases, tail } => {
+                if tail.is_some() {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0310,
+                            "open variant row tails (`..V`) are not yet supported in M1",
+                        )
+                        .with_primary_label(span, "open row tail"),
+                    );
+                }
                 let mut map = fx_index_map();
                 for &(tag, payload) in cases {
                     let pty = payload.map(|p| self.lower_type_expr(p));
-                    map.insert(tag, pty);
+                    if map.insert(tag, pty).is_some() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0311,
+                                format!(
+                                    "duplicate variant tag `#{}` in variant type",
+                                    self.interner.resolve(tag)
+                                ),
+                            )
+                            .with_primary_label(span, "duplicate variant tag"),
+                        );
+                    }
                 }
                 self.tys.alloc(TyKind::Variant(crate::ty::VariantRow {
                     cases: map,
@@ -155,46 +280,40 @@ impl Checker<'_> {
                     Res::Prim(PrimTy::BigInt) => self.tys.bigint,
                     Res::Prim(PrimTy::String) => self.tys.string,
                     Res::Prim(PrimTy::Array) => {
-                        let elem = args
-                            .first()
-                            .and_then(|a| match a {
-                                TypeArg::Type(t) => Some(self.lower_type_expr(*t)),
-                                TypeArg::RowVar(_) => None,
-                            })
-                            .unwrap_or(self.tys.error);
+                        let elem = self.require_type_arg(args, 0, "Array", 1, span);
                         self.tys.alloc(TyKind::Array(elem))
                     }
                     Res::Prim(PrimTy::Dict) => {
-                        let k = args
-                            .first()
-                            .and_then(|a| match a {
-                                TypeArg::Type(t) => Some(self.lower_type_expr(*t)),
-                                TypeArg::RowVar(_) => None,
-                            })
-                            .unwrap_or(self.tys.error);
-                        let v = args
-                            .get(1)
-                            .and_then(|a| match a {
-                                TypeArg::Type(t) => Some(self.lower_type_expr(*t)),
-                                TypeArg::RowVar(_) => None,
-                            })
-                            .unwrap_or(self.tys.error);
+                        let k = self.require_type_arg(args, 0, "Dict", 2, span);
+                        let v = self.require_type_arg(args, 1, "Dict", 2, span);
                         self.tys.alloc(TyKind::Dict(k, v))
                     }
                     Res::Prim(PrimTy::Option) => {
-                        let inner = args
-                            .first()
-                            .and_then(|a| match a {
-                                TypeArg::Type(t) => Some(self.lower_type_expr(*t)),
-                                TypeArg::RowVar(_) => None,
-                            })
-                            .unwrap_or(self.tys.error);
+                        let inner = self.require_type_arg(args, 0, "Option", 1, span);
                         self.tys.option_of(inner, self.interner)
                     }
-                    Res::Def(DefKind::TypeAlias, def_id) => {
-                        self.def_tys.get(&def_id).copied().unwrap_or(self.tys.error)
+                    Res::Prim(PrimTy::Result) => {
+                        let ok = self.require_type_arg(args, 0, "Result", 2, span);
+                        let err = self.require_type_arg(args, 1, "Result", 2, span);
+                        self.tys.result_of(ok, err, self.interner)
                     }
-                    _ => self.tys.error,
+                    Res::Prim(PrimTy::Task) => {
+                        let ok = self.require_type_arg(args, 0, "Task", 2, span);
+                        let err = self.require_type_arg(args, 1, "Task", 2, span);
+                        self.tys.alloc(TyKind::Task { ok, err })
+                    }
+                    Res::Def(DefKind::TypeAlias, def_id) => self.resolve_type_alias(def_id, span),
+                    Res::Error => self.tys.error,
+                    other => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0300,
+                                format!("type `{other:?}` is not yet supported in M1"),
+                            )
+                            .with_primary_label(span, "unsupported type in M1"),
+                        );
+                        self.tys.error
+                    }
                 }
             }
         }
@@ -272,13 +391,20 @@ impl Checker<'_> {
         match &self.hir.exprs[expr_id] {
             Expr::Block { stmts, tail } => {
                 let mut tir_stmts = Vec::with_capacity(stmts.len());
+                let mut diverges = false;
                 for &stmt_id in stmts {
-                    tir_stmts.push(self.check_stmt(stmt_id));
+                    let s = self.check_stmt(stmt_id);
+                    if matches!(s, TirStmt::Return(_) | TirStmt::Break | TirStmt::Continue) {
+                        diverges = true;
+                    }
+                    tir_stmts.push(s);
                 }
                 let (tir_tail, block_ty) = if let Some(t) = tail {
                     let te = self.check_expr(*t, expected_norm);
                     let ty = te.ty;
                     (Some(Box::new(te)), ty)
+                } else if diverges {
+                    (None, self.tys.never)
                 } else {
                     self.unify.unify(
                         &self.tys,
@@ -557,8 +683,21 @@ impl Checker<'_> {
                 };
 
                 let mut tir_fields = Vec::with_capacity(fields.len());
+                let mut seen_literal_fields = fx_index_set();
                 for &(name, val_id) in fields {
                     let val = self.synth_expr(val_id);
+                    if !seen_literal_fields.insert(name) {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0311,
+                                format!(
+                                    "duplicate field `{}` in record literal",
+                                    self.interner.resolve(name)
+                                ),
+                            )
+                            .with_primary_label(val.span, "duplicate record field"),
+                        );
+                    }
                     field_tys.insert(name, val.ty);
                     tir_fields.push((name, val));
                 }
@@ -667,11 +806,20 @@ impl Checker<'_> {
                             },
                         }
                     }
-                    UnaryOp::Await => TirExpr {
-                        ty: self.tys.error,
-                        span,
-                        kind: TirExprKind::Error,
-                    },
+                    UnaryOp::Await => {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0420,
+                                "`await` is not yet supported in M1 (planned for M3)",
+                            )
+                            .with_primary_label(span, "unsupported in M1"),
+                        );
+                        TirExpr {
+                            ty: self.tys.error,
+                            span,
+                            kind: TirExprKind::Error,
+                        }
+                    }
                 }
             }
             Expr::Binary { op, lhs, rhs } => self.synth_binary(*op, *lhs, *rhs, span),
@@ -679,7 +827,12 @@ impl Checker<'_> {
                 let callee_expr = self.synth_expr(*callee);
                 let callee_ty = self.unify.resolve(&self.tys, callee_expr.ty);
                 match self.tys.get(callee_ty).clone() {
-                    TyKind::Fn { params, ret, .. } => {
+                    TyKind::Fn {
+                        is_async,
+                        params,
+                        ret,
+                        ..
+                    } => {
                         if params.len() != args.len() {
                             self.diagnostics.push(
                                 Diagnostic::error(
@@ -702,8 +855,17 @@ impl Checker<'_> {
                             }
                         }
                         let ret_norm = self.unify.normalize(&mut self.tys, ret);
+                        // Calling an `async fn` returns `Task<T, Never>` immediately (Spec §5.2)
+                        let call_ty = if is_async {
+                            self.tys.alloc(TyKind::Task {
+                                ok: ret_norm,
+                                err: self.tys.never,
+                            })
+                        } else {
+                            ret_norm
+                        };
                         TirExpr {
-                            ty: ret_norm,
+                            ty: call_ty,
                             span,
                             kind: TirExprKind::Call {
                                 callee: Box::new(callee_expr),
@@ -735,13 +897,20 @@ impl Checker<'_> {
             }
             Expr::Block { stmts, tail } => {
                 let mut tir_stmts = Vec::with_capacity(stmts.len());
+                let mut diverges = false;
                 for &stmt_id in stmts {
-                    tir_stmts.push(self.check_stmt(stmt_id));
+                    let s = self.check_stmt(stmt_id);
+                    if matches!(s, TirStmt::Return(_) | TirStmt::Break | TirStmt::Continue) {
+                        diverges = true;
+                    }
+                    tir_stmts.push(s);
                 }
                 let (tir_tail, block_ty) = if let Some(t) = tail {
                     let te = self.synth_expr(*t);
                     let ty = te.ty;
                     (Some(Box::new(te)), ty)
+                } else if diverges {
+                    (None, self.tys.never)
                 } else {
                     (None, self.tys.unit)
                 };
@@ -832,11 +1001,30 @@ impl Checker<'_> {
                     },
                 }
             }
-            _ => TirExpr {
+            Expr::Missing => TirExpr {
                 ty: self.tys.error,
                 span,
                 kind: TirExprKind::Error,
             },
+            Expr::Variant { .. }
+            | Expr::Match { .. }
+            | Expr::Try { .. }
+            | Expr::PerformAsk
+            | Expr::Provide { .. }
+            | Expr::Throw(_) => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0300,
+                        "expression form is not yet supported in M1 (planned for M2/M3)",
+                    )
+                    .with_primary_label(span, "unsupported in M1"),
+                );
+                TirExpr {
+                    ty: self.tys.error,
+                    span,
+                    kind: TirExprKind::Error,
+                }
+            }
         }
     }
 
@@ -1097,7 +1285,16 @@ impl Checker<'_> {
             Stmt::Const(c) => {
                 let exp = self.lower_type_expr(c.ty);
                 let val = self.check_expr(c.value, exp);
-                TirStmt::Expr(val)
+                if let Some(&lid) = self.resolved.stmt_locals.get(&stmt_id) {
+                    self.local_tys.insert(lid, exp);
+                    TirStmt::Let {
+                        is_mut: false,
+                        pat: TirPat::Ident(lid, c.name),
+                        value: val,
+                    }
+                } else {
+                    TirStmt::Expr(val)
+                }
             }
             Stmt::Assign { value, .. } => {
                 if let Some(&lid) = self.resolved.assign_targets.get(&stmt_id) {
@@ -1120,7 +1317,9 @@ impl Checker<'_> {
                 let tir_iter = self.check_expr(*iter, arr_ty);
                 let resolved_elem = self.unify.normalize(&mut self.tys, elem_ty);
                 let tir_pat = self.bind_pat_ty(*pat, resolved_elem);
+                self.loop_depth += 1;
                 let tir_body = self.check_expr(*body, self.tys.unit);
+                self.loop_depth -= 1;
                 TirStmt::For {
                     pat: tir_pat,
                     iter: tir_iter,
@@ -1129,7 +1328,9 @@ impl Checker<'_> {
             }
             Stmt::While { cond, body } => {
                 let tir_cond = self.check_expr(*cond, self.tys.bool);
+                self.loop_depth += 1;
                 let tir_body = self.check_expr(*body, self.tys.unit);
+                self.loop_depth -= 1;
                 TirStmt::While {
                     cond: tir_cond,
                     body: tir_body,
@@ -1151,9 +1352,36 @@ impl Checker<'_> {
                 }
                 TirStmt::Return(tir_expr)
             }
-            Stmt::Break => TirStmt::Break,
-            Stmt::Continue => TirStmt::Continue,
-            Stmt::Expr(e) | Stmt::Throw(e) | Stmt::Detach { body: e } => {
+            Stmt::Break => {
+                if self.loop_depth == 0 {
+                    let span = self.hir.source_map.stmt_span(stmt_id);
+                    self.diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "`break` used outside of a loop")
+                            .with_primary_label(span, "outside loop"),
+                    );
+                }
+                TirStmt::Break
+            }
+            Stmt::Continue => {
+                if self.loop_depth == 0 {
+                    let span = self.hir.source_map.stmt_span(stmt_id);
+                    self.diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "`continue` used outside of a loop")
+                            .with_primary_label(span, "outside loop"),
+                    );
+                }
+                TirStmt::Continue
+            }
+            Stmt::Expr(e) => TirStmt::Expr(self.synth_expr(*e)),
+            Stmt::Throw(e) | Stmt::Detach { body: e } => {
+                let span = self.hir.source_map.stmt_span(stmt_id);
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0421,
+                        "effect/async statement is not yet supported in M1 (planned for M3)",
+                    )
+                    .with_primary_label(span, "unsupported in M1"),
+                );
                 TirStmt::Expr(self.synth_expr(*e))
             }
         }
@@ -1235,7 +1463,17 @@ impl Checker<'_> {
                 }
                 TirPat::Record(tir_fields)
             }
-            _ => TirPat::Wildcard,
+            Pat::Error => TirPat::Wildcard,
+            Pat::Literal(_) | Pat::Variant { .. } | Pat::Or(_) => {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0300,
+                        "refutable pattern is not allowed in `let` / `for` binding",
+                    )
+                    .with_primary_label(span, "refutable pattern"),
+                );
+                TirPat::Wildcard
+            }
         }
     }
 

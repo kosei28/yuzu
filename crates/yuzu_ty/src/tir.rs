@@ -6,10 +6,18 @@ use yuzu_resolve::{DefId, LocalId, StdBuiltinFn};
 
 use crate::ty::TyId;
 
+/// Public value re-export (`pub use internal::{foo as bar};`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TirReexport {
+    pub target: DefId,
+    pub alias: Symbol,
+}
+
 /// Fully typed module ready for static analysis and JS lowering.
 #[derive(Clone, Debug)]
 pub struct TirModule {
     pub items: Vec<TirItem>,
+    pub reexports: Vec<TirReexport>,
 }
 
 #[derive(Clone, Debug)]

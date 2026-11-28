@@ -50,6 +50,10 @@ pub enum JsStmt {
     Break,
     Continue,
     Expr(JsExpr),
+    ExportAlias {
+        local: String,
+        exported: String,
+    },
 }
 
 #[derive(Clone, Debug)]

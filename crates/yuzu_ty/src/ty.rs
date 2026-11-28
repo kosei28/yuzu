@@ -163,6 +163,19 @@ impl TyInterner {
         }))
     }
 
+    /// Construct standard `Result<T, E>` = `[#Ok(T) | #Err(E)]`.
+    pub fn result_of(&mut self, ok_ty: TyId, err_ty: TyId, interner: &mut Interner) -> TyId {
+        let ok = interner.intern("Ok");
+        let err = interner.intern("Err");
+        let mut cases = fx_index_map();
+        cases.insert(ok, Some(ok_ty));
+        cases.insert(err, Some(err_ty));
+        self.alloc(TyKind::Variant(VariantRow {
+            cases,
+            tail: RowTail::Closed,
+        }))
+    }
+
     /// Format a type cleanly for diagnostic messages.
     #[must_use]
     pub fn display(&self, id: TyId, interner: &Interner) -> String {
