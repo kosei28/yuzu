@@ -1,0 +1,11 @@
+// mode: check-fail
+
+async fn risky() -> Unit ! { Throw<[#DbDown]> } {
+  throw #DbDown;
+}
+
+pub fn badDetach() -> Unit {
+  detach {
+    await risky(); //~ ERROR E0421
+  };
+}

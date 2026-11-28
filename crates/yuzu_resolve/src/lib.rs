@@ -19,7 +19,7 @@ use yuzu_base::{
 };
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::*;
-pub use yuzu_std::StdBuiltinFn;
+pub use yuzu_std::{StdBuiltinFn, StdBuiltinType, StdModule, StdRuntimeFile};
 
 pub use graph::{
     ImportEdge, SpecifierKind, classify_specifier, is_known_std_module, topo_sort_files,
@@ -67,6 +67,7 @@ pub enum DefKind {
     FileMod,
     Mod,
     Fn,
+    ExternFn,
     Const,
     TypeAlias,
     OpaqueType,
@@ -111,6 +112,7 @@ pub enum Res {
     Def(DefKind, DefId),
     TypeParam(TypeParamId),
     Prim(PrimTy),
+    StdType(StdBuiltinType),
     StdFn(StdBuiltinFn),
     Error,
 }
@@ -146,12 +148,18 @@ pub struct Reexport {
 pub struct ResolvedFile {
     pub file: FileId,
     pub item_defs: FxIndexMap<ItemId, DefId>,
+    pub extern_fn_defs: FxIndexMap<(ItemId, usize), DefId>,
     pub reexports: Vec<Reexport>,
     pub expr_res: FxIndexMap<ExprId, Res>,
     pub type_res: FxIndexMap<TypeExprId, Res>,
     pub row_tail_res: FxIndexMap<TypeExprId, TypeParamId>,
     pub type_arg_row_res: FxIndexMap<(TypeExprId, usize), TypeParamId>,
     pub call_type_arg_row_res: FxIndexMap<(ExprId, usize), TypeParamId>,
+    pub fn_effect_row_res: FxIndexMap<(ItemId, usize), TypeParamId>,
+    pub extern_fn_effect_row_res: FxIndexMap<(ItemId, usize, usize), TypeParamId>,
+    pub type_effect_row_res: FxIndexMap<(TypeExprId, usize), TypeParamId>,
+    pub closure_effect_row_res: FxIndexMap<(ExprId, usize), TypeParamId>,
+    pub try_catch_locals: FxIndexMap<ExprId, LocalId>,
     pub pat_locals: FxIndexMap<PatId, LocalId>,
     pub stmt_locals: FxIndexMap<StmtId, LocalId>,
     pub param_locals: FxIndexMap<(ItemId, usize), LocalId>,
@@ -166,6 +174,7 @@ pub struct ResolvedProject {
     pub order: Vec<FileId>,
     pub defs: Vec<DefInfo>,
     pub file_root_defs: FxIndexMap<FileId, DefId>,
+    pub extern_fn_sources: FxIndexMap<DefId, String>,
     pub type_params: Vec<TypeParamInfo>,
     pub item_type_params: FxIndexMap<DefId, Vec<TypeParamId>>,
     pub mod_members: ModMembersMap,
@@ -206,9 +215,13 @@ pub fn resolve_project(
     let mut state = ProjectState {
         defs: Vec::new(),
         file_root_defs: fx_index_map(),
+        extern_fn_sources: fx_index_map(),
         type_params: Vec::new(),
         item_type_params: fx_index_map(),
         mod_members: fx_index_map(),
+        std_mods: fx_index_map(),
+        std_types: fx_index_map(),
+        std_fns: fx_index_map(),
         files: fx_index_map(),
         diagnostics: Vec::new(),
     };
@@ -246,12 +259,18 @@ pub fn resolve_project(
             import_map,
             state: &mut state,
             item_defs: fx_index_map(),
+            extern_fn_defs: fx_index_map(),
             reexports: Vec::new(),
             expr_res: fx_index_map(),
             type_res: fx_index_map(),
             row_tail_res: fx_index_map(),
             type_arg_row_res: fx_index_map(),
             call_type_arg_row_res: fx_index_map(),
+            fn_effect_row_res: fx_index_map(),
+            extern_fn_effect_row_res: fx_index_map(),
+            type_effect_row_res: fx_index_map(),
+            closure_effect_row_res: fx_index_map(),
+            try_catch_locals: fx_index_map(),
             pat_locals: fx_index_map(),
             stmt_locals: fx_index_map(),
             param_locals: fx_index_map(),
@@ -273,12 +292,18 @@ pub fn resolve_project(
         let resolved_file = ResolvedFile {
             file: file_id,
             item_defs: r.item_defs,
+            extern_fn_defs: r.extern_fn_defs,
             reexports: r.reexports,
             expr_res: r.expr_res,
             type_res: r.type_res,
             row_tail_res: r.row_tail_res,
             type_arg_row_res: r.type_arg_row_res,
             call_type_arg_row_res: r.call_type_arg_row_res,
+            fn_effect_row_res: r.fn_effect_row_res,
+            extern_fn_effect_row_res: r.extern_fn_effect_row_res,
+            type_effect_row_res: r.type_effect_row_res,
+            closure_effect_row_res: r.closure_effect_row_res,
+            try_catch_locals: r.try_catch_locals,
             pat_locals: r.pat_locals,
             stmt_locals: r.stmt_locals,
             param_locals: r.param_locals,
@@ -299,6 +324,7 @@ pub fn resolve_project(
         order: order.to_vec(),
         defs: state.defs,
         file_root_defs: state.file_root_defs,
+        extern_fn_sources: state.extern_fn_sources,
         type_params: state.type_params,
         item_type_params: state.item_type_params,
         mod_members: state.mod_members,
@@ -311,9 +337,13 @@ pub fn resolve_project(
 struct ProjectState {
     defs: Vec<DefInfo>,
     file_root_defs: FxIndexMap<FileId, DefId>,
+    extern_fn_sources: FxIndexMap<DefId, String>,
     type_params: Vec<TypeParamInfo>,
     item_type_params: FxIndexMap<DefId, Vec<TypeParamId>>,
     mod_members: ModMembersMap,
+    std_mods: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdModule>>,
+    std_types: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdBuiltinType>>,
+    std_fns: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdBuiltinFn>>,
     files: FxIndexMap<FileId, ResolvedFile>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -324,12 +354,18 @@ struct FileResolver<'a> {
     import_map: &'a FxIndexMap<(FileId, String), FileId>,
     state: &'a mut ProjectState,
     item_defs: FxIndexMap<ItemId, DefId>,
+    extern_fn_defs: FxIndexMap<(ItemId, usize), DefId>,
     reexports: Vec<Reexport>,
     expr_res: FxIndexMap<ExprId, Res>,
     type_res: FxIndexMap<TypeExprId, Res>,
     row_tail_res: FxIndexMap<TypeExprId, TypeParamId>,
     type_arg_row_res: FxIndexMap<(TypeExprId, usize), TypeParamId>,
     call_type_arg_row_res: FxIndexMap<(ExprId, usize), TypeParamId>,
+    fn_effect_row_res: FxIndexMap<(ItemId, usize), TypeParamId>,
+    extern_fn_effect_row_res: FxIndexMap<(ItemId, usize, usize), TypeParamId>,
+    type_effect_row_res: FxIndexMap<(TypeExprId, usize), TypeParamId>,
+    closure_effect_row_res: FxIndexMap<(ExprId, usize), TypeParamId>,
+    try_catch_locals: FxIndexMap<ExprId, LocalId>,
     pat_locals: FxIndexMap<PatId, LocalId>,
     stmt_locals: FxIndexMap<StmtId, LocalId>,
     param_locals: FxIndexMap<(ItemId, usize), LocalId>,
@@ -517,7 +553,72 @@ impl FileResolver<'_> {
                     );
                     self.alloc_type_params(def_id, &e.type_params);
                 }
-                ItemKind::Use(_) | ItemKind::ExternBlock(_) => {}
+                ItemKind::ExternBlock(eb) => {
+                    let span = self.hir.source_map.item_span(item_id);
+                    let valid_spec = matches!(classify_specifier(&eb.from), SpecifierKind::Npm(_))
+                        || ((eb.from.starts_with("./") || eb.from.starts_with("../"))
+                            && (eb.from.ends_with(".mjs") || eb.from.ends_with(".js")));
+                    if !valid_spec {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0003,
+                                format!("invalid extern module specifier `{}`", eb.from),
+                            )
+                            .with_primary_label(
+                                span,
+                                "expected `npm:<pkg>` or relative `.mjs` specifier",
+                            ),
+                        );
+                    }
+                    for (idx, efn) in eb.fns.iter().enumerate() {
+                        let efn_span = Span::new(self.hir.file, efn.range);
+                        let id = DefId(u32::try_from(self.state.defs.len()).unwrap_or(u32::MAX));
+                        self.state.defs.push(DefInfo {
+                            id,
+                            file: self.hir.file,
+                            kind: DefKind::ExternFn,
+                            name: efn.name,
+                            item_id: Some(item_id),
+                            visibility: efn.visibility,
+                            owner,
+                            span: efn_span,
+                        });
+                        self.extern_fn_defs.insert((item_id, idx), id);
+                        self.state.extern_fn_sources.insert(id, eb.from.clone());
+                        self.alloc_type_params(id, &efn.type_params);
+
+                        let members = self
+                            .state
+                            .mod_members
+                            .entry(owner)
+                            .or_insert_with(fx_index_map);
+                        if let Some(prev) = members.get(&efn.name) {
+                            let prev_span = prev.span;
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0202,
+                                    format!(
+                                        "duplicate definition `{}` in module",
+                                        self.interner.resolve(efn.name)
+                                    ),
+                                )
+                                .with_primary_label(efn_span, "redefined here")
+                                .with_secondary_label(prev_span, "first defined here"),
+                            );
+                        } else {
+                            members.insert(
+                                efn.name,
+                                ModMember {
+                                    kind: DefKind::ExternFn,
+                                    def_id: id,
+                                    visibility: efn.visibility,
+                                    span: efn_span,
+                                },
+                            );
+                        }
+                    }
+                }
+                ItemKind::Use(_) => {}
             }
         }
     }
@@ -585,7 +686,7 @@ impl FileResolver<'_> {
                                 );
                             }
                             SpecifierKind::Std(mod_name) => {
-                                if !is_known_std_module(mod_name) {
+                                let Some(std_mod) = StdModule::from_name(mod_name) else {
                                     self.state.diagnostics.push(
                                         Diagnostic::error(
                                             ErrorCode::E0204,
@@ -595,6 +696,68 @@ impl FileResolver<'_> {
                                         )
                                         .with_primary_label(spec_span, "unknown `std:` module"),
                                     );
+                                    continue;
+                                };
+                                for binding in &u.bindings {
+                                    let bspan = Span::new(self.hir.file, binding.range);
+                                    if binding.is_namespace {
+                                        let orig_opt =
+                                            binding.path.first().map(|&s| self.interner.resolve(s));
+                                        if let Some(orig) = orig_opt
+                                            && let Some(ty) = StdBuiltinType::lookup(std_mod, orig)
+                                        {
+                                            self.state
+                                                .std_types
+                                                .entry(owner)
+                                                .or_insert_with(fx_index_map)
+                                                .insert(binding.alias, ty);
+                                        } else if let Some(orig) = orig_opt
+                                            && let Some(func) =
+                                                StdBuiltinFn::lookup_in_std(std_mod, orig)
+                                        {
+                                            self.state
+                                                .std_fns
+                                                .entry(owner)
+                                                .or_insert_with(fx_index_map)
+                                                .insert(binding.alias, func);
+                                        } else {
+                                            self.state
+                                                .std_mods
+                                                .entry(owner)
+                                                .or_insert_with(fx_index_map)
+                                                .insert(binding.alias, std_mod);
+                                        }
+                                    } else if binding.path.len() == 1 {
+                                        let orig = self.interner.resolve(binding.path[0]);
+                                        if let Some(ty) = StdBuiltinType::lookup(std_mod, orig) {
+                                            self.state
+                                                .std_types
+                                                .entry(owner)
+                                                .or_insert_with(fx_index_map)
+                                                .insert(binding.alias, ty);
+                                        } else if let Some(func) =
+                                            StdBuiltinFn::lookup_in_std(std_mod, orig)
+                                        {
+                                            self.state
+                                                .std_fns
+                                                .entry(owner)
+                                                .or_insert_with(fx_index_map)
+                                                .insert(binding.alias, func);
+                                        } else {
+                                            self.state.diagnostics.push(
+                                                Diagnostic::error(
+                                                    ErrorCode::E0200,
+                                                    format!(
+                                                        "`{orig}` not found in `std:{mod_name}`"
+                                                    ),
+                                                )
+                                                .with_primary_label(
+                                                    bspan,
+                                                    "unresolved standard library item",
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             SpecifierKind::Invalid => {
@@ -808,12 +971,15 @@ impl FileResolver<'_> {
                         .get(&item_id)
                         .copied()
                         .is_some_and(|id| self.push_type_params(id));
+                    let item_span = self.hir.source_map.item_span(item_id);
                     for p in &f.params {
                         self.resolve_type(p.ty);
                     }
                     self.resolve_type(f.ret_ty);
-                    for eff in &f.effects {
-                        self.resolve_effect_item(eff);
+                    for (eidx, eff) in f.effects.iter().enumerate() {
+                        if let Some(tp_id) = self.resolve_effect_item(eff, item_span) {
+                            self.fn_effect_row_res.insert((item_id, eidx), tp_id);
+                        }
                     }
                     self.local_scopes.push(fx_index_map());
                     for (idx, p) in f.params.iter().enumerate() {
@@ -827,15 +993,41 @@ impl FileResolver<'_> {
                         self.type_param_scopes.pop();
                     }
                 }
-                ItemKind::Use(_) | ItemKind::ExternType(_) | ItemKind::ExternBlock(_) => {}
+                ItemKind::ExternBlock(eb) => {
+                    for (fn_idx, efn) in eb.fns.iter().enumerate() {
+                        let pushed = self
+                            .extern_fn_defs
+                            .get(&(item_id, fn_idx))
+                            .copied()
+                            .is_some_and(|id| self.push_type_params(id));
+                        let efn_span = Span::new(self.hir.file, efn.range);
+                        for p in &efn.params {
+                            self.resolve_type(p.ty);
+                        }
+                        self.resolve_type(efn.ret_ty);
+                        for (eidx, eff) in efn.effects.iter().enumerate() {
+                            if let Some(tp_id) = self.resolve_effect_item(eff, efn_span) {
+                                self.extern_fn_effect_row_res
+                                    .insert((item_id, fn_idx, eidx), tp_id);
+                            }
+                        }
+                        if pushed {
+                            self.type_param_scopes.pop();
+                        }
+                    }
+                }
+                ItemKind::Use(_) | ItemKind::ExternType(_) => {}
             }
         }
     }
 
-    fn resolve_effect_item(&mut self, eff: &EffectItem) {
+    fn resolve_effect_item(&mut self, eff: &EffectItem, span: Span) -> Option<TypeParamId> {
         match eff {
-            EffectItem::Ask(ty) | EffectItem::Throw(ty) => self.resolve_type(*ty),
-            EffectItem::RowVar(_) => {}
+            EffectItem::Ask(ty) | EffectItem::Throw(ty) => {
+                self.resolve_type(*ty);
+                None
+            }
+            EffectItem::RowVar(sym) => self.resolve_row_var(*sym, span),
         }
     }
 
@@ -925,8 +1117,10 @@ impl FileResolver<'_> {
                     self.resolve_type(p);
                 }
                 self.resolve_type(*ret);
-                for eff in effects {
-                    self.resolve_effect_item(eff);
+                for (eidx, eff) in effects.iter().enumerate() {
+                    if let Some(tp_id) = self.resolve_effect_item(eff, span) {
+                        self.type_effect_row_res.insert((ty_id, eidx), tp_id);
+                    }
                 }
             }
             TypeExpr::Unit | TypeExpr::Error => {}
@@ -955,6 +1149,25 @@ impl FileResolver<'_> {
             let name = self.interner.resolve(segments[0]);
             if let Some(prim) = lookup_prim_ty(name) {
                 return Res::Prim(prim);
+            }
+            for &owner in self.scope_stack.iter().rev() {
+                if let Some(tys) = self.state.std_types.get(&owner)
+                    && let Some(&std_ty) = tys.get(&segments[0])
+                {
+                    return Res::StdType(std_ty);
+                }
+            }
+        }
+        if segments.len() == 2 {
+            for &owner in self.scope_stack.iter().rev() {
+                if let Some(mods) = self.state.std_mods.get(&owner)
+                    && let Some(&std_mod) = mods.get(&segments[0])
+                {
+                    let member_name = self.interner.resolve(segments[1]);
+                    if let Some(std_ty) = StdBuiltinType::lookup(std_mod, member_name) {
+                        return Res::StdType(std_ty);
+                    }
+                }
             }
         }
         let res = self.resolve_path(segments, span);
@@ -1063,8 +1276,17 @@ impl FileResolver<'_> {
                     self.local_scopes.pop();
                 }
             }
-            Expr::Try { body, arms, .. } => {
+            Expr::Try {
+                body,
+                catch_binder,
+                arms,
+            } => {
                 self.resolve_expr(*body);
+                self.local_scopes.push(fx_index_map());
+                if let Some(sym) = catch_binder {
+                    let lid = self.alloc_local(*sym, false, span);
+                    self.try_catch_locals.insert(expr_id, lid);
+                }
                 for arm in arms {
                     self.local_scopes.push(fx_index_map());
                     self.bind_pat(arm.pat, false);
@@ -1074,6 +1296,7 @@ impl FileResolver<'_> {
                     self.resolve_expr(arm.body);
                     self.local_scopes.pop();
                 }
+                self.local_scopes.pop();
             }
             Expr::Provide { env, body } => {
                 self.resolve_expr(*env);
@@ -1090,8 +1313,10 @@ impl FileResolver<'_> {
                 if let Some(r) = ret_ty {
                     self.resolve_type(*r);
                 }
-                for eff in effects {
-                    self.resolve_effect_item(eff);
+                for (eidx, eff) in effects.iter().enumerate() {
+                    if let Some(tp_id) = self.resolve_effect_item(eff, span) {
+                        self.closure_effect_row_res.insert((expr_id, eidx), tp_id);
+                    }
                 }
                 self.local_scopes.push(fx_index_map());
                 for (idx, p) in params.iter().enumerate() {
@@ -1189,7 +1414,8 @@ impl FileResolver<'_> {
     }
 
     fn bind_pat(&mut self, pat_id: PatId, is_mut: bool) {
-        self.bind_pat_with_reuse(pat_id, is_mut, None);
+        let mut seen = fx_index_set();
+        self.bind_pat_with_reuse(pat_id, is_mut, None, &mut seen);
     }
 
     fn bind_pat_with_reuse(
@@ -1197,10 +1423,23 @@ impl FileResolver<'_> {
         pat_id: PatId,
         is_mut: bool,
         reuse: Option<&FxIndexMap<Symbol, LocalId>>,
+        seen_in_pat: &mut FxIndexSet<Symbol>,
     ) {
         match &self.hir.pats[pat_id] {
             Pat::Ident(sym) => {
                 let span = self.hir.source_map.pat_span(pat_id);
+                if !seen_in_pat.insert(*sym) {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0202,
+                            format!(
+                                "identifier `{}` bound more than once in same pattern",
+                                self.interner.resolve(*sym)
+                            ),
+                        )
+                        .with_primary_label(span, "duplicate pattern binding"),
+                    );
+                }
                 let lid = if let Some(map) = reuse
                     && let Some(&existing) = map.get(sym)
                 {
@@ -1212,30 +1451,31 @@ impl FileResolver<'_> {
             }
             Pat::Variant { payload, .. } => {
                 if let Some(p) = payload {
-                    self.bind_pat_with_reuse(*p, is_mut, reuse);
+                    self.bind_pat_with_reuse(*p, is_mut, reuse, seen_in_pat);
                 }
             }
             Pat::Tuple(elems) => {
                 for &e in elems {
-                    self.bind_pat_with_reuse(e, is_mut, reuse);
+                    self.bind_pat_with_reuse(e, is_mut, reuse, seen_in_pat);
                 }
             }
             Pat::Record { fields, .. } => {
                 for &(_, sub) in fields {
-                    self.bind_pat_with_reuse(sub, is_mut, reuse);
+                    self.bind_pat_with_reuse(sub, is_mut, reuse, seen_in_pat);
                 }
             }
             Pat::Or(alts) => {
                 if alts.is_empty() {
                     return;
                 }
-                // Bind first alternative and record its bound symbols -> LocalId
+                let mut first_seen = seen_in_pat.clone();
                 let mut first_bindings: FxIndexMap<Symbol, LocalId> = fx_index_map();
-                self.bind_pat_with_reuse(alts[0], is_mut, reuse);
+                self.bind_pat_with_reuse(alts[0], is_mut, reuse, &mut first_seen);
                 self.collect_bound_locals(alts[0], &mut first_bindings);
 
                 for &alt in &alts[1..] {
-                    self.bind_pat_with_reuse(alt, is_mut, Some(&first_bindings));
+                    let mut alt_seen = seen_in_pat.clone();
+                    self.bind_pat_with_reuse(alt, is_mut, Some(&first_bindings), &mut alt_seen);
                     let mut alt_bindings: FxIndexMap<Symbol, LocalId> = fx_index_map();
                     self.collect_bound_locals(alt, &mut alt_bindings);
                     if alt_bindings.len() != first_bindings.len()
@@ -1251,6 +1491,7 @@ impl FileResolver<'_> {
                         );
                     }
                 }
+                *seen_in_pat = first_seen;
             }
             Pat::Wildcard | Pat::Literal(_) | Pat::Error => {}
         }
@@ -1302,6 +1543,28 @@ impl FileResolver<'_> {
         {
             return Res::Local(lid);
         }
+        // Check explicitly imported `std:*` value functions and std module aliases
+        if segments.len() == 1 {
+            for &owner in self.scope_stack.iter().rev() {
+                if let Some(fns) = self.state.std_fns.get(&owner)
+                    && let Some(&builtin) = fns.get(&segments[0])
+                {
+                    return Res::StdFn(builtin);
+                }
+            }
+        }
+        if segments.len() == 2 {
+            for &owner in self.scope_stack.iter().rev() {
+                if let Some(mods) = self.state.std_mods.get(&owner)
+                    && let Some(&std_mod) = mods.get(&segments[0])
+                {
+                    let f = self.interner.resolve(segments[1]);
+                    if let Some(builtin) = StdBuiltinFn::lookup_in_std(std_mod, f) {
+                        return Res::StdFn(builtin);
+                    }
+                }
+            }
+        }
         // Check lexical module chain first so local modules can shadow prelude names
         let shadowed_in_lexical = segments.first().is_some_and(|first| {
             self.scope_stack.iter().rev().any(|owner| {
@@ -1320,7 +1583,7 @@ impl FileResolver<'_> {
         }
         let res = self.resolve_path(segments, span);
         if let Res::Def(kind, _) = res
-            && !matches!(kind, DefKind::Fn | DefKind::Const)
+            && !matches!(kind, DefKind::Fn | DefKind::ExternFn | DefKind::Const)
         {
             let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
             self.state.diagnostics.push(
@@ -1513,16 +1776,62 @@ fn check_items_pip(
 ) {
     for &item_id in items {
         let item = &hir.items[item_id];
-        let Some(&def_id) = rf.item_defs.get(&item_id) else {
-            continue;
-        };
-        let is_pub_api = public_defs.contains(&def_id);
         match &item.kind {
             ItemKind::Mod(m) => {
                 // Still recurse because a private mod may contain `pub` items re-exported via `pub use`
                 check_items_pip(hir, rf, &m.items, state, public_defs, interner, diagnostics);
             }
-            ItemKind::Fn(f) if is_pub_api => {
+            ItemKind::ExternBlock(eb) => {
+                for (idx, ef) in eb.fns.iter().enumerate() {
+                    if let Some(&ef_def) = rf.extern_fn_defs.get(&(item_id, idx))
+                        && public_defs.contains(&ef_def)
+                    {
+                        for p in &ef.params {
+                            check_type_pip(
+                                hir,
+                                rf,
+                                p.ty,
+                                state,
+                                public_defs,
+                                interner,
+                                diagnostics,
+                            );
+                        }
+                        check_type_pip(
+                            hir,
+                            rf,
+                            ef.ret_ty,
+                            state,
+                            public_defs,
+                            interner,
+                            diagnostics,
+                        );
+                        for eff in &ef.effects {
+                            match eff {
+                                EffectItem::Ask(t) | EffectItem::Throw(t) => {
+                                    check_type_pip(
+                                        hir,
+                                        rf,
+                                        *t,
+                                        state,
+                                        public_defs,
+                                        interner,
+                                        diagnostics,
+                                    );
+                                }
+                                EffectItem::RowVar(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            ItemKind::Fn(f) => {
+                let Some(&def_id) = rf.item_defs.get(&item_id) else {
+                    continue;
+                };
+                if !public_defs.contains(&def_id) {
+                    continue;
+                }
                 for p in &f.params {
                     check_type_pip(hir, rf, p.ty, state, public_defs, interner, diagnostics);
                 }
@@ -1536,10 +1845,22 @@ fn check_items_pip(
                     }
                 }
             }
-            ItemKind::Const(c) if is_pub_api => {
+            ItemKind::Const(c) => {
+                let Some(&def_id) = rf.item_defs.get(&item_id) else {
+                    continue;
+                };
+                if !public_defs.contains(&def_id) {
+                    continue;
+                }
                 check_type_pip(hir, rf, c.ty, state, public_defs, interner, diagnostics);
             }
-            ItemKind::TypeAlias(t) if is_pub_api => {
+            ItemKind::TypeAlias(t) => {
+                let Some(&def_id) = rf.item_defs.get(&item_id) else {
+                    continue;
+                };
+                if !public_defs.contains(&def_id) {
+                    continue;
+                }
                 check_type_pip(hir, rf, t.ty, state, public_defs, interner, diagnostics);
             }
             // `OpaqueType`'s underlying representation is intentionally private!

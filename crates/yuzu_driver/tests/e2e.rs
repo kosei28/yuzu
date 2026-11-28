@@ -588,3 +588,343 @@ pub fn main() -> {
     assert_eq!(res["listEq"], true);
     Ok(())
 }
+
+#[test]
+fn e2e_effects_ask_provide_throw_try_and_poly_hof_execute_on_nodejs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+fn readBase() -> Int ! { Ask<{ base: Int }> } {
+  let { base } = perform Ask();
+  base
+}
+
+fn readFactor() -> Int ! { Ask<{ factor: Int }> } {
+  let { factor } = perform Ask();
+  factor
+}
+
+fn compute(x: Int) -> Int ! {
+  Ask<{ base: Int, factor: Int }>,
+  Throw<[#Negative(Int) | #TooBig]>
+} {
+  if x < 0 {
+    throw #Negative(x);
+  }
+  if x > 100 {
+    throw #TooBig;
+  }
+  (x + readBase()) * readFactor()
+}
+
+fn mapArray<T, U, ..E>(xs: Array<T>, f: (T) -> U ! { ..E }) -> Array<U> ! { ..E } {
+  let mut out: Array<U> = [];
+  for x in xs {
+    out = out ++ [f(x)];
+  }
+  out
+}
+
+fn double(x: Int) -> Int {
+  x * 2
+}
+
+fn partialCatch(x: Int) -> Int ! { Ask<{ base: Int, factor: Int }>, Throw<[#TooBig]> } {
+  try {
+    compute(x)
+  } catch _ {
+    #Negative(n) => -n,
+  }
+}
+
+pub fn main() -> {
+  pureMapped: Array<Int>,
+  closureMapped: Array<Int>,
+  askMapped: Array<Int>,
+  nestedProvide: Int,
+  caughtNeg: Int,
+  caughtBig: Int,
+  throwInHof: Int,
+} {
+  let pureMapped = mapArray([1, 2, 3], double);
+  let closureMapped = mapArray([1, 2, 3], (n) => n + 10);
+
+  let (askMapped, nestedProvide, caughtNeg, caughtBig) = provide { base: 5, factor: 2 } {
+    let am = mapArray([1, 2, 3], (n) => n * readFactor());
+    // Partial inner provide overrides `factor` while inheriting `base` from outer `$ctx`
+    let np = provide { factor: 10 } {
+      try {
+        compute(3)
+      } catch _ {
+        _ => -1,
+      }
+    };
+    let cn = try {
+      partialCatch(-7)
+    } catch _ {
+      #TooBig => 999,
+    };
+    let cb = try {
+      partialCatch(200)
+    } catch _ {
+      #TooBig => 999,
+    };
+    (am, np, cn, cb)
+  };
+
+  let throwInHof = try {
+    let _ = mapArray([1, -4, 3], (n) => {
+      if n < 0 {
+        throw #BadItem(n);
+      }
+      n
+    });
+    0
+  } catch _ {
+    #BadItem(v) => v * 10,
+  };
+
+  {
+    pureMapped,
+    closureMapped,
+    askMapped,
+    nestedProvide,
+    caughtNeg,
+    caughtBig,
+    throwInHof,
+  }
+}
+"#;
+    // Also verify ADR-0005 3-tier ABI: pure `double` takes no `$ctx`, while `mapArray` takes `$ctx`
+    let compiled = yuzu_driver::compile_source("effects_abi.yuzu", src, true);
+    assert!(
+        !compiled.has_errors(),
+        "unexpected errors: {:?}",
+        compiled.diagnostics
+    );
+    let js = &compiled.emitted.as_ref().ok_or("no js")?.code;
+    assert!(
+        js.contains("function double(x)"),
+        "pure fn `double` must not take $ctx:\n{js}"
+    );
+    assert!(
+        js.contains("function mapArray($ctx, xs, f)"),
+        "effect-poly `mapArray` must take $ctx:\n{js}"
+    );
+
+    let res = run_yuzu_e2e("m3_effects_and_poly_hof", src)?;
+    assert_eq!(res["pureMapped"], serde_json::json!([2, 4, 6]));
+    assert_eq!(res["closureMapped"], serde_json::json!([11, 12, 13]));
+    assert_eq!(res["askMapped"], serde_json::json!([2, 4, 6]));
+    assert_eq!(res["nestedProvide"], 80);
+    assert_eq!(res["caughtNeg"], 7);
+    assert_eq!(res["caughtBig"], 999);
+    assert_eq!(res["throwInHof"], -40);
+    Ok(())
+}
+
+#[test]
+fn e2e_async_concurrency_unhandled_rejection_guard_all_and_detach()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:async" use Async;
+
+async fn fetchUser(id: String) -> String ! { Ask<{ prefix: String }>, Throw<[#NotFound]> } {
+  let { prefix } = perform Ask();
+  if id == "bad" {
+    throw #NotFound;
+  }
+  prefix ++ id
+}
+
+async fn fetchCart(id: String) -> Int ! { Throw<[#CartError]> } {
+  if id == "bad" {
+    throw #CartError;
+  }
+  42
+}
+
+async fn fetchNum(n: Int) -> Int {
+  n
+}
+
+async fn loadDashboard(id: String) -> { user: String, cart: Int, userAgain: String } ! {
+  Ask<{ prefix: String }>,
+  Throw<[#NotFound | #CartError]>
+} {
+  // Concurrent launch: if `userTask` rejects while `cartTask` ALSO rejects,
+  // `$yuzuSpawn` MUST prevent Node.js `--unhandled-rejections=throw` crash!
+  let userTask = fetchUser(id);
+  let cartTask = fetchCart(id);
+  let user = await userTask;
+  let userAgain = await userTask;
+  let cart = await cartTask;
+  { user, cart, userAgain }
+}
+
+pub async fn main() -> {
+  okUser: String,
+  okCart: Int,
+  okAgain: String,
+  earlyFailTag: String,
+  allNums: Array<Int>,
+} {
+  provide { prefix: "user:" } {
+    let ok = try {
+      await loadDashboard("alice")
+    } catch _ {
+      #NotFound  => { user: "none", cart: 0, userAgain: "none" },
+      #CartError => { user: "err", cart: -1, userAgain: "err" },
+    };
+
+    // Both userTask and cartTask reject concurrently; userTask is awaited first
+    let earlyFailTag = try {
+      let _ = await loadDashboard("bad");
+      "unexpected"
+    } catch _ {
+      #NotFound  => "NotFound",
+      #CartError => "CartError",
+    };
+
+    let allNums = await Async::all([fetchNum(10), fetchNum(20), fetchNum(12)]);
+
+    detach {
+      try {
+        let _ = await fetchUser("bad");
+      } catch _ {
+        _ => (),
+      };
+    };
+
+    {
+      okUser: ok.user,
+      okCart: ok.cart,
+      okAgain: ok.userAgain,
+      earlyFailTag,
+      allNums,
+    }
+  }
+}
+"#;
+    let res = run_yuzu_e2e("m3_async_concurrency", src)?;
+    assert_eq!(res["okUser"], "user:alice");
+    assert_eq!(res["okCart"], 42);
+    assert_eq!(res["okAgain"], "user:alice");
+    assert_eq!(res["earlyFailTag"], "NotFound");
+    assert_eq!(res["allNums"], serde_json::json!([10, 20, 12]));
+    Ok(())
+}
+
+#[test]
+fn e2e_extern_npm_ffi_success_and_js_error_catching() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_m3_extern_npm", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let out_dir = tmp.join("dist");
+    let pkg_dir = out_dir.join("node_modules/mock-pg");
+    fs::create_dir_all(&pkg_dir)?;
+
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{ "name": "mock-pg", "type": "module", "exports": "./index.mjs" }"#,
+    )?;
+    fs::write(
+        pkg_dir.join("index.mjs"),
+        r#"
+export async function query(sql) {
+  if (sql.includes("BOOM")) {
+    throw new Error("db connection lost");
+  }
+  return "rows:" + sql;
+}
+
+export function parsePositive(raw) {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new RangeError("not positive");
+  }
+  return n;
+}
+"#,
+    )?;
+
+    let src = r#"
+from "std:ffi" use Unknown;
+
+from "npm:mock-pg" extern {
+  async fn query(sql: String) -> String ! { Throw<[#JsError(Unknown)]> };
+  fn parsePositive(raw: String) -> Int ! { Throw<[#JsError(Unknown)]> };
+}
+
+pub async fn main() -> {
+  okQuery: String,
+  caughtAsync: String,
+  okSync: Int,
+  caughtSync: Int,
+} {
+  let okQuery = try {
+    await query("SELECT 1")
+  } catch _ {
+    #JsError(_) => "err",
+  };
+
+  let caughtAsync = try {
+    await query("BOOM")
+  } catch _ {
+    #JsError(_) => "caught-async-js-error",
+  };
+
+  let okSync = try {
+    parsePositive("42")
+  } catch _ {
+    #JsError(_) => -1,
+  };
+
+  let caughtSync = try {
+    parsePositive("-5")
+  } catch _ {
+    #JsError(_) => -99,
+  };
+
+  { okQuery, caughtAsync, okSync, caughtSync }
+}
+"#;
+    let src_path = tmp.join("main.yuzu");
+    fs::write(&src_path, src)?;
+
+    let (result, mjs_path) = build_file(&src_path, &out_dir)?;
+    assert!(
+        !result.has_errors(),
+        "unexpected errors in extern FFI test: {:?}",
+        result.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing emitted .mjs")?;
+
+    let runner = format!(
+        "import * as m from {}; const res = await m.main(); console.log(JSON.stringify(res));",
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for extern FFI:\nstdout: {}\nstderr: {}\njs:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(&mjs_path).unwrap_or_default()
+    );
+    let val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(val["okQuery"], "rows:SELECT 1");
+    assert_eq!(val["caughtAsync"], "caught-async-js-error");
+    assert_eq!(val["okSync"], 42);
+    assert_eq!(val["caughtSync"], -99);
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

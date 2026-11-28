@@ -110,6 +110,17 @@ impl Parser<'_> {
         }
 
         let mut lhs = self.parse_primary()?;
+        let mut is_block_like = matches!(
+            self.events.get(lhs.pos),
+            Some(super::Event::Start {
+                kind: SyntaxKind::IF_EXPR
+                    | SyntaxKind::MATCH_EXPR
+                    | SyntaxKind::TRY_EXPR
+                    | SyntaxKind::PROVIDE_EXPR
+                    | SyntaxKind::BLOCK,
+                ..
+            })
+        );
         loop {
             match self.current() {
                 SyntaxKind::DOT => {
@@ -117,8 +128,9 @@ impl Parser<'_> {
                     self.bump();
                     self.expect(SyntaxKind::IDENT);
                     lhs = self.complete(m, SyntaxKind::FIELD_EXPR);
+                    is_block_like = false;
                 }
-                SyntaxKind::L_PAREN => {
+                SyntaxKind::L_PAREN if !is_block_like => {
                     let m = self.precede(lhs);
                     self.parse_arg_list();
                     lhs = self.complete(m, SyntaxKind::CALL_EXPR);

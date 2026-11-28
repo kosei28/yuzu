@@ -1,0 +1,10 @@
+// mode: check-fail
+
+async fn fetchNum() -> Int {
+  42
+}
+
+pub fn syncCaller() -> Int {
+  let t = fetchNum();
+  await t //~ ERROR E0420
+}

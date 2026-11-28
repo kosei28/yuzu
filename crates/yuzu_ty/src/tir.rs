@@ -5,7 +5,7 @@ use yuzu_diagnostics::Diagnostic;
 use yuzu_hir::{Literal, Visibility};
 use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn};
 
-use crate::ty::{TyId, TyInterner};
+use crate::ty::{EffectAbi, TyId, TyInterner};
 
 /// Public value/module re-export (`pub use ...` or `pub from "..." use ...`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub struct TirModule {
     pub file: FileId,
     pub items: Vec<TirItem>,
     pub reexports: Vec<TirReexport>,
+    /// Final normalized types of all local variables & parameters in this module (used by `yuzu_analysis`).
+    pub local_tys: FxIndexMap<LocalId, TyId>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +41,23 @@ pub enum TirItem {
     Mod(TirMod),
     Fn(TirFn),
     Const(TirConst),
+    ExternBlock(TirExternBlock),
+}
+
+#[derive(Clone, Debug)]
+pub struct TirExternBlock {
+    pub from: String,
+    pub fns: Vec<TirExternFn>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TirExternFn {
+    pub def_id: DefId,
+    pub name: Symbol,
+    pub visibility: Visibility,
+    pub is_async: bool,
+    pub abi: EffectAbi,
+    pub param_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +83,7 @@ pub struct TirFn {
     pub name: Symbol,
     pub visibility: Visibility,
     pub is_async: bool,
+    pub abi: EffectAbi,
     pub params: Vec<(LocalId, Symbol, TyId)>,
     pub ret_ty: TyId,
     pub body: TirExpr,
@@ -151,6 +171,10 @@ pub enum TirExprKind {
     },
     Call {
         callee: Box<TirExpr>,
+        callee_abi: EffectAbi,
+        is_async_call: bool,
+        /// `true` when directly wrapped in `await f(...)` so `$yuzuSpawn` can be omitted (ADR-0005).
+        immediate_await: bool,
         args: Vec<TirExpr>,
     },
     Block {
@@ -167,8 +191,29 @@ pub enum TirExprKind {
         scrutinee_ty: TyId,
         arms: Vec<TirMatchArm>,
     },
+    Try {
+        body: Box<TirExpr>,
+        catch_binder: Option<(LocalId, Symbol)>,
+        scrutinee_ty: TyId,
+        arms: Vec<TirMatchArm>,
+        caught_all: bool,
+    },
+    PerformAsk,
+    Provide {
+        env: Box<TirExpr>,
+        body: Box<TirExpr>,
+        has_outer_ctx: bool,
+    },
+    Throw(Box<TirExpr>),
+    Await(Box<TirExpr>),
+    /// Adapter wrapping a `Pure` function value for a `WithCtx` (`..E`) parameter (ADR-0005).
+    EffectAdapt {
+        inner: Box<TirExpr>,
+        param_count: usize,
+    },
     Closure {
         is_async: bool,
+        abi: EffectAbi,
         params: Vec<(LocalId, Symbol, TyId)>,
         body: Box<TirExpr>,
     },
@@ -195,7 +240,11 @@ pub enum TirStmt {
         cond: TirExpr,
         body: TirExpr,
     },
+    Detach {
+        body: TirExpr,
+    },
     Return(Option<TirExpr>),
+    Throw(TirExpr),
     Break,
     Continue,
     Expr(TirExpr),

@@ -6,8 +6,8 @@ use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_resolve::{ScopeOwner, TypeParamId};
 
 use crate::ty::{
-    CanonArg, CanonTy, GenericArg, RecordRow, RowKind, RowTail, RowVarId, TyId, TyInterner, TyKind,
-    TyVarId, VariantRow,
+    CanonArg, CanonTy, EffVarId, EffectRow, EffectTail, GenericArg, RecordRow, RowKind, RowTail,
+    RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
 };
 
 const MAX_UNFOLD_DEPTH: u32 = 64;
@@ -36,11 +36,18 @@ enum RowVarState {
     LinkedVariant(VariantRow),
 }
 
-/// Union-Find unification engine for types (`?T`) and Rémy rows (`..?r` / `..?v`) with Lacks.
+#[derive(Clone, Debug)]
+enum EffVarState {
+    Unbound,
+    Linked(EffectRow),
+}
+
+/// Union-Find unification engine for types (`?T`), Rémy rows (`..?r` / `..?v`), and effect rows (`..?e`).
 #[derive(Clone, Debug, Default)]
 pub struct UnifyTable {
     ty_vars: Vec<TyVarState>,
     row_vars: Vec<RowVarState>,
+    eff_vars: Vec<EffVarState>,
     /// Coinductive assumption set keyed by canonical structural keys (handles generic recursive aliases).
     active_pairs: FxIndexSet<(CanonTy, CanonTy)>,
     unfold_depth: u32,
@@ -62,6 +69,63 @@ impl UnifyTable {
         let id = RowVarId(u32::try_from(self.row_vars.len()).unwrap_or(u32::MAX));
         self.row_vars.push(RowVarState::Unbound { kind, lacks });
         id
+    }
+
+    pub fn fresh_eff_var(&mut self) -> EffVarId {
+        let id = EffVarId(u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX));
+        self.eff_vars.push(EffVarState::Unbound);
+        id
+    }
+
+    /// Link an unbound effect row variable `ev` to `row`.
+    pub fn link_eff_var(&mut self, ev: EffVarId, row: EffectRow) {
+        if let Some(slot) = self.eff_vars.get_mut(ev.0 as usize) {
+            *slot = EffVarState::Linked(row);
+        }
+    }
+
+    /// Flatten linked effect variables in an [`EffectRow`].
+    #[must_use]
+    pub fn normalize_effect_row(&self, row: &EffectRow) -> EffectRow {
+        let mut ask = row.ask.as_ref().map(|r| self.normalize_record_row(r));
+        let mut throw = row.throw.as_ref().map(|v| self.normalize_variant_row(v));
+        let mut tail = row.tail;
+        let mut visited = fx_index_set();
+        while let EffectTail::Infer(ev) = tail {
+            if !visited.insert(ev) {
+                tail = EffectTail::Error;
+                break;
+            }
+            match self.eff_vars.get(ev.0 as usize) {
+                Some(EffVarState::Linked(next)) => {
+                    if let Some(next_ask) = &next.ask {
+                        let flat_next = self.normalize_record_row(next_ask);
+                        match &mut ask {
+                            Some(cur) => {
+                                for (&k, &v) in &flat_next.fields {
+                                    cur.fields.entry(k).or_insert(v);
+                                }
+                            }
+                            None => ask = Some(flat_next),
+                        }
+                    }
+                    if let Some(next_throw) = &next.throw {
+                        let flat_next = self.normalize_variant_row(next_throw);
+                        match &mut throw {
+                            Some(cur) => {
+                                for (&k, &v) in &flat_next.cases {
+                                    cur.cases.entry(k).or_insert(v);
+                                }
+                            }
+                            None => throw = Some(flat_next),
+                        }
+                    }
+                    tail = next.tail;
+                }
+                _ => break,
+            }
+        }
+        EffectRow { ask, throw, tail }
     }
 
     /// Add a lacks label to an unbound row variable.
@@ -173,6 +237,7 @@ impl UnifyTable {
             TyKind::Alias { def_id, args } => {
                 CanonTy::Alias(*def_id, self.canonical_args(tys, args, next))
             }
+            TyKind::Unknown => CanonTy::Unknown,
             TyKind::Param(tp) => CanonTy::Param(*tp),
             TyKind::Infer(v) => CanonTy::Infer(*v),
             TyKind::Error => CanonTy::Error,
@@ -314,11 +379,22 @@ impl UnifyTable {
                     .map(|p| self.normalize_inner(tys, p, seen))
                     .collect();
                 let nr = self.normalize_inner(tys, ret, seen);
+                let mut neff = self.normalize_effect_row(&effects);
+                if let Some(ask) = &mut neff.ask {
+                    for val in ask.fields.values_mut() {
+                        *val = self.normalize_inner(tys, *val, seen);
+                    }
+                }
+                if let Some(throw) = &mut neff.throw {
+                    for payload in throw.cases.values_mut().flatten() {
+                        *payload = self.normalize_inner(tys, *payload, seen);
+                    }
+                }
                 tys.alloc(TyKind::Fn {
                     is_async,
                     params: np,
                     ret: nr,
-                    effects,
+                    effects: neff,
                 })
             }
             TyKind::Opaque { def_id, args } => {
@@ -469,7 +545,26 @@ impl UnifyTable {
                     .values()
                     .flatten()
                     .any(|&p| self.occurs_ty_inner(tys, needle, p, seen)),
-                GenericArg::RowTail(_) => false,
+                GenericArg::RowTail(tail) => {
+                    if let RowTail::Infer(rv) = tail {
+                        match self.row_vars.get(rv.0 as usize) {
+                            Some(RowVarState::LinkedRecord(_)) => self
+                                .normalize_record_row(&RecordRow::open(fx_index_map(), *tail))
+                                .fields
+                                .values()
+                                .any(|&v| self.occurs_ty_inner(tys, needle, v, seen)),
+                            Some(RowVarState::LinkedVariant(_)) => self
+                                .normalize_variant_row(&VariantRow::open(fx_index_map(), *tail))
+                                .cases
+                                .values()
+                                .flatten()
+                                .any(|&p| self.occurs_ty_inner(tys, needle, p, seen)),
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
             }),
             _ => false,
         }
@@ -763,7 +858,8 @@ impl UnifyTable {
             | (TyKind::Int, TyKind::Int)
             | (TyKind::Float, TyKind::Float)
             | (TyKind::BigInt, TyKind::BigInt)
-            | (TyKind::String, TyKind::String) => {}
+            | (TyKind::String, TyKind::String)
+            | (TyKind::Unknown, TyKind::Unknown) => {}
             // `Never` is equivalent to the empty closed variant `[]`
             (TyKind::Never, TyKind::Variant(v)) | (TyKind::Variant(v), TyKind::Never) => {
                 let flat = self.normalize_variant_row(&v);
@@ -846,22 +942,231 @@ impl UnifyTable {
                     is_async: a1,
                     params: p1,
                     ret: r1,
-                    ..
+                    effects: e1,
                 },
                 TyKind::Fn {
                     is_async: a2,
                     params: p2,
                     ret: r2,
-                    ..
+                    effects: e2,
                 },
             ) if a1 == a2 && p1.len() == p2.len() => {
                 for (x1, x2) in p1.into_iter().zip(p2) {
                     self.unify(tys, ctx, x1, x2, span, diagnostics);
                 }
                 self.unify(tys, ctx, r1, r2, span, diagnostics);
+                self.unify_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
             }
             _ => {
                 self.emit_mismatch(tys, interner, a, b, span, diagnostics);
+            }
+        }
+    }
+
+    /// Check/unify effect rows (`actual ⊆ expected` upper-bound check, plus `..?e` linking).
+    pub fn unify_effect_rows(
+        &mut self,
+        tys: &mut TyInterner,
+        ctx: UnifyCtx<'_>,
+        raw_exp: &EffectRow,
+        raw_act: &EffectRow,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let interner = ctx.interner;
+        let exp = self.normalize_effect_row(raw_exp);
+        let act = self.normalize_effect_row(raw_act);
+
+        if matches!(exp.tail, EffectTail::Error) || matches!(act.tail, EffectTail::Error) {
+            return;
+        }
+
+        // Pure inference variable absorbs the concrete/polymorphic effect row directly
+        if let EffectTail::Infer(ev) = exp.tail
+            && exp.ask.is_none()
+            && exp.throw.is_none()
+        {
+            if act.tail != EffectTail::Infer(ev) {
+                self.link_eff_var(ev, act);
+            }
+            return;
+        }
+        if let EffectTail::Infer(ev) = act.tail
+            && act.ask.is_none()
+            && act.throw.is_none()
+        {
+            if exp.tail != EffectTail::Infer(ev) {
+                self.link_eff_var(ev, exp);
+            }
+            return;
+        }
+
+        let mut extra_ask_fields: FxIndexMap<Symbol, TyId> = fx_index_map();
+        let mut extra_throw_cases: FxIndexMap<Symbol, Option<TyId>> = fx_index_map();
+
+        // Ask compatibility: every field required by `act.ask` must be allowed by `exp.ask` (or absorbed by `exp.tail`)
+        match (&exp.ask, &act.ask) {
+            (_, None) => {}
+            (Some(er), Some(ar)) => {
+                let er_flat = self.normalize_record_row(er);
+                let ar_flat = self.normalize_record_row(ar);
+                for (&k, &act_ty) in &ar_flat.fields {
+                    if let Some(&exp_ty) = er_flat.fields.get(&k) {
+                        self.unify(tys, ctx, exp_ty, act_ty, span, diagnostics);
+                    } else if matches!(er_flat.tail, RowTail::Infer(_)) {
+                        self.unify_record_rows(tys, ctx, &er_flat, &ar_flat, span, diagnostics);
+                        break;
+                    } else if matches!(exp.tail, EffectTail::Infer(_)) {
+                        extra_ask_fields.insert(k, act_ty);
+                    } else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0401,
+                                format!(
+                                    "function requires undeclared `Ask` field `{}`",
+                                    interner.resolve(k)
+                                ),
+                            )
+                            .with_primary_label(span, "incompatible `Ask` effect"),
+                        );
+                    }
+                }
+            }
+            (None, Some(ar)) => {
+                let ar_flat = self.normalize_record_row(ar);
+                if matches!(exp.tail, EffectTail::Infer(_)) {
+                    for (&k, &v) in &ar_flat.fields {
+                        extra_ask_fields.insert(k, v);
+                    }
+                } else {
+                    for &k in ar_flat.fields.keys() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0401,
+                                format!(
+                                    "function requires `Ask` field `{}`, but expected pure function",
+                                    interner.resolve(k)
+                                ),
+                            )
+                            .with_primary_label(span, "unexpected `Ask` effect"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Throw compatibility: every tag thrown by `act.throw` must be allowed by `exp.throw` (or absorbed by `exp.tail`)
+        match (&exp.throw, &act.throw) {
+            (_, None) => {}
+            (Some(ev), Some(av)) => {
+                let ev_flat = self.normalize_variant_row(ev);
+                let av_flat = self.normalize_variant_row(av);
+                for (&tag, &act_p) in &av_flat.cases {
+                    if let Some(&exp_p) = ev_flat.cases.get(&tag) {
+                        match (exp_p, act_p) {
+                            (Some(t1), Some(t2)) => {
+                                self.unify(tys, ctx, t1, t2, span, diagnostics);
+                            }
+                            (None, None) => {}
+                            _ => {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0312,
+                                        format!(
+                                            "thrown variant `#{}` payload mismatch",
+                                            interner.resolve(tag)
+                                        ),
+                                    )
+                                    .with_primary_label(span, "payload mismatch"),
+                                );
+                            }
+                        }
+                    } else if matches!(ev_flat.tail, RowTail::Infer(_)) {
+                        self.unify_variant_rows(tys, ctx, &ev_flat, &av_flat, span, diagnostics);
+                        break;
+                    } else if matches!(exp.tail, EffectTail::Infer(_)) {
+                        extra_throw_cases.insert(tag, act_p);
+                    } else {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0402,
+                                format!(
+                                    "function throws undeclared variant `#{}`",
+                                    interner.resolve(tag)
+                                ),
+                            )
+                            .with_primary_label(span, "incompatible `Throw` effect"),
+                        );
+                    }
+                }
+            }
+            (None, Some(av)) => {
+                let av_flat = self.normalize_variant_row(av);
+                if matches!(exp.tail, EffectTail::Infer(_)) {
+                    for (&tag, &p) in &av_flat.cases {
+                        extra_throw_cases.insert(tag, p);
+                    }
+                } else {
+                    for &tag in av_flat.cases.keys() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0402,
+                                format!(
+                                    "function throws `#{}` where no `Throw` effect is allowed",
+                                    interner.resolve(tag)
+                                ),
+                            )
+                            .with_primary_label(span, "unexpected `Throw` effect"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Effect tail compatibility
+        let extra_ask = (!extra_ask_fields.is_empty()).then(|| RecordRow::closed(extra_ask_fields));
+        let extra_throw =
+            (!extra_throw_cases.is_empty()).then(|| VariantRow::closed(extra_throw_cases));
+        match (exp.tail, act.tail) {
+            (EffectTail::Infer(ev), other) => {
+                if other != EffectTail::Infer(ev) || extra_ask.is_some() || extra_throw.is_some() {
+                    let next_tail = if other == EffectTail::Infer(ev) {
+                        EffectTail::Infer(self.fresh_eff_var())
+                    } else {
+                        other
+                    };
+                    self.link_eff_var(
+                        ev,
+                        EffectRow {
+                            ask: extra_ask,
+                            throw: extra_throw,
+                            tail: next_tail,
+                        },
+                    );
+                }
+            }
+            (_, EffectTail::Closed) => {}
+            (EffectTail::Param(p1), EffectTail::Param(p2)) if p1 == p2 => {}
+            (other, EffectTail::Infer(ev)) => {
+                if other != EffectTail::Infer(ev) {
+                    self.link_eff_var(
+                        ev,
+                        EffectRow {
+                            ask: None,
+                            throw: None,
+                            tail: other,
+                        },
+                    );
+                }
+            }
+            _ => {
+                diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0401,
+                        "incompatible effect row polymorphism (`..E`)",
+                    )
+                    .with_primary_label(span, "effect row tails do not match"),
+                );
             }
         }
     }

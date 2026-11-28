@@ -1,0 +1,9 @@
+// mode: check-fail
+
+fn failNow() -> Int ! { Throw<[#Boom]> } {
+  throw #Boom;
+}
+
+pub fn missingThrow() -> Int {
+  failNow() //~ ERROR E0402
+}

@@ -1,0 +1,45 @@
+// mode: build-pass
+
+fn readBase() -> Int ! { Ask<{ base: Int }> } {
+  let { base } = perform Ask();
+  base
+}
+
+fn readScale() -> Int ! { Ask<{ scale: Int }> } {
+  let { scale } = perform Ask();
+  scale
+}
+
+fn compute(x: Int) -> Int ! { Ask<{ base: Int, scale: Int }>, Throw<[#Negative | #TooBig]> } {
+  if x < 0 {
+    throw #Negative;
+  }
+  if x > 100 {
+    throw #TooBig;
+  }
+  (x + readBase()) * readScale()
+}
+
+fn mapArray<T, U, ..E>(xs: Array<T>, f: (T) -> U ! { ..E }) -> Array<U> ! { ..E } {
+  let mut out: Array<U> = [];
+  for x in xs {
+    out = out ++ [f(x)];
+  }
+  out
+}
+
+fn double(x: Int) -> Int {
+  x * 2
+}
+
+pub fn runAll(x: Int) -> Int ! { Throw<[#TooBig]> } {
+  let _pureMapped = mapArray([1, 2, 3], double);
+  provide { base: 10, scale: 2 } {
+    let _effMapped = mapArray([1, 2], (n) => n + readBase());
+    try {
+      compute(x)
+    } catch _ {
+      #Negative => -1,
+    }
+  }
+}

@@ -4,8 +4,8 @@
 //! - Depends only on `yuzu_base`.
 //!
 //! # Postconditions
-//! - Provides zero-dependency ESM runtime helpers (`runtime.mjs`, `core.mjs`) embedded directly
-//!   into the compiler binary via `include_str!`.
+//! - Provides zero-dependency ESM runtime helpers (`runtime.mjs`, `core.mjs`, `async.mjs`)
+//!   embedded directly into the compiler binary via `include_str!`.
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +16,65 @@ pub const RUNTIME_MJS: &str = include_str!("../../../std/runtime/runtime.mjs");
 /// `Array::get`, `Array::len`, `Dict::*`).
 pub const CORE_MJS: &str = include_str!("../../../std/runtime/core.mjs");
 
-/// Built-in prelude function identifiers directly backed by `_std/core.mjs`.
+/// Async runtime helpers (`Async::all`).
+pub const ASYNC_MJS: &str = include_str!("../../../std/runtime/async.mjs");
+
+/// Standard library module identifiers importable via `from "std:<name>" use ...`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum StdModule {
+    Prelude,
+    Async,
+    Ffi,
+    Json,
+    Type,
+}
+
+impl StdModule {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "prelude" => Self::Prelude,
+            "async" => Self::Async,
+            "ffi" => Self::Ffi,
+            "json" => Self::Json,
+            "type" => Self::Type,
+            _ => return None,
+        })
+    }
+}
+
+/// Built-in standard library nominal types (beyond `std:prelude` primitives).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum StdBuiltinType {
+    /// `std:ffi::Unknown` — opaque external JS value.
+    Unknown,
+}
+
+impl StdBuiltinType {
+    #[must_use]
+    pub fn lookup(module: StdModule, name: &str) -> Option<Self> {
+        match (module, name) {
+            (StdModule::Ffi, "Unknown") => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Which `_std/*.mjs` runtime file exports a [`StdBuiltinFn`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum StdRuntimeFile {
+    Core,
+    Async,
+}
+
+/// Built-in standard library functions backed by `_std/*.mjs`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StdBuiltinFn {
     IntDiv,
@@ -28,6 +86,7 @@ pub enum StdBuiltinFn {
     DictEmpty,
     DictGet,
     DictSet,
+    AsyncAll,
 }
 
 impl StdBuiltinFn {
@@ -48,7 +107,25 @@ impl StdBuiltinFn {
         })
     }
 
-    /// Exported symbol name inside `_std/core.mjs`.
+    /// Look up a member function inside an explicitly imported `std:*` module.
+    #[must_use]
+    pub fn lookup_in_std(module: StdModule, member: &str) -> Option<Self> {
+        match (module, member) {
+            (StdModule::Async, "all") => Some(Self::AsyncAll),
+            _ => None,
+        }
+    }
+
+    /// Which `_std/*.mjs` module file backs this function.
+    #[must_use]
+    pub const fn runtime_file(self) -> StdRuntimeFile {
+        match self {
+            Self::AsyncAll => StdRuntimeFile::Async,
+            _ => StdRuntimeFile::Core,
+        }
+    }
+
+    /// Exported symbol name inside `_std/core.mjs` or `_std/async.mjs`.
     #[must_use]
     pub const fn js_export_name(self) -> &'static str {
         match self {
@@ -61,6 +138,7 @@ impl StdBuiltinFn {
             Self::DictEmpty => "$yuzu_Dict_empty",
             Self::DictGet => "$yuzu_Dict_get",
             Self::DictSet => "$yuzu_Dict_set",
+            Self::AsyncAll => "$yuzu_Async_all",
         }
     }
 }

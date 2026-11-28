@@ -308,6 +308,7 @@ pub fn build_file(
 
     let mut any_runtime = false;
     let mut any_core = false;
+    let mut any_async = false;
     let mut entry_mjs = None;
 
     for (&fid, (rel_path, out)) in &result.emitted {
@@ -324,12 +325,13 @@ pub fn build_file(
         })?;
         any_runtime |= out.needs_runtime;
         any_core |= out.needs_core;
+        any_async |= out.needs_async;
         if fid == result.entry_file {
             entry_mjs = Some(full_out);
         }
     }
 
-    if any_runtime || any_core {
+    if any_runtime || any_core || any_async {
         let std_dir = out_dir.join("_std");
         fs::create_dir_all(&std_dir).map_err(|source| DriverError::Io {
             path: std_dir.clone(),
@@ -346,6 +348,13 @@ pub fn build_file(
             let core_path = std_dir.join("core.mjs");
             fs::write(&core_path, yuzu_std::CORE_MJS).map_err(|source| DriverError::Io {
                 path: core_path,
+                source,
+            })?;
+        }
+        if any_async {
+            let async_path = std_dir.join("async.mjs");
+            fs::write(&async_path, yuzu_std::ASYNC_MJS).map_err(|source| DriverError::Io {
+                path: async_path,
                 source,
             })?;
         }

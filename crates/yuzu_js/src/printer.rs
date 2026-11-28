@@ -209,6 +209,34 @@ impl Printer {
                 self.write_indent();
                 self.out.push_str("}\n");
             }
+            JsStmt::TryCatch {
+                try_body,
+                catch_param,
+                catch_body,
+            } => {
+                self.write_indent();
+                self.out.push_str("try {\n");
+                self.indent += 1;
+                for s in try_body {
+                    self.print_stmt(s);
+                }
+                self.indent -= 1;
+                self.write_indent();
+                let _ = writeln!(self.out, "}} catch ({catch_param}) {{");
+                self.indent += 1;
+                for s in catch_body {
+                    self.print_stmt(s);
+                }
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            JsStmt::Throw(expr) => {
+                self.write_indent();
+                self.out.push_str("throw ");
+                self.print_expr(expr);
+                self.out.push_str(";\n");
+            }
             JsStmt::Return(expr) => {
                 self.write_indent();
                 if let Some(e) = expr {
@@ -337,6 +365,7 @@ impl Printer {
                     object.as_ref(),
                     JsExpr::Binary { .. }
                         | JsExpr::Unary { .. }
+                        | JsExpr::Await(_)
                         | JsExpr::Arrow { .. }
                         | JsExpr::Number(_)
                 );
@@ -355,6 +384,7 @@ impl Printer {
                     object.as_ref(),
                     JsExpr::Binary { .. }
                         | JsExpr::Unary { .. }
+                        | JsExpr::Await(_)
                         | JsExpr::Arrow { .. }
                         | JsExpr::Number(_)
                 );
@@ -370,7 +400,8 @@ impl Printer {
                 self.out.push(']');
             }
             JsExpr::Call { callee, args } => {
-                let needs_parens = matches!(callee.as_ref(), JsExpr::Arrow { .. });
+                let needs_parens =
+                    matches!(callee.as_ref(), JsExpr::Arrow { .. } | JsExpr::Await(_));
                 if needs_parens {
                     self.out.push('(');
                 }
@@ -390,10 +421,30 @@ impl Printer {
             JsExpr::Unary { op, expr } => {
                 self.out.push_str(op);
                 let needs_parens = match expr.as_ref() {
-                    JsExpr::Binary { .. } | JsExpr::Unary { .. } | JsExpr::Arrow { .. } => true,
+                    JsExpr::Binary { .. }
+                    | JsExpr::Unary { .. }
+                    | JsExpr::Await(_)
+                    | JsExpr::Arrow { .. } => true,
                     JsExpr::Number(s) | JsExpr::BigInt(s) => s.starts_with('-'),
                     _ => false,
                 };
+                if needs_parens {
+                    self.out.push('(');
+                }
+                self.print_expr(expr);
+                if needs_parens {
+                    self.out.push(')');
+                }
+            }
+            JsExpr::Await(expr) => {
+                self.out.push_str("await ");
+                let needs_parens = matches!(
+                    expr.as_ref(),
+                    JsExpr::Binary { .. }
+                        | JsExpr::Unary { .. }
+                        | JsExpr::Await(_)
+                        | JsExpr::Arrow { .. }
+                );
                 if needs_parens {
                     self.out.push('(');
                 }
