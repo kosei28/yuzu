@@ -204,6 +204,11 @@ pub fn check_project_with_comptime(
             structural_body_expr: None,
             spec_depth: 0,
             spec_completed_in_scc: Vec::new(),
+            same_file_item_by_def: fx_index_map(),
+            checking_defs: fx_index_set(),
+            checked_defs: fx_index_set(),
+            prechecked_consts: fx_index_map(),
+            prechecked_fns: fx_index_map(),
         };
         checker.transparent_scopes.insert(ScopeOwner::File(file_id));
 
@@ -313,6 +318,11 @@ pub(crate) struct Checker<'a> {
     structural_body_expr: Option<ExprId>,
     spec_depth: u32,
     spec_completed_in_scc: Vec<(SpecializeKey, DefId, usize)>,
+    same_file_item_by_def: FxIndexMap<DefId, ItemId>,
+    checking_defs: FxIndexSet<DefId>,
+    checked_defs: FxIndexSet<DefId>,
+    prechecked_consts: FxIndexMap<DefId, TirConst>,
+    prechecked_fns: FxIndexMap<DefId, TirFn>,
 }
 
 impl Checker<'_> {
@@ -589,12 +599,14 @@ impl Checker<'_> {
                 }
                 ItemKind::Const(c) => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
+                        self.same_file_item_by_def.insert(def_id, item_id);
                         let ty = self.lower_type_expr(c.ty);
                         self.state.def_tys.insert(def_id, ty);
                     }
                 }
                 ItemKind::Fn(f) => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
+                        self.same_file_item_by_def.insert(def_id, item_id);
                         let span = self.hir.source_map.item_span(item_id);
                         if f.kind == FnKind::Comptime {
                             self.state.comptime_fns.insert(def_id);
@@ -1636,24 +1648,309 @@ impl Checker<'_> {
             let item = &self.hir.items[item_id];
             match &item.kind {
                 ItemKind::Mod(m) => {
-                    if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
-                        self.transparent_scopes
-                            .insert(ScopeOwner::InlineMod(def_id));
-                        self.check_comptime_fn_defs(&m.items);
-                        self.transparent_scopes
-                            .shift_remove(&ScopeOwner::InlineMod(def_id));
-                    }
+                    self.check_comptime_fn_defs(&m.items);
                 }
                 ItemKind::Fn(f) if f.kind == FnKind::Comptime => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
-                        if self.state.comptime_type_fns.contains_key(&def_id) {
-                            continue;
-                        }
-                        self.check_fn_body_item(item_id, def_id, f);
+                        self.ensure_same_file_def_checked(def_id, item_id);
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn collect_expr_def_refs(
+        hir: &ModuleHir,
+        rf: &ResolvedFile,
+        expr_id: ExprId,
+        out: &mut Vec<DefId>,
+    ) {
+        match &hir.exprs[expr_id] {
+            Expr::Path(_) => {
+                if let Some(&Res::Def(DefKind::Const | DefKind::Fn, def_id)) =
+                    rf.expr_res.get(&expr_id)
+                {
+                    out.push(def_id);
+                }
+            }
+            Expr::Variant {
+                payload: Some(p), ..
+            } => Self::collect_expr_def_refs(hir, rf, *p, out),
+            Expr::Record { spread, fields } => {
+                if let Some(s) = spread {
+                    Self::collect_expr_def_refs(hir, rf, *s, out);
+                }
+                for &(_, fe) in fields {
+                    Self::collect_expr_def_refs(hir, rf, fe, out);
+                }
+            }
+            Expr::Array(xs) | Expr::Tuple(xs) => {
+                for &x in xs {
+                    Self::collect_expr_def_refs(hir, rf, x, out);
+                }
+            }
+            Expr::Unary { expr, .. }
+            | Expr::Field { base: expr, .. }
+            | Expr::Throw(expr)
+            | Expr::Closure { body: expr, .. } => {
+                Self::collect_expr_def_refs(hir, rf, *expr, out);
+            }
+            Expr::Binary { lhs, rhs, .. }
+            | Expr::Provide {
+                env: lhs,
+                body: rhs,
+            } => {
+                Self::collect_expr_def_refs(hir, rf, *lhs, out);
+                Self::collect_expr_def_refs(hir, rf, *rhs, out);
+            }
+            Expr::Call { callee, args, .. } => {
+                Self::collect_expr_def_refs(hir, rf, *callee, out);
+                for &a in args {
+                    Self::collect_expr_def_refs(hir, rf, a, out);
+                }
+            }
+            Expr::Block { stmts, tail } => {
+                for &sid in stmts {
+                    Self::collect_stmt_def_refs(hir, rf, sid, out);
+                }
+                if let Some(t) = tail {
+                    Self::collect_expr_def_refs(hir, rf, *t, out);
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::collect_expr_def_refs(hir, rf, *cond, out);
+                Self::collect_expr_def_refs(hir, rf, *then_branch, out);
+                if let Some(e) = else_branch {
+                    Self::collect_expr_def_refs(hir, rf, *e, out);
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                Self::collect_expr_def_refs(hir, rf, *scrutinee, out);
+                for arm in arms {
+                    if let Some(g) = arm.guard {
+                        Self::collect_expr_def_refs(hir, rf, g, out);
+                    }
+                    Self::collect_expr_def_refs(hir, rf, arm.body, out);
+                }
+            }
+            Expr::Try { body, arms, .. } => {
+                Self::collect_expr_def_refs(hir, rf, *body, out);
+                for arm in arms {
+                    if let Some(g) = arm.guard {
+                        Self::collect_expr_def_refs(hir, rf, g, out);
+                    }
+                    Self::collect_expr_def_refs(hir, rf, arm.body, out);
+                }
+            }
+            Expr::Literal(_)
+            | Expr::Variant { payload: None, .. }
+            | Expr::PerformAsk
+            | Expr::Missing => {}
+        }
+    }
+
+    fn collect_stmt_def_refs(
+        hir: &ModuleHir,
+        rf: &ResolvedFile,
+        stmt_id: StmtId,
+        out: &mut Vec<DefId>,
+    ) {
+        match &hir.stmts[stmt_id] {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Return(Some(value))
+            | Stmt::Throw(value)
+            | Stmt::Expr(value) => {
+                Self::collect_expr_def_refs(hir, rf, *value, out);
+            }
+            Stmt::Const(c) => {
+                Self::collect_expr_def_refs(hir, rf, c.value, out);
+            }
+            Stmt::For { iter, body, .. } | Stmt::While { cond: iter, body } => {
+                Self::collect_expr_def_refs(hir, rf, *iter, out);
+                Self::collect_expr_def_refs(hir, rf, *body, out);
+            }
+            Stmt::Detach { body } => {
+                Self::collect_expr_def_refs(hir, rf, *body, out);
+            }
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
+        }
+    }
+
+    /// Ensure every same-file `const` and `fn` transitively reachable from `expr_id` has been
+    /// statically type-checked (populating `shorthand_record_exprs` and memoizing its TIR)
+    /// before CTFE evaluates `expr_id`.
+    fn ensure_ctfe_deps_checked_for_expr(&mut self, expr_id: ExprId) {
+        let mut initial_refs = Vec::new();
+        Self::collect_expr_def_refs(self.hir, self.rf, expr_id, &mut initial_refs);
+        let mut visited = fx_index_set();
+        for def_id in initial_refs {
+            self.ensure_ctfe_dep_dfs(def_id, &mut visited);
+        }
+    }
+
+    /// Ensure `root_def` and every same-file `const` / `fn` it transitively references have been
+    /// statically type-checked before CTFE evaluates `root_def`.
+    fn ensure_ctfe_deps_checked_for_def(&mut self, root_def: DefId) {
+        let mut visited = fx_index_set();
+        self.ensure_ctfe_dep_dfs(root_def, &mut visited);
+    }
+
+    fn ensure_ctfe_dep_dfs(&mut self, def_id: DefId, visited: &mut FxIndexSet<DefId>) {
+        if !visited.insert(def_id) {
+            return;
+        }
+        let Some(&item_id) = self.same_file_item_by_def.get(&def_id) else {
+            return;
+        };
+        if self.state.comptime_type_fns.contains_key(&def_id) {
+            return;
+        }
+        let Some(&out_hir) = self.hirs.get(&self.output_file) else {
+            return;
+        };
+        let Some(out_rf) = self.resolved.files.get(&self.output_file) else {
+            return;
+        };
+        let body_expr = match &out_hir.items[item_id].kind {
+            ItemKind::Const(c) => Some(c.value),
+            ItemKind::Fn(f) => Some(f.body),
+            _ => None,
+        };
+        if let Some(body_id) = body_expr {
+            let mut child_refs = Vec::new();
+            Self::collect_expr_def_refs(out_hir, out_rf, body_id, &mut child_refs);
+            for child in child_refs {
+                self.ensure_ctfe_dep_dfs(child, visited);
+            }
+        }
+        self.ensure_same_file_def_checked(def_id, item_id);
+    }
+
+    fn ensure_same_file_def_checked(&mut self, def_id: DefId, item_id: ItemId) {
+        if self.checked_defs.contains(&def_id) || self.checking_defs.contains(&def_id) {
+            return;
+        }
+        if self.state.comptime_type_fns.contains_key(&def_id) {
+            return;
+        }
+        let Some(&out_hir) = self.hirs.get(&self.output_file) else {
+            return;
+        };
+        let Some(out_rf) = self.resolved.files.get(&self.output_file) else {
+            return;
+        };
+
+        self.checking_defs.insert(def_id);
+
+        let prev_hir = self.hir;
+        let prev_rf = self.rf;
+        let def_scopes = self.collect_ancestor_scopes(def_id);
+        let prev_scopes = std::mem::replace(&mut self.transparent_scopes, def_scopes);
+        let prev_local_tys = std::mem::take(&mut self.local_tys);
+        let prev_local_fn_abis = std::mem::take(&mut self.local_fn_abis);
+        let prev_lacks = std::mem::take(&mut self.current_param_lacks);
+        let prev_ret = self.current_ret_ty.take();
+        let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let prev_ambient = std::mem::replace(&mut self.ambient, AmbientEffects::new(false, false));
+        let prev_comptime_env = std::mem::replace(&mut self.comptime_env, ComptimeEnv::new());
+        let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, false);
+        let prev_struct_body = self.structural_body_expr.take();
+
+        self.hir = out_hir;
+        self.rf = out_rf;
+
+        let item = &out_hir.items[item_id];
+        match &item.kind {
+            ItemKind::Const(c) => {
+                let tir_const = self.check_const_item(item_id, def_id, c, item.visibility);
+                self.prechecked_consts.insert(def_id, tir_const);
+            }
+            ItemKind::Fn(f) => {
+                let (abi, params, ret_ty, body) = self.check_fn_body_item(item_id, def_id, f);
+                if f.kind != FnKind::Comptime {
+                    self.prechecked_fns.insert(
+                        def_id,
+                        TirFn {
+                            def_id,
+                            name: f.name,
+                            visibility: item.visibility,
+                            is_async: f.kind == FnKind::Async,
+                            abi,
+                            params,
+                            ret_ty,
+                            body,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        let new_locals = std::mem::replace(&mut self.local_tys, prev_local_tys);
+        for (lid, lty) in new_locals {
+            self.local_tys.entry(lid).or_insert(lty);
+        }
+        self.local_fn_abis = prev_local_fn_abis;
+        self.current_param_lacks = prev_lacks;
+        self.current_ret_ty = prev_ret;
+        self.loop_depth = prev_loop;
+        self.ambient = prev_ambient;
+        self.comptime_env = prev_comptime_env;
+        self.in_comptime_fn_def = prev_in_comptime;
+        self.structural_body_expr = prev_struct_body;
+        self.transparent_scopes = prev_scopes;
+        self.hir = prev_hir;
+        self.rf = prev_rf;
+
+        self.checking_defs.shift_remove(&def_id);
+        self.checked_defs.insert(def_id);
+    }
+
+    fn check_const_item(
+        &mut self,
+        item_id: ItemId,
+        def_id: DefId,
+        c: &ConstDecl,
+        visibility: Visibility,
+    ) -> TirConst {
+        let const_span = self.hir.source_map.item_span(item_id);
+        let ty = self
+            .state
+            .def_tys
+            .get(&def_id)
+            .copied()
+            .unwrap_or(self.state.tys.error);
+        let prev_ambient = std::mem::replace(&mut self.ambient, AmbientEffects::new(false, false));
+        let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, false);
+        let prev_struct_body = self.structural_body_expr.take();
+        let mut value = self.check_expr(c.value, ty);
+        self.structural_body_expr = prev_struct_body;
+        self.in_comptime_fn_def = prev_in_comptime;
+        let _ = self.flush_ask_captures(true);
+        self.flush_throw_captures(true);
+        let const_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
+        let cname = self.interner.resolve(c.name).to_owned();
+        self.verify_fn_effects(
+            &const_ambient,
+            &EffectRow::pure(),
+            &cname,
+            const_span,
+            false,
+        );
+        self.normalize_tir_expr(&mut value);
+        TirConst {
+            def_id,
+            name: c.name,
+            visibility,
+            ty,
+            value,
         }
     }
 
@@ -1750,35 +2047,16 @@ impl Checker<'_> {
                 }
                 ItemKind::Const(c) => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
-                        let const_span = self.hir.source_map.item_span(item_id);
-                        let ty = self
-                            .state
-                            .def_tys
-                            .get(&def_id)
-                            .copied()
-                            .unwrap_or(self.state.tys.error);
-                        let prev_ambient =
-                            std::mem::replace(&mut self.ambient, AmbientEffects::new(false, false));
-                        let mut value = self.check_expr(c.value, ty);
-                        let _ = self.flush_ask_captures(true);
-                        self.flush_throw_captures(true);
-                        let const_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
-                        let cname = self.interner.resolve(c.name).to_owned();
-                        self.verify_fn_effects(
-                            &const_ambient,
-                            &EffectRow::pure(),
-                            &cname,
-                            const_span,
-                            false,
-                        );
-                        self.normalize_tir_expr(&mut value);
-                        out.push(TirItem::Const(TirConst {
-                            def_id,
-                            name: c.name,
-                            visibility: item.visibility,
-                            ty,
-                            value,
-                        }));
+                        if let Some(tir_const) = self.prechecked_consts.shift_remove(&def_id) {
+                            out.push(TirItem::Const(tir_const));
+                        } else {
+                            self.checking_defs.insert(def_id);
+                            let tir_const =
+                                self.check_const_item(item_id, def_id, c, item.visibility);
+                            self.checking_defs.shift_remove(&def_id);
+                            self.checked_defs.insert(def_id);
+                            out.push(TirItem::Const(tir_const));
+                        }
                     }
                 }
                 ItemKind::Fn(f) => {
@@ -1790,18 +2068,25 @@ impl Checker<'_> {
                         {
                             continue;
                         }
-                        let (abi, params, ret_ty, body) =
-                            self.check_fn_body_item(item_id, def_id, f);
-                        out.push(TirItem::Fn(TirFn {
-                            def_id,
-                            name: f.name,
-                            visibility: item.visibility,
-                            is_async: f.kind == FnKind::Async,
-                            abi,
-                            params,
-                            ret_ty,
-                            body,
-                        }));
+                        if let Some(tir_fn) = self.prechecked_fns.shift_remove(&def_id) {
+                            out.push(TirItem::Fn(tir_fn));
+                        } else {
+                            self.checking_defs.insert(def_id);
+                            let (abi, params, ret_ty, body) =
+                                self.check_fn_body_item(item_id, def_id, f);
+                            self.checking_defs.shift_remove(&def_id);
+                            self.checked_defs.insert(def_id);
+                            out.push(TirItem::Fn(TirFn {
+                                def_id,
+                                name: f.name,
+                                visibility: item.visibility,
+                                is_async: f.kind == FnKind::Async,
+                                abi,
+                                params,
+                                ret_ty,
+                                body,
+                            }));
+                        }
                     }
                 }
                 ItemKind::ExternBlock(eb) => {
@@ -5591,6 +5876,7 @@ impl Checker<'_> {
     }
 
     fn eval_comptime_expr(&mut self, expr_id: ExprId, call_span: Span) -> Option<ComptimeValue> {
+        self.ensure_ctfe_deps_checked_for_expr(expr_id);
         let mut host = ComptimeHost {
             hirs: self.hirs,
             resolved: self.resolved,
@@ -5811,11 +6097,18 @@ impl Checker<'_> {
                 _ => self.ctfe_value_mismatch_tir(ty, "Float", span),
             },
             ComptimeValue::BigInt(s) => match repr_kind {
-                TyKind::BigInt => TirExpr {
-                    ty,
-                    span,
-                    kind: TirExprKind::Literal(Literal::BigInt(s)),
-                },
+                TyKind::BigInt => {
+                    let digits = s.strip_prefix('-').unwrap_or(&s);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        self.ctfe_value_mismatch_tir(ty, "invalid BigInt", span)
+                    } else {
+                        TirExpr {
+                            ty,
+                            span,
+                            kind: TirExprKind::Literal(Literal::BigInt(s)),
+                        }
+                    }
+                }
                 _ => self.ctfe_value_mismatch_tir(ty, "BigInt", span),
             },
             ComptimeValue::String(s) => match repr_kind {
@@ -5827,7 +6120,8 @@ impl Checker<'_> {
                 _ => self.ctfe_value_mismatch_tir(ty, "String", span),
             },
             ComptimeValue::Opaque { def_id, inner } => {
-                // Verify outer nominal opaque DefId matches before unwrapping `inner`
+                // Verify outer nominal opaque DefId matches, then unwrap ONE opaque layer
+                // and validate `inner` against that layer's underlying type.
                 let mut cur = ty;
                 for _ in 0..64 {
                     cur = self.unify.resolve(&self.state.tys, cur);
@@ -5842,11 +6136,22 @@ impl Checker<'_> {
                         break;
                     }
                 }
-                if matches!(
-                    self.state.tys.get(cur),
-                    TyKind::Opaque { def_id: exp_id, .. } if *exp_id == def_id
-                ) {
-                    self.comptime_value_to_tir(*inner, ty, span)
+                if let TyKind::Opaque {
+                    def_id: exp_id,
+                    args,
+                } = self.state.tys.get(cur).clone()
+                    && exp_id == def_id
+                    && let Some(info) = self.state.tys.opaque_defs.get(&def_id).cloned()
+                {
+                    let inner_ty =
+                        self.state
+                            .tys
+                            .substitute(info.underlying, &info.type_params, &args);
+                    let mut inner_tir = self.comptime_value_to_tir(*inner, inner_ty, span);
+                    if !matches!(inner_tir.kind, TirExprKind::Error) {
+                        inner_tir.ty = ty;
+                    }
+                    inner_tir
                 } else {
                     self.ctfe_value_mismatch_tir(ty, "Opaque", span)
                 }
@@ -6168,6 +6473,8 @@ impl Checker<'_> {
                 kind: TirExprKind::Error,
             };
         }
+
+        self.ensure_ctfe_deps_checked_for_def(def_id);
 
         let eval_res = {
             let mut host = ComptimeHost {
@@ -7605,6 +7912,15 @@ type Bad<X> = O<Bad<X>>;
                 "comptime fn f() -> (Int, String) { (1, \"a\") } pub const C: (Int, String) = f();",
                 ComptimeValue::Tuple(vec![ComptimeValue::Int(1)]),
             ),
+            // Malformed BigInt raw strings must be rejected (prevents JS injection in printer)
+            (
+                "comptime fn f() -> BigInt { 1n } pub const C: BigInt = f();",
+                ComptimeValue::BigInt(String::new()),
+            ),
+            (
+                "comptime fn f() -> BigInt { 1n } pub const C: BigInt = f();",
+                ComptimeValue::BigInt("1; evil()".to_owned()),
+            ),
         ];
 
         for (src, bad_val) in cases {
@@ -7622,6 +7938,69 @@ type Bad<X> = O<Bad<X>>;
                     .any(|d| d.code == ErrorCode::E0503),
                 "expected E0503 defense-in-depth rejection for `{src}`, got: {:?}",
                 checked.diagnostics
+            );
+        }
+
+        // Nested Opaque validation: valid `Outer(Inner(1))` succeeds; bogus `Outer(Outer(1))` fails
+        let opaque_src = r#"
+pub opaque type Inner = Int;
+pub opaque type Outer = Inner;
+comptime fn f() -> Outer { 1 }
+pub const C: Outer = f();
+"#;
+        {
+            let mut interner = Interner::new();
+            let parsed = parse(FileId::new(0), opaque_src);
+            let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
+            let resolved = resolve_module(&lowered.hir, &mut interner);
+            let inner_id = resolved
+                .defs
+                .iter()
+                .find(|d| interner.resolve(d.name) == "Inner")
+                .map(|d| d.id)
+                .expect("Inner def");
+            let outer_id = resolved
+                .defs
+                .iter()
+                .find(|d| interner.resolve(d.name) == "Outer")
+                .map(|d| d.id)
+                .expect("Outer def");
+
+            // Valid nested opaque
+            let valid_val = ComptimeValue::Opaque {
+                def_id: outer_id,
+                inner: Box::new(ComptimeValue::Opaque {
+                    def_id: inner_id,
+                    inner: Box::new(ComptimeValue::Int(1)),
+                }),
+            };
+            let mut ok_engine = AdversarialEngine(valid_val);
+            let ok_checked =
+                check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut ok_engine);
+            assert!(
+                ok_checked.diagnostics.is_empty(),
+                "valid nested Opaque(Outer, Opaque(Inner, 1)) must succeed, got: {:?}",
+                ok_checked.diagnostics
+            );
+
+            // Bogus double-wrapped opaque
+            let bad_val = ComptimeValue::Opaque {
+                def_id: outer_id,
+                inner: Box::new(ComptimeValue::Opaque {
+                    def_id: outer_id,
+                    inner: Box::new(ComptimeValue::Int(1)),
+                }),
+            };
+            let mut bad_engine = AdversarialEngine(bad_val);
+            let bad_checked =
+                check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut bad_engine);
+            assert!(
+                bad_checked
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == ErrorCode::E0503),
+                "double-wrapped Opaque(Outer, Opaque(Outer, 1)) must be rejected with E0503, got: {:?}",
+                bad_checked.diagnostics
             );
         }
     }

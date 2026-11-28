@@ -1727,18 +1727,45 @@ fn e2e_ctfe_shorthand_record_recursion_and_non_finite_floats()
     // Tests Issue #11 fixes:
     // 1. `comptime fn` returning 1-field shorthand `{ x }` called BEFORE its own definition
     //    must materialize a real JS object `{ x: 42 }` (NEVER `42`!).
-    // 2. Recursive `comptime fn` (`fact(6)`) typechecks and folds to `720` with zero runtime fn.
-    // 3. Non-finite `Float` CTFE results (`1.0 / 0.0`, `-1.0 / 0.0`, `0.0 / 0.0`, `-0.0`)
-    //    emit valid JS (`Infinity`, `-Infinity`, `NaN`, `-0`) without `ReferenceError`.
+    // 2. Transitive CTFE dependencies: same-file `const` initializers (`B`) and pure `fn` helpers
+    //    (`helper`) declared AFTER a CTFE caller or referenced inside `comptime if` MUST be
+    //    pre-checked so their `{ x }` shorthand records evaluate as records (never poisoned!).
+    // 3. Recursive `comptime fn` (`fact(6)`) typechecks and folds to `720` with zero runtime fn.
+    // 4. Non-finite `Float` CTFE results (`1.0 / 0.0`, `-1.0 / 0.0`, `0.0 / 0.0`, `-0.0`)
+    //    emit valid JS (`Infinity`, `-Infinity`, `NaN`, `-0`) and cannot be shadowed by user
+    //    bindings named `Infinity` or `NaN`.
     let src = r#"
+const x: Int = 42;
 pub const BEFORE_DEF: { x: Int } = makeBox(42);
+pub const CONST_DEP_EQ: Bool = checkB();
+pub const HELPER_DEP_EQ: Bool = checkWrap();
+pub const COMPTIME_IF_DEP: Int = pickFromB();
+pub const B: { x: Int } = { x };
 pub const FACT_6: Int = fact(6);
 pub const POS_INF: Float = divF(1.0, 0.0);
 pub const NEG_INF: Float = divF(-1.0, 0.0);
 pub const NOT_NUM: Float = divF(0.0, 0.0);
 pub const NEG_ZERO: Float = -0.0;
+pub const NaN: String = "hijacked";
+pub const STILL_NAN: Float = divF(0.0, 0.0);
 
 pub comptime fn makeBox(x: Int) -> { x: Int } {
+  { x }
+}
+
+pub comptime fn checkB() -> Bool {
+  B == { x: 42 }
+}
+
+pub comptime fn checkWrap() -> Bool {
+  helper(42) == { x: 42 }
+}
+
+pub comptime fn pickFromB() -> Int {
+  comptime if B == { x: 42 } { 1 } else { 2 }
+}
+
+fn helper(x: Int) -> { x: Int } {
   { x }
 }
 
@@ -1754,20 +1781,38 @@ pub comptime fn divF(a: Float, b: Float) -> Float {
   a / b
 }
 
+pub fn shadowInfParam(Infinity: String) -> Float {
+  let _keep = Infinity;
+  divF(1.0, 0.0)
+}
+
 pub fn main() -> {
   boxX: Int,
+  constDepEq: Bool,
+  helperDepEq: Bool,
+  comptimeIfDep: Int,
   fact6: Int,
   posInfGt: Bool,
   negInfLt: Bool,
   nanNeqSelf: Bool,
+  stillNanNeqSelf: Bool,
+  shadowInfGt: Bool,
+  nanConstStr: String,
   negZeroIsZero: Bool,
 } {
+  let infVal = shadowInfParam("not-a-float");
   {
     boxX: BEFORE_DEF.x,
+    constDepEq: CONST_DEP_EQ,
+    helperDepEq: HELPER_DEP_EQ,
+    comptimeIfDep: COMPTIME_IF_DEP,
     fact6: FACT_6,
     posInfGt: POS_INF > 1000000.0,
     negInfLt: NEG_INF < -1000000.0,
     nanNeqSelf: NOT_NUM != NOT_NUM,
+    stillNanNeqSelf: STILL_NAN != STILL_NAN,
+    shadowInfGt: infVal > 1000000.0,
+    nanConstStr: NaN,
     negZeroIsZero: NEG_ZERO == 0.0,
   }
 }
@@ -1782,6 +1827,18 @@ pub fn main() -> {
     assert!(
         js.contains("export const BEFORE_DEF = { x: 42 };"),
         "1-field shorthand record in comptime fn must emit object literal:\n{js}"
+    );
+    assert!(
+        js.contains("export const CONST_DEP_EQ = true;"),
+        "forward const dependency with shorthand record must fold to true:\n{js}"
+    );
+    assert!(
+        js.contains("export const HELPER_DEP_EQ = true;"),
+        "forward pure helper fn with shorthand record must fold to true:\n{js}"
+    );
+    assert!(
+        js.contains("export const COMPTIME_IF_DEP = 1;"),
+        "comptime if referencing forward const with shorthand record must fold to 1:\n{js}"
     );
     assert!(
         js.contains("export const FACT_6 = 720;"),
@@ -1799,13 +1856,27 @@ pub fn main() -> {
         js.contains("export const NOT_NUM = NaN;"),
         "NaN must emit `NaN`:\n{js}"
     );
+    assert!(
+        js.contains("const $NaN = \"hijacked\";") && js.contains("export { $NaN as NaN };"),
+        "top-level `pub const NaN` must be escaped locally and re-exported as `NaN`:\n{js}"
+    );
+    assert!(
+        js.contains("export function shadowInfParam($Infinity)"),
+        "parameter named `Infinity` must be escaped to `$Infinity`:\n{js}"
+    );
 
     let res = run_yuzu_e2e("issue11_ctfe_soundness", src)?;
     assert_eq!(res["boxX"], 42);
+    assert_eq!(res["constDepEq"], true);
+    assert_eq!(res["helperDepEq"], true);
+    assert_eq!(res["comptimeIfDep"], 1);
     assert_eq!(res["fact6"], 720);
     assert_eq!(res["posInfGt"], true);
     assert_eq!(res["negInfLt"], true);
     assert_eq!(res["nanNeqSelf"], true);
+    assert_eq!(res["stillNanNeqSelf"], true);
+    assert_eq!(res["shadowInfGt"], true);
+    assert_eq!(res["nanConstStr"], "hijacked");
     assert_eq!(res["negZeroIsZero"], true);
     Ok(())
 }
