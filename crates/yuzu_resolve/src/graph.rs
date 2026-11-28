@@ -34,16 +34,20 @@ pub fn classify_specifier(spec: &str) -> SpecifierKind<'_> {
             SpecifierKind::Npm(rest)
         }
     } else if let Some(rest) = spec.strip_prefix("#/") {
-        if rest.ends_with(".yuzu") && rest.len() > ".yuzu".len() {
+        if rest.ends_with(".yuzu")
+            && rest.len() > ".yuzu".len()
+            && !rest.split('/').any(|seg| seg == ".." || seg.is_empty())
+        {
             SpecifierKind::Rooted(rest)
         } else {
             SpecifierKind::Invalid
         }
-    } else if (spec.starts_with("./") || spec.starts_with("../"))
-        && spec.ends_with(".yuzu")
-        && spec.len() > ".yuzu".len()
-    {
-        SpecifierKind::Relative(spec)
+    } else if let Some(rest) = spec.strip_prefix("./").or_else(|| spec.strip_prefix("../")) {
+        if rest.ends_with(".yuzu") && rest.len() > ".yuzu".len() && !rest.ends_with("/.yuzu") {
+            SpecifierKind::Relative(spec)
+        } else {
+            SpecifierKind::Invalid
+        }
     } else {
         SpecifierKind::Invalid
     }

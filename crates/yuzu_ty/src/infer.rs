@@ -13,10 +13,10 @@ use yuzu_resolve::{
 
 use crate::tir::*;
 use crate::ty::{
-    AliasDefInfo, EffectRow, GenericArg, OpaqueDefInfo, RecordRow, RowKind, RowTail, TyId,
+    AliasDefInfo, CanonTy, EffectRow, GenericArg, OpaqueDefInfo, RecordRow, RowKind, RowTail, TyId,
     TyInterner, TyKind, VariantRow,
 };
-use crate::unify::UnifyTable;
+use crate::unify::{UnifyCtx, UnifyTable};
 
 /// Output of type checking a single resolved module.
 #[derive(Clone, Debug)]
@@ -310,8 +310,7 @@ impl Checker<'_> {
                             all_out.push(target);
                         }
                     }
-                    let arg_guarded =
-                        guarded || matches!(kind, DefKind::OpaqueType | DefKind::ExternType);
+                    let arg_guarded = guarded || matches!(kind, DefKind::ExternType);
                     for arg in args {
                         if let TypeArg::Type(t) = arg {
                             self.collect_type_deps(*t, arg_guarded, unguarded_out, all_out);
@@ -589,6 +588,7 @@ impl Checker<'_> {
                                 self.collect_row_constraints_inner(p, lacks, kinds, seen);
                             }
                         }
+                        GenericArg::RowTail(_) => {}
                     }
                 }
             }
@@ -660,7 +660,21 @@ impl Checker<'_> {
             match args.get(idx) {
                 Some(TypeArg::Type(t)) => {
                     let lowered = self.lower_type_expr(*t);
-                    out.push(GenericArg::Type(lowered));
+                    if tp_kind == TypeParamKind::Row {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0300,
+                                format!(
+                                    "`{name}` expects a row argument (`..R`) at position {}",
+                                    idx + 1
+                                ),
+                            )
+                            .with_primary_label(span, "expected row argument"),
+                        );
+                        out.push(GenericArg::RowTail(RowTail::Error));
+                    } else {
+                        out.push(GenericArg::Type(lowered));
+                    }
                 }
                 Some(TypeArg::RowVar(_)) => {
                     let tail = self
@@ -670,12 +684,28 @@ impl Checker<'_> {
                         .copied()
                         .map_or(RowTail::Error, RowTail::Param);
                     if tp_kind == TypeParamKind::Row {
-                        out.push(GenericArg::RecordRow(RecordRow::open(fx_index_map(), tail)));
+                        out.push(GenericArg::RowTail(tail));
+                    } else {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0300,
+                                format!(
+                                    "`{name}` expects a type argument at position {}, found row variable",
+                                    idx + 1
+                                ),
+                            )
+                            .with_primary_label(span, "expected type argument"),
+                        );
+                        out.push(GenericArg::Type(self.state.tys.error));
+                    }
+                }
+                None => {
+                    if tp_kind == TypeParamKind::Row {
+                        out.push(GenericArg::RowTail(RowTail::Error));
                     } else {
                         out.push(GenericArg::Type(self.state.tys.error));
                     }
                 }
-                None => out.push(GenericArg::Type(self.state.tys.error)),
             }
         }
         out
@@ -923,10 +953,14 @@ impl Checker<'_> {
     }
 
     fn unify(&mut self, expected: TyId, actual: TyId, span: Span) {
+        let ctx = UnifyCtx {
+            interner: self.interner,
+            transparent_scopes: &self.transparent_scopes,
+            param_lacks: &self.current_param_lacks,
+        };
         self.unify.unify(
             &mut self.state.tys,
-            self.interner,
-            &self.transparent_scopes,
+            ctx,
             expected,
             actual,
             span,
@@ -977,17 +1011,62 @@ impl Checker<'_> {
                 match targs.get(idx) {
                     Some(TypeArg::Type(t)) => {
                         let lowered = self.lower_type_expr(*t);
-                        ty_map.insert(tp, lowered);
+                        if kind == TypeParamKind::Row {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0300,
+                                    format!(
+                                        "`{name}` expects a row argument (`..R`) at position {}",
+                                        idx + 1
+                                    ),
+                                )
+                                .with_primary_label(span, "expected row argument"),
+                            );
+                            rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Error));
+                            var_map.insert(tp, VariantRow::open(fx_index_map(), RowTail::Error));
+                        } else {
+                            ty_map.insert(tp, lowered);
+                        }
                     }
                     Some(TypeArg::RowVar(_)) => {
-                        let tail = self
-                            .rf
-                            .call_type_arg_row_res
-                            .get(&(call_id, idx))
-                            .copied()
-                            .map_or(RowTail::Error, RowTail::Param);
-                        rec_map.insert(tp, RecordRow::open(fx_index_map(), tail));
-                        var_map.insert(tp, VariantRow::open(fx_index_map(), tail));
+                        if kind != TypeParamKind::Row {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0300,
+                                    format!(
+                                        "`{name}` expects a type argument at position {}, found row variable",
+                                        idx + 1
+                                    ),
+                                )
+                                .with_primary_label(span, "expected type argument"),
+                            );
+                            ty_map.insert(tp, self.state.tys.error);
+                        } else {
+                            let arg_tp =
+                                self.rf.call_type_arg_row_res.get(&(call_id, idx)).copied();
+                            if let Some(arg_tp_id) = arg_tp
+                                && let Some(req_lacks) = scheme.param_lacks.get(&tp)
+                            {
+                                let guaranteed = self.current_param_lacks.get(&arg_tp_id);
+                                for &sym in req_lacks {
+                                    if !guaranteed.is_some_and(|s| s.contains(&sym)) {
+                                        self.state.diagnostics.push(
+                                            Diagnostic::error(
+                                                ErrorCode::E0311,
+                                                format!(
+                                                    "row argument is not guaranteed to lack label `{}` required by `{name}`",
+                                                    self.interner.resolve(sym)
+                                                ),
+                                            )
+                                            .with_primary_label(span, "missing lacks constraint"),
+                                        );
+                                    }
+                                }
+                            }
+                            let tail = arg_tp.map_or(RowTail::Error, RowTail::Param);
+                            rec_map.insert(tp, RecordRow::open(fx_index_map(), tail));
+                            var_map.insert(tp, VariantRow::open(fx_index_map(), tail));
+                        }
                     }
                     None => {
                         if kind == TypeParamKind::Row {
@@ -1069,7 +1148,8 @@ impl Checker<'_> {
                             .get(&def_id)
                             .copied()
                             .unwrap_or(self.state.tys.error);
-                        let value = self.check_expr(c.value, ty);
+                        let mut value = self.check_expr(c.value, ty);
+                        self.normalize_tir_expr(&mut value);
                         out.push(TirItem::Const(TirConst {
                             def_id,
                             name: c.name,
@@ -1423,7 +1503,12 @@ impl Checker<'_> {
         }
 
         let expr = self.synth_expr(expr_id);
-        self.unify(expected_norm, expr.ty, span);
+        let expr_head = self.expand_head(expr.ty);
+        // Directional bottom-type coercion: diverging (`Never`) expressions satisfy any expected type,
+        // while non-`Never` expressions are NEVER silently coerced into `Never`!
+        if !matches!(self.state.tys.get(expr_head), TyKind::Never) {
+            self.unify(expected_norm, expr.ty, span);
+        }
         expr
     }
 
@@ -1436,7 +1521,7 @@ impl Checker<'_> {
     ) -> TirExpr {
         let scrutinee = self.synth_expr(scrutinee_id);
         let scrutinee_ty = self.unify.normalize(&mut self.state.tys, scrutinee.ty);
-        let result_ty = expected.unwrap_or_else(|| self.unify.fresh_var(&mut self.state.tys));
+        let mut inferred_res: Option<TyId> = expected;
 
         let mut handled_tags: FxIndexSet<Symbol> = fx_index_set();
         let mut tir_arms = Vec::with_capacity(arms.len());
@@ -1455,7 +1540,16 @@ impl Checker<'_> {
             }
 
             let tir_guard = arm.guard.map(|g| self.check_expr(g, self.state.tys.bool));
-            let tir_body = self.check_expr(arm.body, result_ty);
+            let tir_body = if let Some(target_ty) = inferred_res {
+                self.check_expr(arm.body, target_ty)
+            } else {
+                let body = self.synth_expr(arm.body);
+                let body_head = self.expand_head(body.ty);
+                if !matches!(self.state.tys.get(body_head), TyKind::Never) {
+                    inferred_res = Some(body.ty);
+                }
+                body
+            };
 
             tir_arms.push(TirMatchArm {
                 pat: tir_pat,
@@ -1466,7 +1560,12 @@ impl Checker<'_> {
         }
 
         let final_scrut_ty = self.unify.normalize(&mut self.state.tys, scrutinee_ty);
-        let final_res_ty = self.unify.normalize(&mut self.state.tys, result_ty);
+        let raw_res_ty = inferred_res.unwrap_or(if arms.is_empty() {
+            self.state.tys.unit
+        } else {
+            self.state.tys.never
+        });
+        let final_res_ty = self.unify.normalize(&mut self.state.tys, raw_res_ty);
         TirExpr {
             ty: final_res_ty,
             span,
@@ -2040,8 +2139,16 @@ impl Checker<'_> {
                 let tir_cond = self.check_expr(*cond, self.state.tys.bool);
                 if let Some(else_id) = else_branch {
                     let tir_then = self.synth_expr(*then_branch);
-                    let tir_else = self.check_expr(*else_id, tir_then.ty);
-                    let ty = self.unify.resolve(&self.state.tys, tir_then.ty);
+                    let then_head = self.expand_head(tir_then.ty);
+                    let (tir_else, ty) = if matches!(self.state.tys.get(then_head), TyKind::Never) {
+                        let te = self.synth_expr(*else_id);
+                        let res_ty = self.unify.resolve(&self.state.tys, te.ty);
+                        (te, res_ty)
+                    } else {
+                        let te = self.check_expr(*else_id, tir_then.ty);
+                        let res_ty = self.unify.resolve(&self.state.tys, tir_then.ty);
+                        (te, res_ty)
+                    };
                     TirExpr {
                         ty,
                         span,
@@ -2327,13 +2434,17 @@ impl Checker<'_> {
 
     fn is_eq_type(&mut self, id: TyId) -> bool {
         let mut seen = fx_index_set();
-        self.is_eq_type_inner(id, &mut seen)
+        self.is_eq_type_inner(id, &mut seen, 0)
     }
 
-    fn is_eq_type_inner(&mut self, id: TyId, seen: &mut FxIndexSet<TyId>) -> bool {
+    fn is_eq_type_inner(&mut self, id: TyId, seen: &mut FxIndexSet<CanonTy>, depth: u32) -> bool {
+        if depth >= 64 {
+            return false;
+        }
         let id = self.unify.resolve(&self.state.tys, id);
-        if !seen.insert(id) {
-            // Coinductive: recursive data types (e.g. Json::Value) are Eq if all components are Eq
+        let key = self.unify.canonical_ty(&self.state.tys, id, 8);
+        if !seen.insert(key.clone()) {
+            // Coinductive: recursive data types (e.g. Json::Value, List<Int>) are Eq if components are Eq
             return true;
         }
         let res = match self.state.tys.get(id).clone() {
@@ -2345,16 +2456,21 @@ impl Checker<'_> {
             | TyKind::BigInt
             | TyKind::String
             | TyKind::Error => true,
-            TyKind::Tuple(elems) => elems.into_iter().all(|e| self.is_eq_type_inner(e, seen)),
-            TyKind::Array(elem) => self.is_eq_type_inner(elem, seen),
-            TyKind::Dict(k, v) => self.is_eq_type_inner(k, seen) && self.is_eq_type_inner(v, seen),
+            TyKind::Tuple(elems) => elems
+                .into_iter()
+                .all(|e| self.is_eq_type_inner(e, seen, depth + 1)),
+            TyKind::Array(elem) => self.is_eq_type_inner(elem, seen, depth + 1),
+            TyKind::Dict(k, v) => {
+                self.is_eq_type_inner(k, seen, depth + 1)
+                    && self.is_eq_type_inner(v, seen, depth + 1)
+            }
             TyKind::Record(row) => {
                 let flat = self.unify.normalize_record_row(&row);
                 matches!(flat.tail, RowTail::Closed)
                     && flat
                         .fields
                         .values()
-                        .all(|&v| self.is_eq_type_inner(v, seen))
+                        .all(|&v| self.is_eq_type_inner(v, seen, depth + 1))
             }
             TyKind::Variant(row) => {
                 let flat = self.unify.normalize_variant_row(&row);
@@ -2363,7 +2479,7 @@ impl Checker<'_> {
                         .cases
                         .values()
                         .flatten()
-                        .all(|&v| self.is_eq_type_inner(v, seen))
+                        .all(|&v| self.is_eq_type_inner(v, seen, depth + 1))
             }
             TyKind::Alias { def_id, args } => {
                 if let Some(info) = self.state.tys.alias_defs.get(&def_id).cloned() {
@@ -2371,7 +2487,7 @@ impl Checker<'_> {
                         .state
                         .tys
                         .substitute(info.target, &info.type_params, &args);
-                    self.is_eq_type_inner(expanded, seen)
+                    self.is_eq_type_inner(expanded, seen, depth + 1)
                 } else {
                     false
                 }
@@ -2384,7 +2500,7 @@ impl Checker<'_> {
                         self.state
                             .tys
                             .substitute(info.underlying, &info.type_params, &args);
-                    self.is_eq_type_inner(expanded, seen)
+                    self.is_eq_type_inner(expanded, seen, depth + 1)
                 } else {
                     false
                 }
@@ -2395,7 +2511,7 @@ impl Checker<'_> {
             | TyKind::Param(_)
             | TyKind::Infer(_) => false,
         };
-        seen.shift_remove(&id);
+        seen.shift_remove(&key);
         res
     }
 
@@ -3021,6 +3137,109 @@ pub fn badOpaqueEq(a: Email::T, b: Email::T) -> Bool {
                 .any(|d| d.code == ErrorCode::E0341),
             "{:?}",
             checked.diagnostics
+        );
+    }
+
+    #[test]
+    fn reviewer_soundness_regressions_are_rejected_and_generic_recursive_terminates() {
+        let mut interner = Interner::new();
+        // 1. Symmetric Never coercion must be rejected (E0300)
+        let s1 = "pub fn coerce<A, B>(x: A) -> B { let n: Never = x; n }";
+        let p1 = parse(FileId::new(0), s1);
+        let l1 = lower_file(FileId::new(0), &p1.syntax(), &mut interner);
+        let r1 = resolve_module(&l1.hir, &mut interner);
+        let c1 = check_module(&l1.hir, &r1, &mut interner);
+        assert!(
+            c1.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
+            "coerce via Never must fail: {:?}",
+            c1.diagnostics
+        );
+
+        // 2. Stale RowTail clobbering must be rejected (E0310)
+        let s2 = r#"
+fn pair<..R>(x: { f: { ..R }, ..R }) -> ({ ..R }, { f: { ..R }, ..R }) { (x.f, x) }
+pub fn boom() -> Int {
+  let (fake, _) = pair({ f: { a: 1 }, b: "hello" });
+  String::len(fake.b)
+}
+"#;
+        let p2 = parse(FileId::new(0), s2);
+        let l2 = lower_file(FileId::new(0), &p2.syntax(), &mut interner);
+        let r2 = resolve_module(&l2.hir, &mut interner);
+        let c2 = check_module(&l2.hir, &r2, &mut interner);
+        assert!(
+            c2.diagnostics.iter().any(|d| d.code == ErrorCode::E0310),
+            "stale tail clobbering must fail: {:?}",
+            c2.diagnostics
+        );
+
+        // 3. Lacks drop when linking Infer row var to rigid Param must fail (E0311)
+        let s3 = r#"
+fn attachAudit<..R>(rec: { ..R }, now: Int) -> { updatedAt: Int, ..R } { { ...rec, updatedAt: now } }
+fn bypass<..S>(rec: { ..S }) -> Int {
+  let r = attachAudit(rec, 42);
+  r.updatedAt
+}
+"#;
+        let p3 = parse(FileId::new(0), s3);
+        let l3 = lower_file(FileId::new(0), &p3.syntax(), &mut interner);
+        let r3 = resolve_module(&l3.hir, &mut interner);
+        let c3 = check_module(&l3.hir, &r3, &mut interner);
+        assert!(
+            c3.diagnostics.iter().any(|d| d.code == ErrorCode::E0311),
+            "lacks drop on rigid param must fail: {:?}",
+            c3.diagnostics
+        );
+
+        // 4. Generic variant alias must substitute row tail properly (E0300 on mismatch)
+        let s4 = r#"
+pub type OpenVar<..V> = [#A | ..V];
+pub fn badCast<..R1, ..R2>(x: OpenVar<..R1>) -> OpenVar<..R2> { x }
+"#;
+        let p4 = parse(FileId::new(0), s4);
+        let l4 = lower_file(FileId::new(0), &p4.syntax(), &mut interner);
+        let r4 = resolve_module(&l4.hir, &mut interner);
+        let c4 = check_module(&l4.hir, &r4, &mut interner);
+        assert!(
+            c4.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
+            "generic variant alias row cast must fail: {:?}",
+            c4.diagnostics
+        );
+
+        // 5. Generic recursive alias & transparent recursive opaque terminate without stack overflow
+        let s5 = r#"
+pub type List<T> = [#Nil | #Cons((T, List<T>))];
+
+pub mod OpaqueList {
+  pub opaque type T<X> = [#Nil | #Cons((X, T<X>))];
+  pub fn single(v: Int) -> T<Int> { #Cons((v, #Nil)) }
+  pub fn same(a: T<Int>, b: T<Int>) -> Bool { a == b }
+}
+
+pub fn checkList(xs: List<Int>, ys: List<Int>) -> Bool {
+  let z: List<Int> = #Cons((1, xs));
+  z == ys
+}
+"#;
+        let p5 = parse(FileId::new(0), s5);
+        let l5 = lower_file(FileId::new(0), &p5.syntax(), &mut interner);
+        let r5 = resolve_module(&l5.hir, &mut interner);
+        let c5 = check_module(&l5.hir, &r5, &mut interner);
+        assert!(c5.diagnostics.is_empty(), "{:?}", c5.diagnostics);
+
+        // 6. Opaque type is not a constructor guard for unguarded cycles (E0330)
+        let s6 = r#"
+opaque type O<T> = T;
+type Bad<X> = O<Bad<X>>;
+"#;
+        let p6 = parse(FileId::new(0), s6);
+        let l6 = lower_file(FileId::new(0), &p6.syntax(), &mut interner);
+        let r6 = resolve_module(&l6.hir, &mut interner);
+        let c6 = check_module(&l6.hir, &r6, &mut interner);
+        assert!(
+            c6.diagnostics.iter().any(|d| d.code == ErrorCode::E0330),
+            "opaque-wrapped cycle must fail with E0330: {:?}",
+            c6.diagnostics
         );
     }
 }

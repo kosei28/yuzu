@@ -515,3 +515,76 @@ fn e2e_multifile_project_opaque_boundary_and_cycle_detection()
     );
     Ok(())
 }
+
+#[test]
+fn e2e_m2_reviewer_codegen_and_recursive_regressions_execute_on_nodejs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+pub type List<T> = [#Nil | #Cons((T, List<T>))];
+
+fn twoMatches(x: Int, y: Int) -> Int {
+  let a = match x { v => v + 1 };
+  let b = match y { v => v + 2 };
+  a + b
+}
+
+fn noSwitchFallthrough(tag: [#A | #B | #C], flag: Bool) -> Int {
+  let mut side = 0;
+  let helper = (t: [#A | #B | #C]) -> Unit {
+    match t {
+      #A => if flag { side = side + 10; },
+      #B => { side = side + 100; },
+      #C => (),
+    }
+  };
+  helper(tag);
+  side
+}
+
+fn idInt(x: Int) -> Int {
+  x
+}
+
+fn breakInsideCallInMatch(xs: Array<[#A | #B | #C]>) -> Int {
+  let mut count = 0;
+  for x in xs {
+    let _ = match x {
+      #A => idInt({ break; 0 }),
+      #B => { count = count + 1; 1 },
+      #C => { count = count + 10; 2 },
+    };
+  }
+  count
+}
+
+fn divergingIf(c: Bool) -> Int {
+  let x = if c { return 99; } else { 42 };
+  x
+}
+
+pub fn main() -> {
+  twoM: Int,
+  noFall: Int,
+  breakCall: Int,
+  divIf: Int,
+  listEq: Bool,
+} {
+  let l1: List<Int> = #Cons((1, #Cons((2, #Nil))));
+  let l2: List<Int> = #Cons((1, #Cons((2, #Nil))));
+  {
+    twoM: twoMatches(10, 20),
+    noFall: noSwitchFallthrough(#A, false),
+    breakCall: breakInsideCallInMatch([#B, #C, #A, #B]),
+    divIf: divergingIf(false),
+    listEq: l1 == l2,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("m2_reviewer_regressions", src)?;
+    assert_eq!(res["twoM"], 33);
+    assert_eq!(res["noFall"], 0);
+    assert_eq!(res["breakCall"], 11);
+    assert_eq!(res["divIf"], 42);
+    assert_eq!(res["listEq"], true);
+    Ok(())
+}

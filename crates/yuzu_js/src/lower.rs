@@ -434,18 +434,34 @@ impl Emitter<'_> {
                 else_branch,
             } => {
                 let cond_js = self.lower_expr_to_value(cond, out);
-                let mut then_body = Vec::new();
-                self.lower_expr_into(then_branch, target, &mut then_body);
-                let else_body = else_branch.as_ref().map(|eb| {
+                if let Some(eb) = else_branch {
+                    let mut then_body = Vec::new();
+                    self.lower_expr_into(then_branch, target, &mut then_body);
                     let mut eb_stmts = Vec::new();
                     self.lower_expr_into(eb, target, &mut eb_stmts);
-                    eb_stmts
-                });
-                out.push(JsStmt::If {
-                    cond: cond_js,
-                    then_body,
-                    else_body,
-                });
+                    out.push(JsStmt::If {
+                        cond: cond_js,
+                        then_body,
+                        else_body: Some(eb_stmts),
+                    });
+                } else {
+                    // `if` without `else` always has type `Unit` (`undefined`)
+                    let mut then_body = Vec::new();
+                    self.lower_expr_into(then_branch, &EmitTarget::Discard, &mut then_body);
+                    out.push(JsStmt::If {
+                        cond: cond_js,
+                        then_body,
+                        else_body: None,
+                    });
+                    match target {
+                        EmitTarget::Return => out.push(JsStmt::Return(None)),
+                        EmitTarget::Assign(var) => out.push(JsStmt::Assign {
+                            target: var.clone(),
+                            value: JsExpr::Undefined,
+                        }),
+                        EmitTarget::Discard => {}
+                    }
+                }
             }
             TirExprKind::Match {
                 scrutinee, arms, ..
@@ -459,7 +475,10 @@ impl Emitter<'_> {
                     init: Some(scrut_val),
                 });
                 let tree = build_decision_tree(arms);
-                let allow_switch = !arms.iter().any(|a| expr_contains_outer_break(&a.body));
+                let allow_switch = !arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_contains_outer_break)
+                        || expr_contains_outer_break(&a.body)
+                });
                 self.lower_decision_tree(&tree, &scrut_var, arms, target, allow_switch, out);
             }
             _ => {
@@ -527,7 +546,7 @@ impl Emitter<'_> {
                 fallback,
             } => {
                 let arm = &arms[*arm_index];
-                let saved_hygiene = self.hygiene.clone();
+                let saved_locals = self.hygiene.snapshot_locals();
                 let mut leaf_stmts = Vec::new();
                 for (lid, sym, path) in bindings {
                     let rhs = self.lower_access_path(scrut_var, path);
@@ -544,7 +563,7 @@ impl Emitter<'_> {
                     let cond = self.lower_expr_to_value(guard_expr, &mut leaf_stmts);
                     let mut then_body = Vec::new();
                     self.lower_expr_into(&arm.body, target, &mut then_body);
-                    self.hygiene = saved_hygiene;
+                    self.hygiene.restore_locals(saved_locals);
 
                     let else_body = fallback.as_deref().map(|fb| {
                         let mut fb_stmts = Vec::new();
@@ -566,7 +585,7 @@ impl Emitter<'_> {
                     out.extend(leaf_stmts);
                 } else {
                     self.lower_expr_into(&arm.body, target, &mut leaf_stmts);
-                    self.hygiene = saved_hygiene;
+                    self.hygiene.restore_locals(saved_locals);
                     out.extend(leaf_stmts);
                 }
             }
@@ -592,7 +611,7 @@ impl Emitter<'_> {
                             allow_switch,
                             &mut body,
                         );
-                        if !matches!(target, EmitTarget::Return) {
+                        if !matches!(body.last(), Some(JsStmt::Return(_))) {
                             body.push(JsStmt::Break);
                         }
                         js_cases.push((
@@ -610,7 +629,7 @@ impl Emitter<'_> {
                             allow_switch,
                             &mut body,
                         );
-                        if !matches!(target, EmitTarget::Return) {
+                        if !matches!(body.last(), Some(JsStmt::Return(_))) {
                             body.push(JsStmt::Break);
                         }
                         js_cases.push((None, body));
@@ -1021,6 +1040,22 @@ impl Emitter<'_> {
 /// If so, JS `switch` must not be used because `break` inside `switch` exits the `switch`, not the loop.
 fn expr_contains_outer_break(expr: &TirExpr) -> bool {
     match &expr.kind {
+        TirExprKind::Variant { payload, .. } => {
+            payload.as_deref().is_some_and(expr_contains_outer_break)
+        }
+        TirExprKind::Record { spread, fields } => {
+            spread.as_deref().is_some_and(expr_contains_outer_break)
+                || fields.iter().any(|(_, v)| expr_contains_outer_break(v))
+        }
+        TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => xs.iter().any(expr_contains_outer_break),
+        TirExprKind::Unary { expr: inner, .. } => expr_contains_outer_break(inner),
+        TirExprKind::Binary { lhs, rhs, .. } => {
+            expr_contains_outer_break(lhs) || expr_contains_outer_break(rhs)
+        }
+        TirExprKind::Field { base, .. } => expr_contains_outer_break(base),
+        TirExprKind::Call { callee, args } => {
+            expr_contains_outer_break(callee) || args.iter().any(expr_contains_outer_break)
+        }
         TirExprKind::Block { stmts, tail } => {
             stmts.iter().any(stmt_contains_outer_break)
                 || tail.as_deref().is_some_and(expr_contains_outer_break)
@@ -1045,7 +1080,12 @@ fn expr_contains_outer_break(expr: &TirExpr) -> bool {
                         || expr_contains_outer_break(&a.body)
                 })
         }
-        _ => false,
+        TirExprKind::Closure { .. }
+        | TirExprKind::Literal(_)
+        | TirExprKind::Local(_)
+        | TirExprKind::DefRef(_)
+        | TirExprKind::StdBuiltin(_)
+        | TirExprKind::Error => false,
     }
 }
 

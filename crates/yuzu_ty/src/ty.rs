@@ -81,6 +81,43 @@ pub enum GenericArg {
     Type(TyId),
     RecordRow(RecordRow),
     VariantRow(VariantRow),
+    /// Tail-only row variable argument (`..R` / `..V`), applicable to either record or variant rows.
+    RowTail(RowTail),
+}
+
+/// Depth-bounded structural canonical key for coinductive recursion checks on generic aliases/opaques.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CanonTy {
+    Unit,
+    Never,
+    Bool,
+    Int,
+    Float,
+    BigInt,
+    String,
+    Tuple(Vec<CanonTy>),
+    Array(Box<CanonTy>),
+    Dict(Box<CanonTy>, Box<CanonTy>),
+    Task(Box<CanonTy>, Box<CanonTy>),
+    Record(Vec<(Symbol, CanonTy)>, RowTail),
+    Variant(Vec<(Symbol, Option<CanonTy>)>, RowTail),
+    Fn(bool, Vec<CanonTy>, Box<CanonTy>),
+    Opaque(DefId, Vec<CanonArg>),
+    Extern(DefId, Vec<CanonArg>),
+    Alias(DefId, Vec<CanonArg>),
+    Param(TypeParamId),
+    Infer(TyVarId),
+    Error,
+    DepthCap,
+}
+
+/// Structural canonical key for a [`GenericArg`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CanonArg {
+    Type(CanonTy),
+    RecordRow(Vec<(Symbol, CanonTy)>, RowTail),
+    VariantRow(Vec<(Symbol, Option<CanonTy>)>, RowTail),
+    RowTail(RowTail),
 }
 
 /// Effect row tail (extensible for M3 effect polymorphism).
@@ -273,6 +310,10 @@ impl TyInterner {
                 GenericArg::VariantRow(v) => {
                     var_map.insert(tp, v.clone());
                 }
+                GenericArg::RowTail(tail) => {
+                    rec_map.insert(tp, RecordRow::open(fx_index_map(), *tail));
+                    var_map.insert(tp, VariantRow::open(fx_index_map(), *tail));
+                }
             }
         }
         self.substitute_maps(ty, &ty_map, &rec_map, &var_map)
@@ -396,6 +437,26 @@ impl TyInterner {
                 GenericArg::VariantRow(v) => {
                     GenericArg::VariantRow(self.substitute_variant_row(v, ty_map, rec_map, var_map))
                 }
+                GenericArg::RowTail(tail) => match tail {
+                    RowTail::Param(tp) => {
+                        if let Some(sub) = rec_map.get(&tp) {
+                            if sub.fields.is_empty() {
+                                GenericArg::RowTail(sub.tail)
+                            } else {
+                                GenericArg::RecordRow(sub.clone())
+                            }
+                        } else if let Some(sub) = var_map.get(&tp) {
+                            if sub.cases.is_empty() {
+                                GenericArg::RowTail(sub.tail)
+                            } else {
+                                GenericArg::VariantRow(sub.clone())
+                            }
+                        } else {
+                            GenericArg::RowTail(RowTail::Param(tp))
+                        }
+                    }
+                    other => GenericArg::RowTail(other),
+                },
             })
             .collect()
     }
@@ -455,6 +516,106 @@ impl TyInterner {
         VariantRow { cases, tail }
     }
 
+    /// Compute a depth-bounded structural canonical key for coinductive cycle detection.
+    #[must_use]
+    pub fn canonical_key(&self, id: TyId, max_depth: u32) -> CanonTy {
+        if max_depth == 0 {
+            return CanonTy::DepthCap;
+        }
+        let next = max_depth - 1;
+        match self.get(id) {
+            TyKind::Unit => CanonTy::Unit,
+            TyKind::Never => CanonTy::Never,
+            TyKind::Bool => CanonTy::Bool,
+            TyKind::Int => CanonTy::Int,
+            TyKind::Float => CanonTy::Float,
+            TyKind::BigInt => CanonTy::BigInt,
+            TyKind::String => CanonTy::String,
+            TyKind::Tuple(elems) => {
+                CanonTy::Tuple(elems.iter().map(|&e| self.canonical_key(e, next)).collect())
+            }
+            TyKind::Array(e) => CanonTy::Array(Box::new(self.canonical_key(*e, next))),
+            TyKind::Dict(k, v) => CanonTy::Dict(
+                Box::new(self.canonical_key(*k, next)),
+                Box::new(self.canonical_key(*v, next)),
+            ),
+            TyKind::Task { ok, err } => CanonTy::Task(
+                Box::new(self.canonical_key(*ok, next)),
+                Box::new(self.canonical_key(*err, next)),
+            ),
+            TyKind::Record(row) => {
+                let mut fs: Vec<(Symbol, CanonTy)> = row
+                    .fields
+                    .iter()
+                    .map(|(&k, &v)| (k, self.canonical_key(v, next)))
+                    .collect();
+                fs.sort_by_key(|(k, _)| *k);
+                CanonTy::Record(fs, row.tail)
+            }
+            TyKind::Variant(row) => {
+                let mut cs: Vec<(Symbol, Option<CanonTy>)> = row
+                    .cases
+                    .iter()
+                    .map(|(&k, &v)| (k, v.map(|t| self.canonical_key(t, next))))
+                    .collect();
+                cs.sort_by_key(|(k, _)| *k);
+                CanonTy::Variant(cs, row.tail)
+            }
+            TyKind::Fn {
+                is_async,
+                params,
+                ret,
+                ..
+            } => CanonTy::Fn(
+                *is_async,
+                params
+                    .iter()
+                    .map(|&p| self.canonical_key(p, next))
+                    .collect(),
+                Box::new(self.canonical_key(*ret, next)),
+            ),
+            TyKind::Opaque { def_id, args } => {
+                CanonTy::Opaque(*def_id, self.canonical_args(args, next))
+            }
+            TyKind::Extern { def_id, args } => {
+                CanonTy::Extern(*def_id, self.canonical_args(args, next))
+            }
+            TyKind::Alias { def_id, args } => {
+                CanonTy::Alias(*def_id, self.canonical_args(args, next))
+            }
+            TyKind::Param(tp) => CanonTy::Param(*tp),
+            TyKind::Infer(v) => CanonTy::Infer(*v),
+            TyKind::Error => CanonTy::Error,
+        }
+    }
+
+    fn canonical_args(&self, args: &[GenericArg], depth: u32) -> Vec<CanonArg> {
+        args.iter()
+            .map(|a| match a {
+                GenericArg::Type(t) => CanonArg::Type(self.canonical_key(*t, depth)),
+                GenericArg::RecordRow(r) => {
+                    let mut fs: Vec<(Symbol, CanonTy)> = r
+                        .fields
+                        .iter()
+                        .map(|(&k, &v)| (k, self.canonical_key(v, depth)))
+                        .collect();
+                    fs.sort_by_key(|(k, _)| *k);
+                    CanonArg::RecordRow(fs, r.tail)
+                }
+                GenericArg::VariantRow(v) => {
+                    let mut cs: Vec<(Symbol, Option<CanonTy>)> = v
+                        .cases
+                        .iter()
+                        .map(|(&k, &p)| (k, p.map(|t| self.canonical_key(t, depth))))
+                        .collect();
+                    cs.sort_by_key(|(k, _)| *k);
+                    CanonArg::VariantRow(cs, v.tail)
+                }
+                GenericArg::RowTail(t) => CanonArg::RowTail(*t),
+            })
+            .collect()
+    }
+
     /// Expand a single head layer if `id` is a `TyKind::Alias` or a transparent `TyKind::Opaque`.
     pub fn expand_head(
         &mut self,
@@ -462,7 +623,11 @@ impl TyInterner {
         transparent_scopes: &FxIndexSet<ScopeOwner>,
     ) -> TyId {
         let mut seen = fx_index_set();
-        while seen.insert(id) {
+        for _ in 0..64 {
+            let key = self.canonical_key(id, 8);
+            if !seen.insert(key) {
+                break;
+            }
             match self.get(id).clone() {
                 TyKind::Alias { def_id, args } => {
                     if let Some(info) = self.alias_defs.get(&def_id).cloned() {
@@ -633,6 +798,9 @@ impl TyInterner {
                         "[]".to_owned()
                     }
                 }
+                GenericArg::RowTail(t) => self
+                    .display_tail(*t, interner)
+                    .unwrap_or_else(|| "..".to_owned()),
             })
             .collect();
         format!("{name}<{}>", rendered.join(", "))

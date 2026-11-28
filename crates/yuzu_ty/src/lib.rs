@@ -18,8 +18,8 @@ pub mod unify;
 pub use infer::{CheckOutput, check_module, check_project};
 pub use tir::*;
 pub use ty::{
-    AliasDefInfo, EffectRow, EffectTail, GenericArg, OpaqueDefInfo, RecordRow, RowKind, RowTail,
-    RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
+    AliasDefInfo, CanonArg, CanonTy, EffectRow, EffectTail, GenericArg, OpaqueDefInfo, RecordRow,
+    RowKind, RowTail, RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
 };
-pub use unify::UnifyTable;
+pub use unify::{UnifyCtx, UnifyTable};
 pub use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn, TypeParamId};

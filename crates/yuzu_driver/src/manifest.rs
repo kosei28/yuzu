@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use yuzu_base::{FileId, Span, TextRange};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 
 fn default_src_dir() -> String {
@@ -78,10 +77,6 @@ pub fn load_manifest(path: &Path) -> Result<LoadedManifest, Diagnostic> {
         Diagnostic::error(
             ErrorCode::E0002,
             format!("invalid `yuzu.json` at `{}`: {err}", path.display()),
-        )
-        .with_primary_label(
-            Span::new(FileId::new(0), TextRange::new(0.into(), 0.into())),
-            "invalid manifest schema",
         )
         .with_note("allowed fields: `name`, `version`, optional `srcDir` (default \"src\"), optional `outDir` (default \"dist\")")
     })?;

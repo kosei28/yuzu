@@ -130,6 +130,17 @@ impl HygieneScope {
             .unwrap_or_else(|| format!("$local_{}", id.0))
     }
 
+    /// Snapshot only the `LocalId -> String` mapping (preserving monotonic `used` / `temp_counter`).
+    #[must_use]
+    pub fn snapshot_locals(&self) -> FxIndexMap<LocalId, String> {
+        self.locals.clone()
+    }
+
+    /// Restore a previously snapshotted `LocalId -> String` mapping without freeing used names.
+    pub fn restore_locals(&mut self, locals: FxIndexMap<LocalId, String>) {
+        self.locals = locals;
+    }
+
     /// Allocate a fresh temporary variable name (`$tmp0`, `$tmp1`, ...).
     pub fn fresh_temp(&mut self) -> String {
         loop {
