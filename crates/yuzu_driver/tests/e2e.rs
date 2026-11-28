@@ -2019,3 +2019,85 @@ pub const X: Int = comptime if boom() { 1 } else { 2 };
     );
     Ok(())
 }
+
+#[test]
+fn e2e_comptime_for_composite_values_opaque_preservation_and_closure_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Tests Issue #15 fixes on real Node.js:
+    // 1. `comptime for` over composite values (records, tuples, nested arrays, variants)
+    //    materializes every iteration cleanly with zero unbound `LocalId` ReferenceErrors.
+    // 2. `comptime for` over `[Secret::VAL]` preserves nominal `Secret::T` so passing to
+    //    `Secret::toInt(s)` works without breaking opaque encapsulation.
+    // 3. Unannotated closures with explicit `return` infer their return type accurately.
+    let src = r#"
+pub mod Secret {
+  pub opaque type T = Int;
+  pub const A: T = 10;
+  pub const B: T = 32;
+  pub fn toInt(s: T) -> Int { s }
+}
+
+const OPTS: Array<Option<Int>> = [#None, #Some(7), #Some(5)];
+
+pub fn main() -> {
+  recordSum: Int,
+  nested2dSum: Int,
+  opaqueSum: Int,
+  variantSum: Int,
+  closureEarlyRet: Int,
+  closureAlwaysRet: Int,
+} {
+  let mut recordSum = 0;
+  comptime for r in [{ a: 1, b: 2 }, { a: 10, b: 20 }] {
+    recordSum = recordSum + r.a + r.b;
+  }
+
+  let mut nested2dSum = 0;
+  comptime for row in [[1, 2], [3, 4]] {
+    comptime for n in row {
+      nested2dSum = nested2dSum + n;
+    }
+  }
+
+  let mut opaqueSum = 0;
+  comptime for s in [Secret::A, Secret::B] {
+    opaqueSum = opaqueSum + Secret::toInt(s);
+  }
+
+  let mut variantSum = 0;
+  comptime for v in OPTS {
+    match v {
+      #Some(n) => { variantSum = variantSum + n; },
+      #None    => (),
+    }
+  }
+
+  let f1 = (x: Int) => {
+    if x > 0 {
+      return x * 2;
+    }
+    0
+  };
+  let f2 = (x: Int) => {
+    return x + 100;
+  };
+
+  {
+    recordSum,
+    nested2dSum,
+    opaqueSum,
+    variantSum,
+    closureEarlyRet: f1(9),
+    closureAlwaysRet: f2(23),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("issue15_comptime_for_and_return", src)?;
+    assert_eq!(res["recordSum"], 33);
+    assert_eq!(res["nested2dSum"], 10);
+    assert_eq!(res["opaqueSum"], 42);
+    assert_eq!(res["variantSum"], 12);
+    assert_eq!(res["closureEarlyRet"], 18);
+    assert_eq!(res["closureAlwaysRet"], 123);
+    Ok(())
+}

@@ -1,0 +1,22 @@
+// mode: check-fail
+// expect-error: E0320, E0300
+
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+
+pub fn leakViaComptimeFor() -> Int {
+  let mut out = 0;
+  comptime for x in [Secret::VAL] {
+    out = x; //~ ERROR E0320
+  }
+  out
+}
+
+pub const STRAY_RETURN: Int = comptime if {
+  if false {
+    return; //~ ERROR E0300
+  }
+  true
+} { 1 } else { 2 };
