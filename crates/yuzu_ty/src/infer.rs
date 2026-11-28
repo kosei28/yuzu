@@ -176,6 +176,7 @@ pub fn check_project_with_comptime(
         let next_synth_local = u32::try_from(rf.locals.len()).unwrap_or(u32::MAX / 2);
         let mut checker = Checker {
             hirs,
+            output_file: file_id,
             hir,
             resolved,
             rf,
@@ -200,6 +201,8 @@ pub fn check_project_with_comptime(
             next_synth_local,
             in_comptime_fn_def: false,
             structural_body_expr: None,
+            spec_depth: 0,
+            spec_completed_in_scc: Vec::new(),
         };
         checker.transparent_scopes.insert(ScopeOwner::File(file_id));
 
@@ -224,6 +227,8 @@ pub fn check_project_with_comptime(
             .iter()
             .filter(|r| {
                 r.visibility == Visibility::Public
+                    && !state.comptime_fns.contains(&r.target_id)
+                    && !state.comptime_type_fns.contains_key(&r.target_id)
                     && matches!(
                         r.target_kind,
                         DefKind::Fn
@@ -273,6 +278,9 @@ pub(crate) struct ProjectTypeState {
 
 pub(crate) struct Checker<'a> {
     pub(crate) hirs: &'a FxIndexMap<FileId, &'a ModuleHir>,
+    /// The file currently receiving emitted `TirItem`s and specialized helper functions.
+    /// Remains constant even when `self.hir` temporarily switches to another file's template.
+    pub(crate) output_file: FileId,
     pub(crate) hir: &'a ModuleHir,
     pub(crate) resolved: &'a ResolvedProject,
     pub(crate) rf: &'a ResolvedFile,
@@ -298,6 +306,8 @@ pub(crate) struct Checker<'a> {
     pub(crate) next_synth_local: u32,
     in_comptime_fn_def: bool,
     structural_body_expr: Option<ExprId>,
+    spec_depth: u32,
+    spec_completed_in_scc: Vec<(SpecializeKey, DefId, usize)>,
 }
 
 impl Checker<'_> {
@@ -2496,7 +2506,7 @@ impl Checker<'_> {
                         && flat.fields.len() == 1
                         && let Some(&exp_fty) = flat.fields.get(&field_sym)
                     {
-                        let ident_is_already_record = self
+                        let ident_already_matches_record = self
                             .rf
                             .expr_res
                             .get(&tail_id)
@@ -2507,9 +2517,16 @@ impl Checker<'_> {
                             })
                             .is_some_and(|t| {
                                 let h = self.expand_head(t);
-                                matches!(self.state.tys.get(h), TyKind::Record(_))
+                                if let TyKind::Record(r) = self.state.tys.get(h).clone() {
+                                    let rf_flat = self.unify.normalize_record_row(&r);
+                                    rf_flat.tail == RowTail::Closed
+                                        && rf_flat.fields.len() == 1
+                                        && rf_flat.fields.contains_key(&field_sym)
+                                } else {
+                                    false
+                                }
                             });
-                        if !ident_is_already_record {
+                        if !ident_already_matches_record {
                             let val = self.check_expr(tail_id, exp_fty);
                             return TirExpr {
                                 ty: expected_norm,
@@ -2585,7 +2602,9 @@ impl Checker<'_> {
                         },
                     };
                 }
+                let prev_sb = self.structural_body_expr.replace(*then_branch);
                 let tir_then = self.check_expr(*then_branch, self.state.tys.unit);
+                self.structural_body_expr = prev_sb;
                 self.unify(expected_norm, self.state.tys.unit, span);
                 return TirExpr {
                     ty: self.state.tys.unit,
@@ -3027,6 +3046,22 @@ impl Checker<'_> {
                         }
                     }
                     Res::Def(DefKind::Fn | DefKind::ExternFn, def_id) => {
+                        if self.state.comptime_fns.contains(&def_id)
+                            || self.state.comptime_type_fns.contains_key(&def_id)
+                        {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0503,
+                                    "`comptime` function cannot be used as a first-class runtime value; call it directly",
+                                )
+                                .with_primary_label(span, "erased `comptime` function used as value"),
+                            );
+                            return TirExpr {
+                                ty: self.state.tys.error,
+                                span,
+                                kind: TirExprKind::Error,
+                            };
+                        }
                         let ty = self.instantiate_fn(def_id, None, span);
                         TirExpr {
                             ty,
@@ -3599,6 +3634,29 @@ impl Checker<'_> {
                                 };
                             };
                             forwarded_args = &args[2..];
+                            if self.state.comptime_fns.contains(&decl_def_id) {
+                                return self.eval_comptime_fn_call(
+                                    decl_def_id,
+                                    expr_id,
+                                    &[],
+                                    forwarded_args,
+                                    span,
+                                );
+                            }
+                            if self.state.comptime_type_fns.contains_key(&decl_def_id) {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0511,
+                                        "`Type::callDecl` cannot invoke a `fn<comptime T: type>` template directly",
+                                    )
+                                    .with_primary_label(span, "comptime-type template not callable via `Type::callDecl`"),
+                                );
+                                return TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
                             let ty = self.instantiate_fn(decl_def_id, None, span);
                             let callee_expr = TirExpr {
                                 ty,
@@ -3695,8 +3753,10 @@ impl Checker<'_> {
                 }
                 let tir_cond = self.check_expr(*cond, self.state.tys.bool);
                 if let Some(else_id) = else_branch {
+                    let prev_sb = self.structural_body_expr.replace(*then_branch);
                     let tir_then = self.synth_expr(*then_branch);
                     let then_head = self.expand_head(tir_then.ty);
+                    self.structural_body_expr = Some(*else_id);
                     let (tir_else, ty) = if matches!(self.state.tys.get(then_head), TyKind::Never) {
                         let te = self.synth_expr(*else_id);
                         let res_ty = self.unify.resolve(&self.state.tys, te.ty);
@@ -3706,6 +3766,7 @@ impl Checker<'_> {
                         let res_ty = self.unify.resolve(&self.state.tys, tir_then.ty);
                         (te, res_ty)
                     };
+                    self.structural_body_expr = prev_sb;
                     TirExpr {
                         ty,
                         span,
@@ -3716,7 +3777,9 @@ impl Checker<'_> {
                         },
                     }
                 } else {
+                    let prev_sb = self.structural_body_expr.replace(*then_branch);
                     let tir_then = self.check_expr(*then_branch, self.state.tys.unit);
+                    self.structural_body_expr = prev_sb;
                     TirExpr {
                         ty: self.state.tys.unit,
                         span,
@@ -5750,15 +5813,21 @@ impl Checker<'_> {
 
         // Branch pruning: ONLY check and emit the taken branch!
         if take_then {
-            match expected {
+            let prev_sb = self.structural_body_expr.replace(then_branch);
+            let res = match expected {
                 Some(exp) => self.check_expr(then_branch, exp),
                 None => self.synth_expr(then_branch),
-            }
+            };
+            self.structural_body_expr = prev_sb;
+            res
         } else if let Some(else_id) = else_branch {
-            match expected {
+            let prev_sb = self.structural_body_expr.replace(else_id);
+            let res = match expected {
                 Some(exp) => self.check_expr(else_id, exp),
                 None => self.synth_expr(else_id),
-            }
+            };
+            self.structural_body_expr = prev_sb;
+            res
         } else {
             if let Some(exp) = expected {
                 self.unify(exp, self.state.tys.unit, span);
@@ -5802,7 +5871,25 @@ impl Checker<'_> {
 
         let mut unrolled = Vec::with_capacity(elems.len());
         for elem in elems {
+            let fuel_ok = {
+                let mut host = ComptimeHost {
+                    hirs: self.hirs,
+                    resolved: self.resolved,
+                    tys: &mut self.state.tys,
+                    interner: self.interner,
+                    transparent_scopes: &self.transparent_scopes,
+                    diagnostics: &mut self.state.diagnostics,
+                };
+                self.comptime.consume_fuel_step(&mut host, span)
+            };
+            if !fuel_ok {
+                break;
+            }
             let prev_locals = self.comptime_env.locals.clone();
+            let prev_local_tys = self.local_tys.clone();
+            let prev_local_fn_abis = self.local_fn_abis.clone();
+            let synth_start = self.next_synth_local;
+
             match &self.hir.pats[pat] {
                 Pat::Wildcard => {}
                 Pat::Ident(_) => {
@@ -5825,9 +5912,21 @@ impl Checker<'_> {
                     );
                 }
             }
+            let prev_sb = self.structural_body_expr.replace(body);
             let mut iter_body = self.check_expr(body, self.state.tys.unit);
+            self.structural_body_expr = prev_sb;
             self.remap_unrolled_tir_locals(&mut iter_body, None);
             unrolled.push(TirStmt::Expr(iter_body));
+
+            // Restore pre-iteration local tables while retaining newly minted synthetic LocalIds
+            let mut merged_tys = prev_local_tys;
+            for (&lid, &lty) in &self.local_tys {
+                if lid.0 >= synth_start {
+                    merged_tys.insert(lid, lty);
+                }
+            }
+            self.local_tys = merged_tys;
+            self.local_fn_abis = prev_local_fn_abis;
             self.comptime_env.locals = prev_locals;
         }
 
@@ -5942,19 +6041,66 @@ impl Checker<'_> {
             .interner
             .resolve(self.resolved.defs[def_id.0 as usize].name)
             .to_owned();
-        if !self.check_type_arg_count(type_args, &orig_name, tp_ids.len(), span) {
-            return TirExpr {
-                ty: self.state.tys.error,
-                span,
-                kind: TirExprKind::Error,
-            };
-        }
 
         let mut tp_bindings: FxIndexMap<TypeParamId, TyId> = fx_index_map();
+        let mut pre_checked_args: Option<Vec<TirExpr>> = None;
+
+        if type_args.is_empty() && !tp_ids.is_empty() {
+            // Argument-driven inference for `fn<comptime T: type>` (e.g. Spec §10 `Http::json(201, { orderId: order.id })`)
+            let mut fresh_map: FxIndexMap<TypeParamId, TyId> = fx_index_map();
+            for &tp in &tp_ids {
+                let fv = self.unify.fresh_var(&mut self.state.tys);
+                fresh_map.insert(tp, fv);
+            }
+            let template_ty = self
+                .state
+                .def_tys
+                .get(&def_id)
+                .copied()
+                .unwrap_or(self.state.tys.error);
+            let inst_ty = self.state.tys.substitute_maps(
+                template_ty,
+                &fresh_map,
+                &fx_index_map(),
+                &fx_index_map(),
+                &fx_index_map(),
+            );
+            let inst_head = self.expand_head(inst_ty);
+            let inst_params = match self.state.tys.get(inst_head).clone() {
+                TyKind::Fn { params, .. } => params,
+                _ => Vec::new(),
+            };
+            let mut synth_args = Vec::with_capacity(args.len());
+            for (idx, &arg_id) in args.iter().enumerate() {
+                let arg_expr = self.synth_expr(arg_id);
+                if let Some(&p_ty) = inst_params.get(idx) {
+                    self.unify(p_ty, arg_expr.ty, arg_expr.span);
+                }
+                synth_args.push(arg_expr);
+            }
+            pre_checked_args = Some(synth_args);
+            for &tp in &tp_ids {
+                let resolved_ty = self.unify.normalize(&mut self.state.tys, fresh_map[&tp]);
+                tp_bindings.insert(tp, resolved_ty);
+            }
+        } else {
+            if !self.check_type_arg_count(type_args, &orig_name, tp_ids.len(), span) {
+                return TirExpr {
+                    ty: self.state.tys.error,
+                    span,
+                    kind: TirExprKind::Error,
+                };
+            }
+            for (idx, &tp) in tp_ids.iter().enumerate() {
+                let t = self.require_type_arg(type_args, idx, &orig_name, tp_ids.len(), span);
+                let t_norm = self.unify.normalize(&mut self.state.tys, t);
+                tp_bindings.insert(tp, t_norm);
+            }
+        }
+
         let mut canon_args = Vec::with_capacity(tp_ids.len());
-        for (idx, &tp) in tp_ids.iter().enumerate() {
-            let t = self.require_type_arg(type_args, idx, &orig_name, tp_ids.len(), span);
-            let t_norm = self.unify.normalize(&mut self.state.tys, t);
+        for &tp in &tp_ids {
+            let t_norm = tp_bindings[&tp];
             if !self.is_concrete_ty(t_norm) {
                 self.state.diagnostics.push(
                     Diagnostic::error(
@@ -5971,11 +6117,17 @@ impl Checker<'_> {
                     kind: TirExprKind::Error,
                 };
             }
-            tp_bindings.insert(tp, t_norm);
-            canon_args.push(self.unify.canonical_ty(&self.state.tys, t_norm, 16));
+            let Some(c) = self.require_exact_canon_ty(t_norm, span) else {
+                return TirExpr {
+                    ty: self.state.tys.error,
+                    span,
+                    kind: TirExprKind::Error,
+                };
+            };
+            canon_args.push(c);
         }
 
-        let key = SpecializeKey::UserFn(self.hir.file, def_id, canon_args);
+        let key = SpecializeKey::UserFn(self.output_file, def_id, canon_args);
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -5998,7 +6150,15 @@ impl Checker<'_> {
                 };
             }
             SpecializeReserve::Reserved => {
+                if !self.enter_specialization(span) {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
                 let Some(&target_hir) = self.hirs.get(&def_file) else {
+                    self.exit_specialization();
                     return TirExpr {
                         ty: self.state.tys.error,
                         span,
@@ -6006,6 +6166,7 @@ impl Checker<'_> {
                     };
                 };
                 let Some(target_rf) = self.resolved.files.get(&def_file) else {
+                    self.exit_specialization();
                     return TirExpr {
                         ty: self.state.tys.error,
                         span,
@@ -6013,6 +6174,7 @@ impl Checker<'_> {
                     };
                 };
                 let ItemKind::Fn(f) = &target_hir.items[item_id].kind else {
+                    self.exit_specialization();
                     return TirExpr {
                         ty: self.state.tys.error,
                         span,
@@ -6026,7 +6188,7 @@ impl Checker<'_> {
                     .interner
                     .intern(&format!("$spec_{orig_name}_{}", spec_def_id.0));
 
-                // Save checker context and switch into the defining file/module of `def_id`
+                // Save checker context (including local_tys/local_fn_abis!) and switch into `def_id`'s defining module
                 let prev_hir = self.hir;
                 let prev_rf = self.rf;
                 let prev_comptime_env = std::mem::replace(
@@ -6036,13 +6198,14 @@ impl Checker<'_> {
                         type_params: tp_bindings,
                     },
                 );
-                let mut def_scopes = fx_index_set();
-                def_scopes.insert(ScopeOwner::File(def_file));
-                def_scopes.insert(self.resolved.defs[def_id.0 as usize].owner);
+                let def_scopes = self.collect_ancestor_scopes(def_id);
                 let prev_scopes = std::mem::replace(&mut self.transparent_scopes, def_scopes);
                 let prev_lacks = std::mem::take(&mut self.current_param_lacks);
                 let prev_ret = self.current_ret_ty;
                 let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+                let prev_local_tys = std::mem::take(&mut self.local_tys);
+                let prev_local_fn_abis = std::mem::take(&mut self.local_fn_abis);
+                let synth_start = self.next_synth_local;
 
                 self.hir = target_hir;
                 self.rf = target_rf;
@@ -6077,7 +6240,6 @@ impl Checker<'_> {
                 };
                 self.comptime.record_specialization(key.clone(), stub);
 
-                let mut orig_params = Vec::with_capacity(f.params.len());
                 let mut param_remap = fx_index_map();
                 let mut fresh_params = Vec::with_capacity(f.params.len());
                 for (idx, (p, &pty)) in f.params.iter().zip(&param_tys).enumerate() {
@@ -6086,7 +6248,6 @@ impl Checker<'_> {
                         if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
                             self.local_fn_abis.insert(orig_lid, p_rabi);
                         }
-                        orig_params.push((orig_lid, p.name, pty));
                         let fresh_lid = LocalId(self.next_synth_local);
                         self.next_synth_local += 1;
                         self.local_tys.insert(fresh_lid, pty);
@@ -6096,14 +6257,18 @@ impl Checker<'_> {
                 }
 
                 self.current_ret_ty = Some(ret_ty);
-                let prev_ambient = std::mem::replace(
-                    &mut self.ambient,
-                    AmbientEffects::new(
-                        f.kind == FnKind::Async,
-                        has_explicit_eff && decl_effects.abi() == EffectAbi::WithCtx,
-                    ),
+                let mut fn_init_ambient = AmbientEffects::new(
+                    f.kind == FnKind::Async,
+                    has_explicit_eff && decl_effects.abi() == EffectAbi::WithCtx,
                 );
+                if has_explicit_eff && let Some(ask_row) = &decl_effects.ask {
+                    fn_init_ambient.known_ask_fields =
+                        self.unify.normalize_record_row(ask_row).fields;
+                }
+                let prev_ambient = std::mem::replace(&mut self.ambient, fn_init_ambient);
+                let prev_sb = self.structural_body_expr.replace(f.body);
                 let mut body = self.check_expr(f.body, ret_ty);
+                self.structural_body_expr = prev_sb;
                 let _ = self.flush_ask_captures(true);
                 self.flush_throw_captures(true);
                 let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
@@ -6115,13 +6280,18 @@ impl Checker<'_> {
                     self.effect_row_from_ambient(&fn_ambient)
                 };
                 let final_abi = final_effects.abi();
-                if final_abi != EffectAbi::Pure {
-                    self.patch_spec_callee_abi(&mut body, spec_def_id, final_abi);
-                }
                 self.remap_unrolled_tir_locals(&mut body, Some(&param_remap));
                 self.normalize_tir_expr(&mut body);
 
-                // Restore checker context
+                // Restore checker context and retain only newly minted synthetic LocalIds
+                let mut merged_tys = prev_local_tys;
+                for (&lid, &lty) in &self.local_tys {
+                    if lid.0 >= synth_start {
+                        merged_tys.insert(lid, lty);
+                    }
+                }
+                self.local_tys = merged_tys;
+                self.local_fn_abis = prev_local_fn_abis;
                 self.hir = prev_hir;
                 self.rf = prev_rf;
                 self.comptime_env = prev_comptime_env;
@@ -6144,6 +6314,7 @@ impl Checker<'_> {
                     abi: final_abi,
                     in_progress: false,
                 };
+                let fn_idx = self.specialized_fns.len();
                 self.specialized_fns.push(TirFn {
                     def_id: spec_def_id,
                     name: spec_name,
@@ -6154,8 +6325,12 @@ impl Checker<'_> {
                     ret_ty: norm_ret,
                     body,
                 });
-                self.comptime.record_specialization(key, info.clone());
-                info
+                self.comptime
+                    .record_specialization(key.clone(), info.clone());
+                self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
+                self.exit_specialization();
+                self.finalize_scc_if_root(span);
+                self.comptime.get_specialization(&key).unwrap_or(info)
             }
         };
 
@@ -6174,7 +6349,245 @@ impl Checker<'_> {
             span,
             kind: TirExprKind::DefRef(spec_info.spec_def_id),
         };
-        self.finish_call_expr(callee_expr, args, span)
+        if let Some(mut tir_args) = pre_checked_args {
+            if spec_info.params.len() != tir_args.len() {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0301,
+                        format!(
+                            "expected {} argument(s), found {}",
+                            spec_info.params.len(),
+                            tir_args.len()
+                        ),
+                    )
+                    .with_primary_label(span, "argument count mismatch"),
+                );
+            }
+            for (arg_expr, &exp_ty) in tir_args.iter_mut().zip(&spec_info.params) {
+                self.unify(exp_ty, arg_expr.ty, arg_expr.span);
+                if let Some(target_rabi) = self.fn_abi_from_ty(exp_ty) {
+                    let placeholder = TirExpr {
+                        ty: arg_expr.ty,
+                        span: arg_expr.span,
+                        kind: TirExprKind::Error,
+                    };
+                    let moved = std::mem::replace(arg_expr, placeholder);
+                    *arg_expr = self.adapt_fn_expr(moved, &target_rabi);
+                }
+            }
+            let norm_effects = self.unify.normalize_effect_row(&spec_info.effects);
+            self.merge_effect_row_into_ambient(&norm_effects, true, !is_async, span);
+            let ret_norm = self.unify.normalize(&mut self.state.tys, spec_info.ret);
+            let call_ty = if is_async {
+                let err_ty = match norm_effects.throw {
+                    Some(vrow) => {
+                        let flat = self.unify.normalize_variant_row(&vrow);
+                        if flat.cases.is_empty() && flat.tail == RowTail::Closed {
+                            self.state.tys.never
+                        } else {
+                            self.state.tys.alloc(TyKind::Variant(flat))
+                        }
+                    }
+                    None => self.state.tys.never,
+                };
+                self.state.tys.alloc(TyKind::Task {
+                    ok: ret_norm,
+                    err: err_ty,
+                })
+            } else {
+                ret_norm
+            };
+            TirExpr {
+                ty: call_ty,
+                span,
+                kind: TirExprKind::Call {
+                    callee: Box::new(callee_expr),
+                    callee_abi: spec_info.abi,
+                    is_async_call: is_async,
+                    immediate_await: false,
+                    args: tir_args,
+                },
+            }
+        } else {
+            self.finish_call_expr(callee_expr, args, span)
+        }
+    }
+
+    fn collect_ancestor_scopes(&self, def_id: DefId) -> FxIndexSet<ScopeOwner> {
+        let mut scopes = fx_index_set();
+        let def_info = &self.resolved.defs[def_id.0 as usize];
+        scopes.insert(ScopeOwner::File(def_info.file));
+        let mut cur = def_info.owner;
+        for _ in 0..64 {
+            scopes.insert(cur);
+            match cur {
+                ScopeOwner::File(_) => break,
+                ScopeOwner::InlineMod(mod_def) => {
+                    cur = self.resolved.defs[mod_def.0 as usize].owner;
+                }
+            }
+        }
+        scopes
+    }
+
+    pub(crate) fn require_exact_canon_ty(&mut self, ty: TyId, span: Span) -> Option<CanonTy> {
+        if let Some(canon) = self.unify.canonical_ty_exact(&self.state.tys, ty, 64) {
+            Some(canon)
+        } else {
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0504,
+                    "type structural depth limit exceeded during comptime specialization",
+                )
+                .with_primary_label(span, "type too deeply nested for specialization"),
+            );
+            None
+        }
+    }
+
+    pub(crate) fn enter_specialization(&mut self, span: Span) -> bool {
+        const MAX_SPEC_DEPTH: u32 = 32;
+        if self.spec_depth >= MAX_SPEC_DEPTH {
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0504,
+                    format!(
+                        "comptime specialization recursion depth limit ({MAX_SPEC_DEPTH}) exceeded (possible infinite generic expansion)"
+                    ),
+                )
+                .with_primary_label(span, "specialization recursion limit exceeded"),
+            );
+            return false;
+        }
+        self.spec_depth += 1;
+        true
+    }
+
+    pub(crate) fn exit_specialization(&mut self) {
+        self.spec_depth = self.spec_depth.saturating_sub(1);
+    }
+
+    pub(crate) fn record_completed_in_scc(
+        &mut self,
+        key: SpecializeKey,
+        def_id: DefId,
+        fn_idx: usize,
+    ) {
+        self.spec_completed_in_scc.push((key, def_id, fn_idx));
+    }
+
+    /// When a top-level specialization finishes (`spec_depth == 0`), run a monotone effect & ABI
+    /// fixpoint across all functions produced in the specialization group so recursive/mutually
+    /// recursive specializations propagate `Ask` / `Throw` effects and `WithCtx` ABI consistently.
+    pub(crate) fn finalize_scc_if_root(&mut self, span: Span) {
+        if self.spec_depth != 0 || self.spec_completed_in_scc.is_empty() {
+            return;
+        }
+        let group = std::mem::take(&mut self.spec_completed_in_scc);
+        if group.len() <= 1 && self.specialized_fns.get(group[0].2).is_none() {
+            return;
+        }
+
+        let mut def_to_idx: FxIndexMap<DefId, usize> = fx_index_map();
+        let mut infos: Vec<(SpecializeKey, DefId, usize, SpecializedFnInfo)> = Vec::new();
+        for (key, def_id, fn_idx) in group {
+            if let Some(info) = self.comptime.get_specialization(&key) {
+                def_to_idx.insert(def_id, infos.len());
+                infos.push((key, def_id, fn_idx, info));
+            }
+        }
+
+        // Collect direct specialized-fn call edges (separating Ask-visible vs uncaught-Throw edges)
+        let mut edges: Vec<Vec<(usize, bool)>> = vec![Vec::new(); infos.len()];
+        for (caller_pos, &(_, _, fn_idx, _)) in infos.iter().enumerate() {
+            let mut callees = Vec::new();
+            collect_spec_callees(&self.specialized_fns[fn_idx].body, false, &mut callees);
+            for (callee_def, inside_catch_all) in callees {
+                if let Some(&callee_pos) = def_to_idx.get(&callee_def) {
+                    edges[caller_pos].push((callee_pos, inside_catch_all));
+                }
+            }
+        }
+
+        // Monotone fixpoint loop: propagate Ask (always) & Throw (unless inside catch-all try)
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for caller_pos in 0..infos.len() {
+                let mut caller_eff = infos[caller_pos].3.effects.clone();
+                let mut grew = false;
+                for &(callee_pos, inside_catch_all) in &edges[caller_pos] {
+                    let callee_eff = infos[callee_pos].3.effects.clone();
+                    if let Some(ar) = &callee_eff.ask {
+                        let rec = self.unify.normalize_record_row(ar);
+                        match &mut caller_eff.ask {
+                            Some(cur) => {
+                                for (k, v) in rec.fields {
+                                    if let Some(&prev) = cur.fields.get(&k) {
+                                        self.unify(prev, v, span);
+                                    } else {
+                                        cur.fields.insert(k, v);
+                                        grew = true;
+                                    }
+                                }
+                            }
+                            None if !rec.fields.is_empty() => {
+                                caller_eff.ask = Some(RecordRow::closed(rec.fields));
+                                grew = true;
+                            }
+                            None => {}
+                        }
+                    }
+                    if !inside_catch_all && let Some(vr) = &callee_eff.throw {
+                        let var = self.unify.normalize_variant_row(vr);
+                        match &mut caller_eff.throw {
+                            Some(cur) => {
+                                for (tag, p) in var.cases {
+                                    if let Some(&prev) = cur.cases.get(&tag) {
+                                        if let (Some(t1), Some(t2)) = (prev, p) {
+                                            self.unify(t1, t2, span);
+                                        }
+                                    } else {
+                                        cur.cases.insert(tag, p);
+                                        grew = true;
+                                    }
+                                }
+                            }
+                            None if !var.cases.is_empty() => {
+                                caller_eff.throw = Some(VariantRow::closed(var.cases));
+                                grew = true;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                if grew {
+                    infos[caller_pos].3.effects = caller_eff;
+                    changed = true;
+                }
+            }
+        }
+
+        // Compute final ABIs, update cache, and patch every TirFn + Call + Provide in the group
+        let mut final_abis: FxIndexMap<DefId, EffectAbi> = fx_index_map();
+        for (key, def_id, fn_idx, mut info) in infos {
+            let new_abi = info.effects.abi();
+            info.abi = new_abi;
+            info.in_progress = false;
+            final_abis.insert(def_id, new_abi);
+            self.specialized_fns[fn_idx].abi = new_abi;
+            self.comptime.record_specialization(key, info);
+        }
+        for (&def_id, &pos) in &def_to_idx {
+            let _ = pos;
+            let fn_abi = final_abis[&def_id];
+            for sf in &mut self.specialized_fns {
+                if sf.def_id == def_id {
+                    patch_scc_expr(&mut sf.body, &final_abis, fn_abi == EffectAbi::WithCtx);
+                    break;
+                }
+            }
+        }
     }
 
     fn effect_row_from_ambient(&mut self, ambient: &AmbientEffects) -> EffectRow {
@@ -6219,135 +6632,6 @@ impl Checker<'_> {
             ask,
             throw,
             tail: EffectTail::Closed,
-        }
-    }
-
-    pub(crate) fn patch_spec_callee_abi(
-        &self,
-        expr: &mut TirExpr,
-        target_def: DefId,
-        new_abi: EffectAbi,
-    ) {
-        match &mut expr.kind {
-            TirExprKind::Call {
-                callee,
-                callee_abi,
-                args,
-                ..
-            } => {
-                if matches!(callee.kind, TirExprKind::DefRef(d) if d == target_def) {
-                    *callee_abi = new_abi;
-                }
-                self.patch_spec_callee_abi(callee, target_def, new_abi);
-                for a in args {
-                    self.patch_spec_callee_abi(a, target_def, new_abi);
-                }
-            }
-            TirExprKind::Variant { payload, .. } => {
-                if let Some(p) = payload {
-                    self.patch_spec_callee_abi(p, target_def, new_abi);
-                }
-            }
-            TirExprKind::Record { spread, fields } => {
-                if let Some(s) = spread {
-                    self.patch_spec_callee_abi(s, target_def, new_abi);
-                }
-                for (_, v) in fields {
-                    self.patch_spec_callee_abi(v, target_def, new_abi);
-                }
-            }
-            TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => {
-                for x in xs {
-                    self.patch_spec_callee_abi(x, target_def, new_abi);
-                }
-            }
-            TirExprKind::Unary { expr: inner, .. }
-            | TirExprKind::Throw(inner)
-            | TirExprKind::Await(inner)
-            | TirExprKind::Field { base: inner, .. }
-            | TirExprKind::EffectAdapt { inner, .. }
-            | TirExprKind::Closure { body: inner, .. } => {
-                self.patch_spec_callee_abi(inner, target_def, new_abi);
-            }
-            TirExprKind::Binary { lhs, rhs, .. } => {
-                self.patch_spec_callee_abi(lhs, target_def, new_abi);
-                self.patch_spec_callee_abi(rhs, target_def, new_abi);
-            }
-            TirExprKind::Block { stmts, tail } => {
-                for s in stmts {
-                    self.patch_spec_stmt_abi(s, target_def, new_abi);
-                }
-                if let Some(t) = tail {
-                    self.patch_spec_callee_abi(t, target_def, new_abi);
-                }
-            }
-            TirExprKind::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                self.patch_spec_callee_abi(cond, target_def, new_abi);
-                self.patch_spec_callee_abi(then_branch, target_def, new_abi);
-                if let Some(eb) = else_branch {
-                    self.patch_spec_callee_abi(eb, target_def, new_abi);
-                }
-            }
-            TirExprKind::Match {
-                scrutinee, arms, ..
-            } => {
-                self.patch_spec_callee_abi(scrutinee, target_def, new_abi);
-                for arm in arms {
-                    if let Some(g) = &mut arm.guard {
-                        self.patch_spec_callee_abi(g, target_def, new_abi);
-                    }
-                    self.patch_spec_callee_abi(&mut arm.body, target_def, new_abi);
-                }
-            }
-            TirExprKind::Try { body, arms, .. } => {
-                self.patch_spec_callee_abi(body, target_def, new_abi);
-                for arm in arms {
-                    if let Some(g) = &mut arm.guard {
-                        self.patch_spec_callee_abi(g, target_def, new_abi);
-                    }
-                    self.patch_spec_callee_abi(&mut arm.body, target_def, new_abi);
-                }
-            }
-            TirExprKind::Provide { env, body, .. } => {
-                self.patch_spec_callee_abi(env, target_def, new_abi);
-                self.patch_spec_callee_abi(body, target_def, new_abi);
-            }
-            TirExprKind::Literal(_)
-            | TirExprKind::Local(_)
-            | TirExprKind::DefRef(_)
-            | TirExprKind::StdBuiltin(_)
-            | TirExprKind::PerformAsk
-            | TirExprKind::Error => {}
-        }
-    }
-
-    fn patch_spec_stmt_abi(&self, stmt: &mut TirStmt, target_def: DefId, new_abi: EffectAbi) {
-        match stmt {
-            TirStmt::Let { value, .. }
-            | TirStmt::Assign { value, .. }
-            | TirStmt::Expr(value)
-            | TirStmt::Throw(value)
-            | TirStmt::Detach { body: value } => {
-                self.patch_spec_callee_abi(value, target_def, new_abi);
-            }
-            TirStmt::For { iter, body, .. } => {
-                self.patch_spec_callee_abi(iter, target_def, new_abi);
-                self.patch_spec_callee_abi(body, target_def, new_abi);
-            }
-            TirStmt::While { cond, body } => {
-                self.patch_spec_callee_abi(cond, target_def, new_abi);
-                self.patch_spec_callee_abi(body, target_def, new_abi);
-            }
-            TirStmt::Return(e) => {
-                if let Some(expr) = e {
-                    self.patch_spec_callee_abi(expr, target_def, new_abi);
-                }
-            }
-            TirStmt::Break | TirStmt::Continue => {}
         }
     }
 
@@ -6548,6 +6832,271 @@ impl Checker<'_> {
             }
             TirStmt::Break | TirStmt::Continue => {}
         }
+    }
+}
+
+fn collect_spec_callees(expr: &TirExpr, inside_catch_all: bool, out: &mut Vec<(DefId, bool)>) {
+    match &expr.kind {
+        TirExprKind::Call { callee, args, .. } => {
+            if let TirExprKind::DefRef(d) = callee.kind {
+                out.push((d, inside_catch_all));
+            }
+            collect_spec_callees(callee, inside_catch_all, out);
+            for a in args {
+                collect_spec_callees(a, inside_catch_all, out);
+            }
+        }
+        TirExprKind::Variant { payload, .. } => {
+            if let Some(p) = payload {
+                collect_spec_callees(p, inside_catch_all, out);
+            }
+        }
+        TirExprKind::Record { spread, fields } => {
+            if let Some(s) = spread {
+                collect_spec_callees(s, inside_catch_all, out);
+            }
+            for (_, v) in fields {
+                collect_spec_callees(v, inside_catch_all, out);
+            }
+        }
+        TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => {
+            for x in xs {
+                collect_spec_callees(x, inside_catch_all, out);
+            }
+        }
+        TirExprKind::Unary { expr: inner, .. }
+        | TirExprKind::Throw(inner)
+        | TirExprKind::Await(inner)
+        | TirExprKind::Field { base: inner, .. }
+        | TirExprKind::EffectAdapt { inner, .. } => {
+            collect_spec_callees(inner, inside_catch_all, out);
+        }
+        TirExprKind::Binary { lhs, rhs, .. } => {
+            collect_spec_callees(lhs, inside_catch_all, out);
+            collect_spec_callees(rhs, inside_catch_all, out);
+        }
+        TirExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                collect_spec_stmt_callees(s, inside_catch_all, out);
+            }
+            if let Some(t) = tail {
+                collect_spec_callees(t, inside_catch_all, out);
+            }
+        }
+        TirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_spec_callees(cond, inside_catch_all, out);
+            collect_spec_callees(then_branch, inside_catch_all, out);
+            if let Some(eb) = else_branch {
+                collect_spec_callees(eb, inside_catch_all, out);
+            }
+        }
+        TirExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_spec_callees(scrutinee, inside_catch_all, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_spec_callees(g, inside_catch_all, out);
+                }
+                collect_spec_callees(&arm.body, inside_catch_all, out);
+            }
+        }
+        TirExprKind::Try {
+            body,
+            arms,
+            caught_all,
+            ..
+        } => {
+            collect_spec_callees(body, inside_catch_all || *caught_all, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_spec_callees(g, inside_catch_all, out);
+                }
+                collect_spec_callees(&arm.body, inside_catch_all, out);
+            }
+        }
+        TirExprKind::Provide { env, body, .. } => {
+            collect_spec_callees(env, inside_catch_all, out);
+            collect_spec_callees(body, inside_catch_all, out);
+        }
+        TirExprKind::Closure { .. }
+        | TirExprKind::Literal(_)
+        | TirExprKind::Local(_)
+        | TirExprKind::DefRef(_)
+        | TirExprKind::StdBuiltin(_)
+        | TirExprKind::PerformAsk
+        | TirExprKind::Error => {}
+    }
+}
+
+fn collect_spec_stmt_callees(stmt: &TirStmt, inside_catch_all: bool, out: &mut Vec<(DefId, bool)>) {
+    match stmt {
+        TirStmt::Let { value, .. }
+        | TirStmt::Assign { value, .. }
+        | TirStmt::Expr(value)
+        | TirStmt::Throw(value)
+        | TirStmt::Detach { body: value } => collect_spec_callees(value, inside_catch_all, out),
+        TirStmt::For { iter, body, .. } => {
+            collect_spec_callees(iter, inside_catch_all, out);
+            collect_spec_callees(body, inside_catch_all, out);
+        }
+        TirStmt::While { cond, body } => {
+            collect_spec_callees(cond, inside_catch_all, out);
+            collect_spec_callees(body, inside_catch_all, out);
+        }
+        TirStmt::Return(e) => {
+            if let Some(expr) = e {
+                collect_spec_callees(expr, inside_catch_all, out);
+            }
+        }
+        TirStmt::Break | TirStmt::Continue => {}
+    }
+}
+
+fn patch_scc_expr(
+    expr: &mut TirExpr,
+    final_abis: &FxIndexMap<DefId, EffectAbi>,
+    enclosing_has_ctx: bool,
+) {
+    match &mut expr.kind {
+        TirExprKind::Call {
+            callee,
+            callee_abi,
+            args,
+            ..
+        } => {
+            if let TirExprKind::DefRef(d) = callee.kind
+                && let Some(&abi) = final_abis.get(&d)
+            {
+                *callee_abi = abi;
+            }
+            patch_scc_expr(callee, final_abis, enclosing_has_ctx);
+            for a in args {
+                patch_scc_expr(a, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::Provide {
+            env,
+            body,
+            has_outer_ctx,
+        } => {
+            if enclosing_has_ctx {
+                *has_outer_ctx = true;
+            }
+            patch_scc_expr(env, final_abis, enclosing_has_ctx);
+            patch_scc_expr(body, final_abis, true);
+        }
+        TirExprKind::Variant { payload, .. } => {
+            if let Some(p) = payload {
+                patch_scc_expr(p, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::Record { spread, fields } => {
+            if let Some(s) = spread {
+                patch_scc_expr(s, final_abis, enclosing_has_ctx);
+            }
+            for (_, v) in fields {
+                patch_scc_expr(v, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => {
+            for x in xs {
+                patch_scc_expr(x, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::Unary { expr: inner, .. }
+        | TirExprKind::Throw(inner)
+        | TirExprKind::Await(inner)
+        | TirExprKind::Field { base: inner, .. }
+        | TirExprKind::EffectAdapt { inner, .. } => {
+            patch_scc_expr(inner, final_abis, enclosing_has_ctx);
+        }
+        TirExprKind::Binary { lhs, rhs, .. } => {
+            patch_scc_expr(lhs, final_abis, enclosing_has_ctx);
+            patch_scc_expr(rhs, final_abis, enclosing_has_ctx);
+        }
+        TirExprKind::Block { stmts, tail } => {
+            for s in stmts {
+                patch_scc_stmt(s, final_abis, enclosing_has_ctx);
+            }
+            if let Some(t) = tail {
+                patch_scc_expr(t, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            patch_scc_expr(cond, final_abis, enclosing_has_ctx);
+            patch_scc_expr(then_branch, final_abis, enclosing_has_ctx);
+            if let Some(eb) = else_branch {
+                patch_scc_expr(eb, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::Match {
+            scrutinee, arms, ..
+        } => {
+            patch_scc_expr(scrutinee, final_abis, enclosing_has_ctx);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    patch_scc_expr(g, final_abis, enclosing_has_ctx);
+                }
+                patch_scc_expr(&mut arm.body, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::Try { body, arms, .. } => {
+            patch_scc_expr(body, final_abis, enclosing_has_ctx);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    patch_scc_expr(g, final_abis, enclosing_has_ctx);
+                }
+                patch_scc_expr(&mut arm.body, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirExprKind::Closure { abi, body, .. } => {
+            patch_scc_expr(body, final_abis, *abi == EffectAbi::WithCtx);
+        }
+        TirExprKind::Literal(_)
+        | TirExprKind::Local(_)
+        | TirExprKind::DefRef(_)
+        | TirExprKind::StdBuiltin(_)
+        | TirExprKind::PerformAsk
+        | TirExprKind::Error => {}
+    }
+}
+
+fn patch_scc_stmt(
+    stmt: &mut TirStmt,
+    final_abis: &FxIndexMap<DefId, EffectAbi>,
+    enclosing_has_ctx: bool,
+) {
+    match stmt {
+        TirStmt::Let { value, .. }
+        | TirStmt::Assign { value, .. }
+        | TirStmt::Expr(value)
+        | TirStmt::Throw(value)
+        | TirStmt::Detach { body: value } => {
+            patch_scc_expr(value, final_abis, enclosing_has_ctx);
+        }
+        TirStmt::For { iter, body, .. } => {
+            patch_scc_expr(iter, final_abis, enclosing_has_ctx);
+            patch_scc_expr(body, final_abis, enclosing_has_ctx);
+        }
+        TirStmt::While { cond, body } => {
+            patch_scc_expr(cond, final_abis, enclosing_has_ctx);
+            patch_scc_expr(body, final_abis, enclosing_has_ctx);
+        }
+        TirStmt::Return(e) => {
+            if let Some(expr) = e {
+                patch_scc_expr(expr, final_abis, enclosing_has_ctx);
+            }
+        }
+        TirStmt::Break | TirStmt::Continue => {}
     }
 }
 

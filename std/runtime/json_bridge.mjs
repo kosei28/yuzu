@@ -29,7 +29,7 @@ function $toJsJson(v) {
     case "Arr":
       return v.value.map($toJsJson);
     case "Obj": {
-      const out = {};
+      const out = Object.create(null);
       for (const [k, val] of v.value.entries()) {
         out[k] = $toJsJson(val);
       }

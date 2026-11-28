@@ -1445,3 +1445,278 @@ console.log(JSON.stringify({{
     let _ = fs::remove_dir_all(&out_dir);
     Ok(())
 }
+
+#[test]
+fn e2e_m4_reviewer_soundness_scc_proto_ctfe_and_crossfile_regressions()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Single-file regressions:
+    //    - Deep structural types > 16 levels (D16<Int> vs D16<String>) do NOT collide in cache (Finding #1)
+    //    - Recursive JSON type with Ask + Throw opaque parser propagates effects & WithCtx ABI
+    //      across SCC (`Node` <-> `Array<Node>`) AND subsequent `Json::decode<Array<Node>>` (Finding #2)
+    //    - Multiple specializations of `id<comptime T: type>` with `let y = x; y` & heterogeneous
+    //      `comptime for` do NOT clobber `local_tys` (Finding #3)
+    //    - `"__proto__"` key round-trips cleanly in `Json::Value` & `Dict` without prototype setter loss (Finding #7)
+    //    - 1-field shorthand `{ inner }` works even when `inner` itself is a Record (Finding #8)
+    //    - CTFE `match` preserves mutations to outer `let mut` variables (Finding #9)
+    let src = r#"
+from "std:json" use Json;
+from "std:type" use Type;
+
+pub mod Secret {
+  pub opaque type T = String;
+
+  pub fn parseJson(v: Json::Value) -> T ! { Ask<{ prefix: String }>, Throw<[#BadSecret]> } {
+    let { prefix } = perform Ask();
+    match v {
+      #Str(s) => prefix ++ s,
+      _       => throw #BadSecret,
+    }
+  }
+
+  pub fn toStr(s: T) -> String { s }
+  pub fn fallback() -> T { "fallback" }
+}
+
+type Node = {
+  children: Array<Node>,
+  secret: Secret::T,
+};
+
+type D4<T> = Array<Array<Array<Array<T>>>>;
+type D16<T> = D4<D4<D4<D4<T>>>>;
+
+fn idWithLet<comptime T: type>(x: T) -> T {
+  let y = x;
+  y
+}
+
+fn heteroFieldCount<comptime T: type>(raw: String) -> Int {
+  let mut count = 0;
+  comptime for f in Type::fields(T) {
+    let ft = f.ty;
+    let ok = try {
+      let _v = Json::decode<ft>(raw);
+      true
+    } catch _ {
+      _ => false,
+    };
+    if ok || String::len(f.name) > 0 {
+      count = count + 1;
+    }
+  }
+  count
+}
+
+pub comptime fn sumOpts(xs: Array<Option<Int>>) -> Int {
+  let mut acc = 0;
+  for x in xs {
+    match x {
+      #Some(n) => { acc = acc + n; },
+      #None    => (),
+    }
+  }
+  acc
+}
+
+pub const SUM_CONST: Int = sumOpts([#Some(10), #None, #Some(20)]);
+
+pub fn main() -> {
+  nodeRoot: String,
+  nodeChild: String,
+  arrNodeFirst: String,
+  idInt: Int,
+  idStr: String,
+  protoRoundTrip: String,
+  nestedShorthand: Int,
+  ctfeMatchSum: Int,
+  deepNoCollision: Bool,
+  heteroFields: Int,
+} {
+  let (nodeRoot, nodeChild, arrNodeFirst) = provide { prefix: "sec:" } {
+    let n = try {
+      Json::decode<Node>("{\"children\":[{\"children\":[],\"secret\":\"leaf\"}],\"secret\":\"root\"}")
+    } catch _ {
+      _ => { children: [], secret: Secret::fallback() },
+    };
+    let arr = try {
+      Json::decode<Array<Node>>("[{\"children\":[],\"secret\":\"solo\"}]")
+    } catch _ {
+      _ => [],
+    };
+    let childStr = match Array::get(n.children, 0) {
+      #Some(c) => Secret::toStr(c.secret),
+      #None    => "none",
+    };
+    let arrStr = match Array::get(arr, 0) {
+      #Some(c) => Secret::toStr(c.secret),
+      #None    => "none",
+    };
+    (Secret::toStr(n.secret), childStr, arrStr)
+  };
+
+  let idInt = idWithLet<Int>(41) + 1;
+  let idStr = idWithLet<String>("ok");
+
+  let protoRoundTrip = try {
+    let jv = Json::decode<Json::Value>("{\"__proto__\":{\"admin\":true},\"a\":1}");
+    Json::encode<Json::Value>(jv)
+  } catch _ {
+    _ => "err",
+  };
+
+  let inner = { a: 99 };
+  let outer: { inner: { a: Int } } = { inner };
+  let nestedShorthand = outer.inner.a;
+
+  // Verify D16<Int> and D16<String> do NOT collide on DepthCap!
+  let deepNoCollision = try {
+    let _ints = Json::decode<D16<Int>>("[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]");
+    let _bad = Json::decode<D16<String>>("[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]");
+    false
+  } catch _ {
+    #TypeMismatch(_) => true,
+    _                => false,
+  };
+
+  {
+    nodeRoot,
+    nodeChild,
+    arrNodeFirst,
+    idInt,
+    idStr,
+    protoRoundTrip,
+    nestedShorthand,
+    ctfeMatchSum: SUM_CONST,
+    deepNoCollision,
+    heteroFields: heteroFieldCount<{ a: Int, b: String }>("1"),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("m4_reviewer_regressions_single", src)?;
+    assert_eq!(res["heteroFields"], 2);
+    assert_eq!(res["nodeRoot"], "sec:root");
+    assert_eq!(res["nodeChild"], "sec:leaf");
+    assert_eq!(res["arrNodeFirst"], "sec:solo");
+    assert_eq!(res["idInt"], 42);
+    assert_eq!(res["idStr"], "ok");
+    let proto_parsed: serde_json::Value =
+        serde_json::from_str(res["protoRoundTrip"].as_str().unwrap_or("{}"))?;
+    assert_eq!(proto_parsed["a"], 1);
+    assert_eq!(proto_parsed["__proto__"]["admin"], true);
+    assert_eq!(res["nestedShorthand"], 99);
+    assert_eq!(res["ctfeMatchSum"], 30);
+    assert_eq!(res["deepNoCollision"], true);
+
+    // 2. Multi-file regressions:
+    //    - Finding #4: Cross-file `pub fn<comptime T: type>` calling BOTH `Json::encode<T>` (cached in util.yuzu!)
+    //      AND a private helper in `util.yuzu` links & runs cleanly in `main.yuzu`!
+    //    - Finding #6: Private inline `mod secret` re-exporting `T` blocks cross-file `Type::callDecl` with `E0511`!
+    let tmp = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_m4_crossfile_regressions", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "m4-cross", "version": "0.1.0", "srcDir": "src", "outDir": "dist" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/util.yuzu"),
+        r#"
+from "std:json" use Json;
+
+const TAG: String = "wrapped:";
+
+fn privPrefix(s: String) -> String {
+  TAG ++ s
+}
+
+pub fn encodeWrap<comptime T: type>(x: T) -> String {
+  privPrefix(Json::encode<T>(x))
+}
+
+pub fn utilSelfCall() -> String {
+  encodeWrap<Int>(1)
+}
+
+mod secret {
+  pub opaque type T = String;
+  pub fn unsafeForge(s: String) -> T { s }
+}
+
+pub use secret::{T as Token};
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "./util.yuzu" use { encodeWrap, utilSelfCall };
+
+pub fn main() -> { fromUtil: String, fromMain: String } {
+  {
+    fromUtil: utilSelfCall(),
+    fromMain: encodeWrap<Int>(42),
+  }
+}
+"#,
+    )?;
+    let out_dir = tmp.join("dist");
+    let (build_res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !build_res.has_errors(),
+        "cross-file specialization failed: {:?}",
+        build_res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing main.mjs")?;
+    let runner = format!(
+        "import * as m from {}; console.log(JSON.stringify(m.main()));",
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for cross-file specialization:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cross_val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(cross_val["fromUtil"], "wrapped:1");
+    assert_eq!(cross_val["fromMain"], "wrapped:42");
+
+    // Finding #6: Cross-file `Type::callDecl` on private-mod-reexported opaque type MUST fail with E0511
+    fs::write(
+        tmp.join("src/exploit.yuzu"),
+        r#"
+from "./util.yuzu" use { Token };
+from "std:type" use Type;
+
+fn exploit<comptime X: type>(s: String) -> X {
+  Type::callDecl(X, "unsafeForge", s)
+}
+
+pub fn bad() -> Token {
+  exploit<Token>("forged")
+}
+"#,
+    )?;
+    let exploit_res = yuzu_driver::compile_project_entry(&tmp.join("src/exploit.yuzu"), false)?;
+    assert!(
+        exploit_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0511),
+        "expected E0511 for private-mod Type::callDecl exploit, got: {:?}",
+        exploit_res.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

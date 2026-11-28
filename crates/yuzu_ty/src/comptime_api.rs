@@ -191,8 +191,14 @@ pub trait ComptimeEngine {
     /// Insert or update a specialization entry in cache (used for Tie-the-knot & effect fixpoint).
     fn record_specialization(&mut self, key: SpecializeKey, info: SpecializedFnInfo);
 
+    /// Remove a failed/aborted specialization stub from cache so subsequent call sites don't get a poisoned hit.
+    fn remove_specialization(&mut self, key: &SpecializeKey);
+
     /// Query a cached specialization without consuming specialization budget.
     fn get_specialization(&self, key: &SpecializeKey) -> Option<SpecializedFnInfo>;
+
+    /// Charge one fuel step (e.g. for `comptime for` unrolling); returns `false` and emits `E0501` if exhausted.
+    fn consume_fuel_step(&mut self, host: &mut ComptimeHost<'_>, span: Span) -> bool;
 
     /// Resolve `Type::callDecl(T, decl_name, ...)` against `T`'s defining module (`pub` check -> `E0511`).
     fn resolve_type_decl(
@@ -263,8 +269,16 @@ impl ComptimeEngine for NoopComptimeEngine {
         self.cache.insert(key, info);
     }
 
+    fn remove_specialization(&mut self, key: &SpecializeKey) {
+        self.cache.shift_remove(key);
+    }
+
     fn get_specialization(&self, key: &SpecializeKey) -> Option<SpecializedFnInfo> {
         self.cache.get(key).cloned()
+    }
+
+    fn consume_fuel_step(&mut self, _host: &mut ComptimeHost<'_>, _span: Span) -> bool {
+        true
     }
 
     fn resolve_type_decl(

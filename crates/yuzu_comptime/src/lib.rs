@@ -130,8 +130,16 @@ impl ComptimeEngine for DefaultComptimeEngine {
         self.specializations.insert(key, info);
     }
 
+    fn remove_specialization(&mut self, key: &SpecializeKey) {
+        self.specializations.shift_remove(key);
+    }
+
     fn get_specialization(&self, key: &SpecializeKey) -> Option<SpecializedFnInfo> {
         self.specializations.get(key).cloned()
+    }
+
+    fn consume_fuel_step(&mut self, host: &mut ComptimeHost<'_>, span: Span) -> bool {
+        self.step(host, span)
     }
 
     fn resolve_type_decl(
@@ -677,7 +685,12 @@ impl DefaultComptimeEngine {
                 for arm in &arms_clone {
                     let mut bound = fx_index_map();
                     if self.match_pat(host, file, arm.pat, &scrut, &mut bound) {
-                        let prev_locals = env.locals.clone();
+                        // Save ONLY the specific bindings shadowed/introduced by this match arm
+                        // so mutations to outer `let mut` variables inside `arm.body` survive!
+                        let saved: Vec<(LocalId, Option<ComptimeValue>)> = bound
+                            .keys()
+                            .map(|&lid| (lid, env.locals.get(&lid).cloned()))
+                            .collect();
                         for (lid, val) in bound {
                             env.locals.insert(lid, val);
                         }
@@ -685,11 +698,11 @@ impl DefaultComptimeEngine {
                             match self.eval_expr_inner(host, file, g, env, call_span) {
                                 EvalFlow::Value(ComptimeValue::Bool(b)) => b,
                                 EvalFlow::Value(_) => {
-                                    env.locals = prev_locals;
+                                    restore_bound_locals(&mut env.locals, saved);
                                     return EvalFlow::Error;
                                 }
                                 other => {
-                                    env.locals = prev_locals;
+                                    restore_bound_locals(&mut env.locals, saved);
                                     return other;
                                 }
                             }
@@ -698,10 +711,10 @@ impl DefaultComptimeEngine {
                         };
                         if guard_ok {
                             let res = self.eval_expr_inner(host, file, arm.body, env, call_span);
-                            env.locals = prev_locals;
+                            restore_bound_locals(&mut env.locals, saved);
                             return res;
                         }
-                        env.locals = prev_locals;
+                        restore_bound_locals(&mut env.locals, saved);
                     }
                 }
                 host.diagnostics.push(
@@ -1282,9 +1295,29 @@ impl DefaultComptimeEngine {
                 bigint_binop(a, b, |x, y| x * y)
             }
             (BinaryOp::Concat, ComptimeValue::String(a), ComptimeValue::String(b)) => {
+                if a.len().saturating_add(b.len()) > 1_048_576 {
+                    host.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0501,
+                            "comptime `String` exceeded maximum compile-time length (1 MiB)",
+                        )
+                        .with_primary_label(span, "comptime memory limit exceeded"),
+                    );
+                    return EvalFlow::Error;
+                }
                 EvalFlow::Value(ComptimeValue::String(format!("{a}{b}")))
             }
             (BinaryOp::Concat, ComptimeValue::Array(mut a), ComptimeValue::Array(b)) => {
+                if a.len().saturating_add(b.len()) > 65_536 {
+                    host.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0501,
+                            "comptime `Array` exceeded maximum compile-time length (65536 elements)",
+                        )
+                        .with_primary_label(span, "comptime memory limit exceeded"),
+                    );
+                    return EvalFlow::Error;
+                }
                 a.extend(b);
                 EvalFlow::Value(ComptimeValue::Array(a))
             }
@@ -1436,6 +1469,22 @@ impl DefaultComptimeEngine {
     }
 }
 
+fn restore_bound_locals(
+    locals: &mut FxIndexMap<LocalId, ComptimeValue>,
+    saved: Vec<(LocalId, Option<ComptimeValue>)>,
+) {
+    for (lid, prev) in saved {
+        match prev {
+            Some(v) => {
+                locals.insert(lid, v);
+            }
+            None => {
+                locals.shift_remove(&lid);
+            }
+        }
+    }
+}
+
 fn checked_int_result(host: &mut ComptimeHost<'_>, v: i128, span: Span) -> EvalFlow {
     if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&v) {
         host.diagnostics.push(
@@ -1563,7 +1612,9 @@ fn resolve_decl_in_type_module(
     match member {
         Some(m)
             if m.visibility == Visibility::Public
-                && matches!(m.kind, DefKind::Fn | DefKind::ExternFn) =>
+                && matches!(m.kind, DefKind::Fn | DefKind::ExternFn)
+                && (host.transparent_scopes.contains(&owner_scope)
+                    || host.resolved.public_defs.contains(&m.def_id)) =>
         {
             Some(m.def_id)
         }
@@ -1572,7 +1623,7 @@ fn resolve_decl_in_type_module(
                 Diagnostic::error(
                     ErrorCode::E0511,
                     format!(
-                        "declaration `{decl_name}` on target type is private or not a function"
+                        "declaration `{decl_name}` on target type is private or not publicly accessible"
                     ),
                 )
                 .with_primary_label(

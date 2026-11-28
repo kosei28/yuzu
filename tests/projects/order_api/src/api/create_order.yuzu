@@ -63,10 +63,10 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
       }
     };
 
-    Http::json<{ orderId: String }>(201, { orderId: order.id })
+    Http::json(201, { orderId: order.id })
   } catch err {
-    #InvalidJson | #TypeMismatch(_) | #ExpectedString => Http::json<{ error: String }>(400, { error: "malformed_json" }),
-    #InvalidEmail(addr)                               => Http::json<{ error: String, addr: String }>(422, { error: "invalid_email", addr }),
-    #InvalidPayment                                   => Http::json<{ error: String }>(422, { error: "invalid_payment" }),
+    #InvalidJson | #TypeMismatch(_) | #ExpectedString => Http::json(400, { error: "malformed_json" }),
+    #InvalidEmail(addr)                               => Http::json(422, { error: "invalid_email", addr }),
+    #InvalidPayment                                   => Http::json(422, { error: "invalid_payment" }),
   }
 }

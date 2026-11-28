@@ -187,8 +187,8 @@ impl Checker<'_> {
         target_ty: TyId,
         span: Span,
     ) -> Option<SpecializedFnInfo> {
-        let canon = self.unify.canonical_ty(&self.state.tys, target_ty, 16);
-        let key = SpecializeKey::JsonDecodeEntry(self.hir.file, canon);
+        let canon = self.require_exact_canon_ty(target_ty, span)?;
+        let key = SpecializeKey::JsonDecodeEntry(self.output_file, canon);
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -207,7 +207,14 @@ impl Checker<'_> {
             SpecializeReserve::Reserved => {}
         }
 
-        let worker = self.specialize_json_decode_value(target_ty, span)?;
+        if !self.enter_specialization(span) {
+            return None;
+        }
+        let worker = self.specialize_json_decode_value(target_ty, span);
+        let Some(worker) = worker else {
+            self.exit_specialization();
+            return None;
+        };
         let spec_def_id = self.alloc_spec_def_id();
         let fn_name = self
             .interner
@@ -290,6 +297,7 @@ impl Checker<'_> {
             abi,
             in_progress: false,
         };
+        let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -300,8 +308,12 @@ impl Checker<'_> {
             ret_ty: target_ty,
             body,
         });
-        self.comptime.record_specialization(key, info.clone());
-        Some(info)
+        self.comptime
+            .record_specialization(key.clone(), info.clone());
+        self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
+        self.exit_specialization();
+        self.finalize_scc_if_root(span);
+        Some(self.comptime.get_specialization(&key).unwrap_or(info))
     }
 
     fn specialize_json_decode_value(
@@ -310,8 +322,8 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<SpecializedFnInfo> {
         let target_ty = self.unify.normalize(&mut self.state.tys, target_ty);
-        let canon = self.unify.canonical_ty(&self.state.tys, target_ty, 16);
-        let key = SpecializeKey::JsonDecodeValue(self.hir.file, canon);
+        let canon = self.require_exact_canon_ty(target_ty, span)?;
+        let key = SpecializeKey::JsonDecodeValue(self.output_file, canon);
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -330,6 +342,9 @@ impl Checker<'_> {
             SpecializeReserve::Reserved => {}
         }
 
+        if !self.enter_specialization(span) {
+            return None;
+        }
         let json_val_ty = self.state.tys.json_value_ty(self.interner);
         let spec_def_id = self.alloc_spec_def_id();
         let fn_name = self
@@ -359,11 +374,15 @@ impl Checker<'_> {
         let v_sym = self.interner.intern("v");
         let mut acc_effects = EffectRow::pure();
 
-        let mut body = self.build_decode_value_body(target_ty, v_lid, span, &mut acc_effects)?;
+        let Some(body) = self.build_decode_value_body(target_ty, v_lid, span, &mut acc_effects)
+        else {
+            // Evict poisoned stub so subsequent calls don't get a false cache hit!
+            self.comptime.remove_specialization(&key);
+            self.exit_specialization();
+            self.finalize_scc_if_root(span);
+            return None;
+        };
         let abi = acc_effects.abi();
-        if abi != EffectAbi::Pure {
-            self.patch_spec_callee_abi(&mut body, spec_def_id, abi);
-        }
         let final_info = SpecializedFnInfo {
             spec_def_id,
             name: fn_name,
@@ -373,6 +392,7 @@ impl Checker<'_> {
             abi,
             in_progress: false,
         };
+        let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -383,8 +403,12 @@ impl Checker<'_> {
             ret_ty: target_ty,
             body,
         });
-        self.comptime.record_specialization(key, final_info.clone());
-        Some(final_info)
+        self.comptime
+            .record_specialization(key.clone(), final_info.clone());
+        self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
+        self.exit_specialization();
+        self.finalize_scc_if_root(span);
+        Some(self.comptime.get_specialization(&key).unwrap_or(final_info))
     }
 
     fn build_decode_value_body(
@@ -456,6 +480,21 @@ impl Checker<'_> {
                 );
                 return None;
             };
+            if self.state.comptime_fns.contains(&parse_def_id)
+                || self.state.comptime_type_fns.contains_key(&parse_def_id)
+            {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0502,
+                        "`parseJson` must be a runtime `pub fn`, not a `comptime` function",
+                    )
+                    .with_primary_label(
+                        span,
+                        "erased `comptime` function cannot be used as `parseJson`",
+                    ),
+                );
+                return None;
+            }
             let parse_ty = self.instantiate_fn(parse_def_id, None, span);
             let (p_abi, p_effects) = match self.state.tys.get(parse_ty).clone() {
                 TyKind::Fn {
@@ -1285,8 +1324,8 @@ impl Checker<'_> {
         target_ty: TyId,
         span: Span,
     ) -> Option<SpecializedFnInfo> {
-        let canon = self.unify.canonical_ty(&self.state.tys, target_ty, 16);
-        let key = SpecializeKey::JsonEncodeEntry(self.hir.file, canon);
+        let canon = self.require_exact_canon_ty(target_ty, span)?;
+        let key = SpecializeKey::JsonEncodeEntry(self.output_file, canon);
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -1305,7 +1344,13 @@ impl Checker<'_> {
             SpecializeReserve::Reserved => {}
         }
 
-        let worker = self.specialize_json_encode_value(target_ty, span)?;
+        if !self.enter_specialization(span) {
+            return None;
+        }
+        let Some(worker) = self.specialize_json_encode_value(target_ty, span) else {
+            self.exit_specialization();
+            return None;
+        };
         let spec_def_id = self.alloc_spec_def_id();
         let fn_name = self
             .interner
@@ -1329,6 +1374,7 @@ impl Checker<'_> {
             abi: worker.abi,
             in_progress: false,
         };
+        let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -1339,8 +1385,12 @@ impl Checker<'_> {
             ret_ty: self.state.tys.string,
             body,
         });
-        self.comptime.record_specialization(key, info.clone());
-        Some(info)
+        self.comptime
+            .record_specialization(key.clone(), info.clone());
+        self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
+        self.exit_specialization();
+        self.finalize_scc_if_root(span);
+        Some(self.comptime.get_specialization(&key).unwrap_or(info))
     }
 
     fn specialize_json_encode_value(
@@ -1349,8 +1399,8 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<SpecializedFnInfo> {
         let target_ty = self.unify.normalize(&mut self.state.tys, target_ty);
-        let canon = self.unify.canonical_ty(&self.state.tys, target_ty, 16);
-        let key = SpecializeKey::JsonEncodeValue(self.hir.file, canon);
+        let canon = self.require_exact_canon_ty(target_ty, span)?;
+        let key = SpecializeKey::JsonEncodeValue(self.output_file, canon);
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -1369,6 +1419,9 @@ impl Checker<'_> {
             SpecializeReserve::Reserved => {}
         }
 
+        if !self.enter_specialization(span) {
+            return None;
+        }
         let json_val_ty = self.state.tys.json_value_ty(self.interner);
         let spec_def_id = self.alloc_spec_def_id();
         let fn_name = self
@@ -1390,11 +1443,14 @@ impl Checker<'_> {
         let val_sym = self.interner.intern("val");
         let mut acc_effects = EffectRow::pure();
 
-        let mut body = self.build_encode_value_body(target_ty, val_lid, span, &mut acc_effects)?;
+        let Some(body) = self.build_encode_value_body(target_ty, val_lid, span, &mut acc_effects)
+        else {
+            self.comptime.remove_specialization(&key);
+            self.exit_specialization();
+            self.finalize_scc_if_root(span);
+            return None;
+        };
         let abi = acc_effects.abi();
-        if abi != EffectAbi::Pure {
-            self.patch_spec_callee_abi(&mut body, spec_def_id, abi);
-        }
         let final_info = SpecializedFnInfo {
             spec_def_id,
             name: fn_name,
@@ -1404,6 +1460,7 @@ impl Checker<'_> {
             abi,
             in_progress: false,
         };
+        let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -1414,8 +1471,12 @@ impl Checker<'_> {
             ret_ty: json_val_ty,
             body,
         });
-        self.comptime.record_specialization(key, final_info.clone());
-        Some(final_info)
+        self.comptime
+            .record_specialization(key.clone(), final_info.clone());
+        self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
+        self.exit_specialization();
+        self.finalize_scc_if_root(span);
+        Some(self.comptime.get_specialization(&key).unwrap_or(final_info))
     }
 
     fn build_encode_value_body(
@@ -1481,6 +1542,21 @@ impl Checker<'_> {
                 );
                 return None;
             };
+            if self.state.comptime_fns.contains(&to_json_id)
+                || self.state.comptime_type_fns.contains_key(&to_json_id)
+            {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0502,
+                        "`toJson` must be a runtime `pub fn`, not a `comptime` function",
+                    )
+                    .with_primary_label(
+                        span,
+                        "erased `comptime` function cannot be used as `toJson`",
+                    ),
+                );
+                return None;
+            }
             let fn_ty = self.instantiate_fn(to_json_id, None, span);
             let (abi, eff) = match self.state.tys.get(fn_ty).clone() {
                 TyKind::Fn {
@@ -2061,7 +2137,20 @@ impl Checker<'_> {
         id
     }
 
-    fn extract_option_inner(&self, ty: TyId) -> Option<TyId> {
+    fn extract_option_inner(&mut self, mut ty: TyId) -> Option<TyId> {
+        for _ in 0..64 {
+            match self.state.tys.get(ty).clone() {
+                TyKind::Alias { def_id, .. } if def_id == JSON_VALUE_DEF_ID => return None,
+                TyKind::Alias { def_id, args } => {
+                    let info = self.state.tys.alias_defs.get(&def_id).cloned()?;
+                    ty = self
+                        .state
+                        .tys
+                        .substitute(info.target, &info.type_params, &args);
+                }
+                _ => break,
+            }
+        }
         let TyKind::Variant(row) = self.state.tys.get(ty) else {
             return None;
         };
