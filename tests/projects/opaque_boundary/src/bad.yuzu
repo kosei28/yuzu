@@ -1,0 +1,5 @@
+from "#/domain/email.yuzu" use { Email };
+
+pub fn leak() -> Email::T {
+  "not-validated"
+}

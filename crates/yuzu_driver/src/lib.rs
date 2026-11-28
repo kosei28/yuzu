@@ -1,7 +1,8 @@
-//! Compiler orchestration facade (`CompilerDb`), file I/O boundary, and build outputs.
+//! Compiler orchestration facade (`CompilerDb`), `yuzu.json` manifest loading, multi-file
+//! import DAG resolution, file I/O boundary, and build outputs.
 //!
 //! # Preconditions
-//! - Orchestrates syntax -> HIR -> resolve -> typecheck -> JS codegen cleanly without cycles.
+//! - Orchestrates syntax -> HIR -> DAG -> resolve -> typecheck -> analysis -> JS codegen cleanly.
 //! - Encapsulates filesystem I/O for builds while exposing pure in-memory compilation for tests.
 //!
 //! # Postconditions
@@ -10,17 +11,25 @@
 
 #![forbid(unsafe_code)]
 
+pub mod manifest;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
-use yuzu_base::{FileId, Interner, SourceFile};
-use yuzu_diagnostics::{Diagnostic, DiagnosticSink};
-use yuzu_hir::lower_file;
-use yuzu_js::{EmitOutput, emit_module};
-use yuzu_resolve::resolve_module;
+use yuzu_analysis::{analyze_module, analyze_project};
+use yuzu_base::{FileId, FxIndexMap, Interner, SourceFile, Span, fx_index_map};
+use yuzu_diagnostics::{Diagnostic, DiagnosticSink, ErrorCode, Severity};
+use yuzu_hir::{ItemKind, ModuleHir, Visibility, lower_file};
+use yuzu_js::{EmitContext, EmitOutput, ExternalDefAccess, emit_module, emit_module_with_context};
+use yuzu_resolve::{
+    DefId, DefKind, ImportEdge, ResolvedProject, ScopeOwner, SpecifierKind, classify_specifier,
+    resolve_module, resolve_project, topo_sort_files,
+};
 use yuzu_syntax::parse;
-use yuzu_ty::check_module;
+use yuzu_ty::{check_module, check_project};
+
+pub use manifest::{LoadedManifest, Manifest, find_manifest_path, load_manifest};
 
 /// Driver-level I/O or configuration error.
 #[derive(Debug, Error)]
@@ -46,7 +55,26 @@ impl CompileResult {
     pub fn has_errors(&self) -> bool {
         self.diagnostics
             .iter()
-            .any(|d| d.severity == yuzu_diagnostics::Severity::Error)
+            .any(|d| d.severity == Severity::Error)
+    }
+}
+
+/// Result of checking or building a (potentially multi-file) Yuzu compilation graph.
+#[derive(Clone, Debug)]
+pub struct ProjectCompileResult {
+    pub files: Vec<SourceFile>,
+    pub entry_file: FileId,
+    pub diagnostics: Vec<Diagnostic>,
+    /// Emitted JS keyed by `FileId`, paired with relative `.mjs` path under `out_dir`.
+    pub emitted: FxIndexMap<FileId, (PathBuf, EmitOutput)>,
+}
+
+impl ProjectCompileResult {
+    #[must_use]
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
     }
 }
 
@@ -68,11 +96,14 @@ pub fn compile_source(
     let lowered = lower_file(file_id, &parsed.syntax(), &mut interner);
     sink.extend(lowered.diagnostics);
 
-    let resolved = resolve_module(&lowered.hir, &interner);
+    let resolved = resolve_module(&lowered.hir, &mut interner);
     sink.extend(resolved.diagnostics.iter().cloned());
 
     let checked = check_module(&lowered.hir, &resolved, &mut interner);
     sink.extend(checked.diagnostics);
+
+    let analysis_diags = analyze_module(&checked.tir, &checked.tys, &interner);
+    sink.extend(analysis_diags);
 
     sink.sort_deterministic();
 
@@ -89,51 +120,229 @@ pub fn compile_source(
     }
 }
 
-/// Build a `.yuzu` file on disk into `out_dir`, returning the path to the generated `.mjs`.
+/// Check or compile an entry `.yuzu` file on disk along with all transitively imported `.yuzu`
+/// files (`./*.yuzu`, `../*.yuzu`, `#/*.yuzu`) and optional nearest `yuzu.json`.
+pub fn compile_project_entry(
+    entry_path: &Path,
+    emit_js: bool,
+) -> Result<ProjectCompileResult, DriverError> {
+    let canonical_entry = canonicalize_best_effort(entry_path);
+    let mut sink = DiagnosticSink::new();
+
+    // Locate and validate nearest `yuzu.json` if present
+    let loaded_manifest = if let Some(mpath) = find_manifest_path(&canonical_entry) {
+        match load_manifest(&mpath) {
+            Ok(m) => Some(m),
+            Err(diag) => {
+                sink.push(diag);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let src_root = loaded_manifest
+        .as_ref()
+        .map(LoadedManifest::src_dir)
+        .map(|p| canonicalize_best_effort(&p));
+
+    let mut interner = Interner::new();
+    let mut path_to_id: FxIndexMap<PathBuf, FileId> = fx_index_map();
+    let mut id_to_path: FxIndexMap<FileId, PathBuf> = fx_index_map();
+    let mut files: Vec<SourceFile> = Vec::new();
+    let mut hirs: FxIndexMap<FileId, ModuleHir> = fx_index_map();
+    let mut import_map: FxIndexMap<(FileId, String), FileId> = fx_index_map();
+    let mut edges: Vec<ImportEdge> = Vec::new();
+    let mut file_names: FxIndexMap<FileId, String> = fx_index_map();
+
+    // Load entry file
+    let entry_id = load_yuzu_file(
+        &canonical_entry,
+        &mut path_to_id,
+        &mut id_to_path,
+        &mut files,
+        &mut hirs,
+        &mut file_names,
+        &mut interner,
+        &mut sink,
+    )?;
+
+    // BFS transitive file discovery
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(entry_id);
+
+    while let Some(cur_id) = queue.pop_front() {
+        let cur_path = id_to_path[&cur_id].clone();
+        let cur_dir = cur_path
+            .parent()
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
+        let raw_imports = collect_file_imports(&hirs[&cur_id]);
+        for (spec, span) in raw_imports {
+            let target_path = match classify_specifier(&spec) {
+                SpecifierKind::Relative(rel) => normalize_path(&cur_dir.join(rel)),
+                SpecifierKind::Rooted(rest) => {
+                    if let Some(root) = &src_root {
+                        normalize_path(&root.join(rest))
+                    } else {
+                        sink.push(
+                            Diagnostic::error(
+                                ErrorCode::E0002,
+                                format!("cannot resolve `#/{rest}` without a `yuzu.json` manifest"),
+                            )
+                            .with_primary_label(span, "`#/` import requires `yuzu.json`"),
+                        );
+                        continue;
+                    }
+                }
+                SpecifierKind::Std(_) | SpecifierKind::Npm(_) | SpecifierKind::Invalid => {
+                    // Validated by `yuzu_resolve` with exact E0204 / E0205 / E0003 diagnostics
+                    continue;
+                }
+            };
+
+            let canonical_target = canonicalize_best_effort(&target_path);
+            let target_id = if let Some(&existing) = path_to_id.get(&canonical_target) {
+                existing
+            } else if canonical_target.is_file() {
+                let tid = load_yuzu_file(
+                    &canonical_target,
+                    &mut path_to_id,
+                    &mut id_to_path,
+                    &mut files,
+                    &mut hirs,
+                    &mut file_names,
+                    &mut interner,
+                    &mut sink,
+                )?;
+                queue.push_back(tid);
+                tid
+            } else {
+                sink.push(
+                    Diagnostic::error(
+                        ErrorCode::E0001,
+                        format!(
+                            "imported module file `{spec}` not found at `{}`",
+                            canonical_target.display()
+                        ),
+                    )
+                    .with_primary_label(span, "file not found"),
+                );
+                continue;
+            };
+
+            import_map.insert((cur_id, spec), target_id);
+            edges.push(ImportEdge {
+                from: cur_id,
+                to: target_id,
+                span,
+            });
+        }
+    }
+
+    let all_ids: Vec<FileId> = files.iter().map(SourceFile::id).collect();
+    let (order, dag_diags) = topo_sort_files(&all_ids, &edges, &file_names);
+    sink.extend(dag_diags);
+
+    let hir_refs: FxIndexMap<FileId, &ModuleHir> = hirs.iter().map(|(&id, h)| (id, h)).collect();
+    let resolved = resolve_project(&hir_refs, &order, &import_map, &mut interner);
+    sink.extend(resolved.diagnostics.iter().cloned());
+
+    let checked = check_project(&hir_refs, &resolved, &mut interner);
+    sink.extend(checked.diagnostics.iter().cloned());
+
+    let analysis_diags = analyze_project(&checked, &interner);
+    sink.extend(analysis_diags);
+
+    sink.sort_deterministic();
+
+    let mut emitted = fx_index_map();
+    if emit_js && !sink.has_errors() {
+        let base_dir = compute_common_base_dir(&id_to_path, src_root.as_deref());
+        let mut out_rel_paths: FxIndexMap<FileId, PathBuf> = fx_index_map();
+        for (&fid, path) in &id_to_path {
+            let rel = path
+                .strip_prefix(&base_dir)
+                .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()));
+            let mut mjs_rel = rel.to_path_buf();
+            mjs_rel.set_extension("mjs");
+            out_rel_paths.insert(fid, mjs_rel);
+        }
+
+        let export_table = build_export_access_table(&resolved, &interner);
+        for &fid in &order {
+            let Some(tir_mod) = checked.modules.get(&fid) else {
+                continue;
+            };
+            let cur_rel = &out_rel_paths[&fid];
+            let ctx = build_emit_context(fid, cur_rel, &out_rel_paths, &export_table);
+            let out = emit_module_with_context(tir_mod, &interner, &ctx);
+            emitted.insert(fid, (cur_rel.clone(), out));
+        }
+    }
+
+    Ok(ProjectCompileResult {
+        files,
+        entry_file: entry_id,
+        diagnostics: sink.into_vec(),
+        emitted,
+    })
+}
+
+/// Build a `.yuzu` file (and all transitive local `.yuzu` dependencies) into `out_dir`,
+/// returning the path to the generated entry `.mjs`.
 pub fn build_file(
     input_path: &Path,
     out_dir: &Path,
-) -> Result<(CompileResult, Option<PathBuf>), DriverError> {
-    let source = fs::read_to_string(input_path).map_err(|source| DriverError::Io {
-        path: input_path.to_path_buf(),
-        source,
-    })?;
-    let display_name = input_path.display().to_string();
-    let result = compile_source(display_name, source, true);
-
-    let Some(emitted) = &result.emitted else {
+) -> Result<(ProjectCompileResult, Option<PathBuf>), DriverError> {
+    let result = compile_project_entry(input_path, true)?;
+    if result.has_errors() || result.emitted.is_empty() {
         return Ok((result, None));
-    };
+    }
 
     fs::create_dir_all(out_dir).map_err(|source| DriverError::Io {
         path: out_dir.to_path_buf(),
         source,
     })?;
 
-    let stem = input_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("module");
-    let out_file = out_dir.join(format!("{stem}.mjs"));
-    fs::write(&out_file, &emitted.code).map_err(|source| DriverError::Io {
-        path: out_file.clone(),
-        source,
-    })?;
+    let mut any_runtime = false;
+    let mut any_core = false;
+    let mut entry_mjs = None;
 
-    if emitted.needs_runtime || emitted.needs_core {
+    for (&fid, (rel_path, out)) in &result.emitted {
+        let full_out = out_dir.join(rel_path);
+        if let Some(parent) = full_out.parent() {
+            fs::create_dir_all(parent).map_err(|source| DriverError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(&full_out, &out.code).map_err(|source| DriverError::Io {
+            path: full_out.clone(),
+            source,
+        })?;
+        any_runtime |= out.needs_runtime;
+        any_core |= out.needs_core;
+        if fid == result.entry_file {
+            entry_mjs = Some(full_out);
+        }
+    }
+
+    if any_runtime || any_core {
         let std_dir = out_dir.join("_std");
         fs::create_dir_all(&std_dir).map_err(|source| DriverError::Io {
             path: std_dir.clone(),
             source,
         })?;
-        if emitted.needs_runtime {
+        if any_runtime {
             let rt_path = std_dir.join("runtime.mjs");
             fs::write(&rt_path, yuzu_std::RUNTIME_MJS).map_err(|source| DriverError::Io {
                 path: rt_path,
                 source,
             })?;
         }
-        if emitted.needs_core {
+        if any_core {
             let core_path = std_dir.join("core.mjs");
             fs::write(&core_path, yuzu_std::CORE_MJS).map_err(|source| DriverError::Io {
                 path: core_path,
@@ -142,5 +351,264 @@ pub fn build_file(
         }
     }
 
-    Ok((result, Some(out_file)))
+    Ok((result, entry_mjs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_yuzu_file(
+    path: &Path,
+    path_to_id: &mut FxIndexMap<PathBuf, FileId>,
+    id_to_path: &mut FxIndexMap<FileId, PathBuf>,
+    files: &mut Vec<SourceFile>,
+    hirs: &mut FxIndexMap<FileId, ModuleHir>,
+    file_names: &mut FxIndexMap<FileId, String>,
+    interner: &mut Interner,
+    sink: &mut DiagnosticSink,
+) -> Result<FileId, DriverError> {
+    let source = fs::read_to_string(path).map_err(|source| DriverError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let id = FileId::new(u32::try_from(files.len()).unwrap_or(u32::MAX));
+    let display_name = path.display().to_string();
+    let sf = SourceFile::new(id, display_name.clone(), source);
+
+    let parsed = parse(id, sf.text());
+    sink.extend(parsed.diagnostics().iter().cloned());
+
+    let lowered = lower_file(id, &parsed.syntax(), interner);
+    sink.extend(lowered.diagnostics);
+
+    path_to_id.insert(path.to_path_buf(), id);
+    id_to_path.insert(id, path.to_path_buf());
+    file_names.insert(id, display_name);
+    files.push(sf);
+    hirs.insert(id, lowered.hir);
+    Ok(id)
+}
+
+fn collect_file_imports(hir: &ModuleHir) -> Vec<(String, Span)> {
+    let mut out = Vec::new();
+    collect_imports_in_items(hir, &hir.root_items, &mut out);
+    out
+}
+
+fn collect_imports_in_items(
+    hir: &ModuleHir,
+    items: &[yuzu_hir::ItemId],
+    out: &mut Vec<(String, Span)>,
+) {
+    for &item_id in items {
+        match &hir.items[item_id].kind {
+            ItemKind::Mod(m) => collect_imports_in_items(hir, &m.items, out),
+            ItemKind::Use(u) => {
+                if let Some(spec) = &u.from {
+                    let span = u.from_range.map_or_else(
+                        || hir.source_map.item_span(item_id),
+                        |r| Span::new(hir.file, r),
+                    );
+                    out.push((spec.clone(), span));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_export_access_table(
+    resolved: &ResolvedProject,
+    interner: &Interner,
+) -> FxIndexMap<DefId, (FileId, String, Vec<String>)> {
+    let mut table = fx_index_map();
+    for &file_id in &resolved.order {
+        let Some(root_members) = resolved.mod_members.get(&ScopeOwner::File(file_id)) else {
+            continue;
+        };
+        for (&sym, member) in root_members {
+            if member.visibility != Visibility::Public {
+                continue;
+            }
+            let root_name = interner.resolve(sym).to_owned();
+            // Only record items that actually live in `file_id` (or are directly re-exported)
+            table
+                .entry(member.def_id)
+                .or_insert_with(|| (file_id, root_name.clone(), Vec::new()));
+            if member.kind == DefKind::Mod {
+                collect_nested_exports(
+                    resolved,
+                    interner,
+                    file_id,
+                    &root_name,
+                    member.def_id,
+                    &mut Vec::new(),
+                    &mut table,
+                );
+            }
+        }
+    }
+    table
+}
+
+fn collect_nested_exports(
+    resolved: &ResolvedProject,
+    interner: &Interner,
+    file_id: FileId,
+    root_name: &str,
+    mod_def: DefId,
+    chain: &mut Vec<String>,
+    table: &mut FxIndexMap<DefId, (FileId, String, Vec<String>)>,
+) {
+    let Some(members) = resolved.mod_members.get(&ScopeOwner::InlineMod(mod_def)) else {
+        return;
+    };
+    for (&sym, member) in members {
+        if member.visibility != Visibility::Public {
+            continue;
+        }
+        let seg = interner.resolve(sym).to_owned();
+        chain.push(seg);
+        table
+            .entry(member.def_id)
+            .or_insert_with(|| (file_id, root_name.to_owned(), chain.clone()));
+        if member.kind == DefKind::Mod {
+            collect_nested_exports(
+                resolved,
+                interner,
+                file_id,
+                root_name,
+                member.def_id,
+                chain,
+                table,
+            );
+        }
+        chain.pop();
+    }
+}
+
+fn build_emit_context(
+    cur_file: FileId,
+    cur_rel: &Path,
+    out_rel_paths: &FxIndexMap<FileId, PathBuf>,
+    export_table: &FxIndexMap<DefId, (FileId, String, Vec<String>)>,
+) -> EmitContext {
+    let depth = cur_rel.parent().map_or(0, |p| {
+        p.components()
+            .filter(|c| matches!(c, Component::Normal(_)))
+            .count()
+    });
+    let std_import_prefix = if depth == 0 {
+        "./_std/".to_owned()
+    } else {
+        format!("{}_std/", "../".repeat(depth))
+    };
+
+    let mut file_import_paths = fx_index_map();
+    for (&fid, target_rel) in out_rel_paths {
+        if fid != cur_file {
+            file_import_paths.insert(fid, relative_posix_path(cur_rel, target_rel));
+        }
+    }
+
+    let mut external_defs = fx_index_map();
+    for (&def_id, (owner_file, root_export, member_chain)) in export_table {
+        if *owner_file != cur_file
+            && let Some(import_from) = file_import_paths.get(owner_file)
+        {
+            external_defs.insert(
+                def_id,
+                ExternalDefAccess {
+                    import_from: import_from.clone(),
+                    root_export: root_export.clone(),
+                    member_chain: member_chain.clone(),
+                },
+            );
+        }
+    }
+
+    EmitContext {
+        std_import_prefix,
+        external_defs,
+        file_import_paths,
+    }
+}
+
+fn relative_posix_path(from_file: &Path, to_file: &Path) -> String {
+    let from_dir = from_file.parent().unwrap_or_else(|| Path::new(""));
+    let from_parts: Vec<&std::ffi::OsStr> = from_dir
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let to_parts: Vec<&std::ffi::OsStr> = to_file
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let mut segs = Vec::new();
+    for _ in common..from_parts.len() {
+        segs.push("..".to_owned());
+    }
+    for part in &to_parts[common..] {
+        segs.push(part.to_string_lossy().into_owned());
+    }
+    let joined = segs.join("/");
+    if joined.starts_with("../") {
+        joined
+    } else {
+        format!("./{joined}")
+    }
+}
+
+fn compute_common_base_dir(
+    id_to_path: &FxIndexMap<FileId, PathBuf>,
+    src_root: Option<&Path>,
+) -> PathBuf {
+    if let Some(root) = src_root
+        && id_to_path.values().all(|p| p.starts_with(root))
+    {
+        return root.to_path_buf();
+    }
+    let mut dirs = id_to_path
+        .values()
+        .map(|p| p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
+    let Some(mut common) = dirs.next() else {
+        return PathBuf::from(".");
+    };
+    for d in dirs {
+        while !d.starts_with(&common) {
+            if !common.pop() {
+                break;
+            }
+        }
+    }
+    common
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }

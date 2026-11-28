@@ -7,9 +7,18 @@ pub struct JsModule {
     pub stmts: Vec<JsStmt>,
 }
 
+/// Kind of ES Module import declaration.
+#[derive(Clone, Debug)]
+pub enum JsImportKind {
+    /// `import { orig as local, ... } from "...";`
+    Named(Vec<(String, String)>),
+    /// `import * as alias from "...";`
+    Namespace(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct JsImport {
-    pub specifiers: Vec<String>,
+    pub kind: JsImportKind,
     pub from: String,
 }
 
@@ -37,6 +46,12 @@ pub enum JsStmt {
         then_body: Vec<JsStmt>,
         else_body: Option<Vec<JsStmt>>,
     },
+    Switch {
+        discr: JsExpr,
+        /// `None` = `default:`, `Some(expr)` = `case <expr>:`
+        cases: Vec<(Option<JsExpr>, Vec<JsStmt>)>,
+    },
+    Block(Vec<JsStmt>),
     While {
         cond: JsExpr,
         body: Vec<JsStmt>,
@@ -76,6 +91,10 @@ pub enum JsExpr {
     Member {
         object: Box<JsExpr>,
         property: String,
+    },
+    Index {
+        object: Box<JsExpr>,
+        index: Box<JsExpr>,
     },
     Call {
         callee: Box<JsExpr>,

@@ -1,0 +1,760 @@
+//! Luc Maranget pattern-matrix usefulness algorithm for Yuzu `match` exhaustiveness (`E0410`)
+//! and unreachable arm detection (`W0410`).
+
+use yuzu_base::{FxIndexSet, Interner, Span, Symbol, fx_index_set};
+use yuzu_diagnostics::{Diagnostic, ErrorCode};
+use yuzu_hir::Literal;
+use yuzu_ty::{
+    RowTail, ScopeOwner, TirExpr, TirExprKind, TirItem, TirMatchArm, TirModule, TirPat, TirProject,
+    TirStmt, TyId, TyInterner, TyKind,
+};
+
+/// Run exhaustiveness and unreachable-arm analysis across all modules in a [`TirProject`].
+#[must_use]
+pub fn analyze_project(project: &TirProject, interner: &Interner) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut tys = project.tys.clone();
+    for &file_id in &project.order {
+        if let Some(module) = project.modules.get(&file_id) {
+            analyze_module_with_tys(module, &mut tys, interner, &mut diagnostics);
+        }
+    }
+    diagnostics
+}
+
+/// Run exhaustiveness and unreachable-arm analysis on a single [`TirModule`].
+#[must_use]
+pub fn analyze_module(
+    module: &TirModule,
+    tys: &TyInterner,
+    interner: &Interner,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    let mut tys_clone = tys.clone();
+    analyze_module_with_tys(module, &mut tys_clone, interner, &mut diagnostics);
+    diagnostics
+}
+
+fn analyze_module_with_tys(
+    module: &TirModule,
+    tys: &mut TyInterner,
+    interner: &Interner,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut scopes = fx_index_set();
+    scopes.insert(ScopeOwner::File(module.file));
+    let mut analyzer = Analyzer {
+        tys,
+        interner,
+        transparent_scopes: scopes,
+        diagnostics,
+    };
+    analyzer.walk_items(&module.items);
+}
+
+struct Analyzer<'a> {
+    tys: &'a mut TyInterner,
+    interner: &'a Interner,
+    transparent_scopes: FxIndexSet<ScopeOwner>,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl Analyzer<'_> {
+    fn walk_items(&mut self, items: &[TirItem]) {
+        for item in items {
+            match item {
+                TirItem::Mod(m) => {
+                    self.transparent_scopes
+                        .insert(ScopeOwner::InlineMod(m.def_id));
+                    self.walk_items(&m.items);
+                    self.transparent_scopes
+                        .shift_remove(&ScopeOwner::InlineMod(m.def_id));
+                }
+                TirItem::Const(c) => self.walk_expr(&c.value),
+                TirItem::Fn(f) => self.walk_expr(&f.body),
+            }
+        }
+    }
+
+    fn walk_expr(&mut self, expr: &TirExpr) {
+        match &expr.kind {
+            TirExprKind::Variant { payload, .. } => {
+                if let Some(p) = payload {
+                    self.walk_expr(p);
+                }
+            }
+            TirExprKind::Record { spread, fields } => {
+                if let Some(s) = spread {
+                    self.walk_expr(s);
+                }
+                for (_, v) in fields {
+                    self.walk_expr(v);
+                }
+            }
+            TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => {
+                for x in xs {
+                    self.walk_expr(x);
+                }
+            }
+            TirExprKind::Unary { expr: inner, .. } => self.walk_expr(inner),
+            TirExprKind::Binary { lhs, rhs, .. } => {
+                self.walk_expr(lhs);
+                self.walk_expr(rhs);
+            }
+            TirExprKind::Field { base, .. } => self.walk_expr(base),
+            TirExprKind::Call { callee, args } => {
+                self.walk_expr(callee);
+                for a in args {
+                    self.walk_expr(a);
+                }
+            }
+            TirExprKind::Block { stmts, tail } => {
+                for s in stmts {
+                    self.walk_stmt(s);
+                }
+                if let Some(t) = tail {
+                    self.walk_expr(t);
+                }
+            }
+            TirExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.walk_expr(cond);
+                self.walk_expr(then_branch);
+                if let Some(e) = else_branch {
+                    self.walk_expr(e);
+                }
+            }
+            TirExprKind::Match {
+                scrutinee,
+                scrutinee_ty,
+                arms,
+            } => {
+                self.walk_expr(scrutinee);
+                self.check_match(*scrutinee_ty, arms, expr.span);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.walk_expr(g);
+                    }
+                    self.walk_expr(&arm.body);
+                }
+            }
+            TirExprKind::Closure { body, .. } => self.walk_expr(body),
+            TirExprKind::Literal(_)
+            | TirExprKind::Local(_)
+            | TirExprKind::DefRef(_)
+            | TirExprKind::StdBuiltin(_)
+            | TirExprKind::Error => {}
+        }
+    }
+
+    fn walk_stmt(&mut self, stmt: &TirStmt) {
+        match stmt {
+            TirStmt::Let { value, .. } | TirStmt::Assign { value, .. } | TirStmt::Expr(value) => {
+                self.walk_expr(value);
+            }
+            TirStmt::For { iter, body, .. } => {
+                self.walk_expr(iter);
+                self.walk_expr(body);
+            }
+            TirStmt::While { cond, body } => {
+                self.walk_expr(cond);
+                self.walk_expr(body);
+            }
+            TirStmt::Return(e) => {
+                if let Some(expr) = e {
+                    self.walk_expr(expr);
+                }
+            }
+            TirStmt::Break | TirStmt::Continue => {}
+        }
+    }
+
+    fn check_match(&mut self, scrutinee_ty: TyId, arms: &[TirMatchArm], span: Span) {
+        let head = self.tys.expand_head(scrutinee_ty, &self.transparent_scopes);
+        if matches!(self.tys.get(head), TyKind::Error) {
+            return;
+        }
+
+        let mut covered_matrix: Vec<Vec<Pat>> = Vec::new();
+        let col_tys = vec![scrutinee_ty];
+
+        for arm in arms {
+            let pat = lower_tir_pat(&arm.pat);
+            let row = vec![pat.clone()];
+
+            // Check usefulness against all prior UNGUARDED rows
+            if !self.is_useful(&covered_matrix, &row, &col_tys) {
+                self.diagnostics.push(
+                    Diagnostic::warning(ErrorCode::W0410, "unreachable match arm")
+                        .with_primary_label(arm.span, "this arm will never be reached"),
+                );
+            }
+
+            // Only unguarded arms guarantee coverage for subsequent arms and exhaustiveness
+            if arm.guard.is_none() {
+                for expanded in expand_or_pat(&pat) {
+                    covered_matrix.push(vec![expanded]);
+                }
+            }
+        }
+
+        // Check overall exhaustiveness by searching for a witness matching `_` not in `covered_matrix`
+        if let Some(witnesses) = self.find_witness(&covered_matrix, &[Pat::Wild], &col_tys) {
+            let missing = witnesses
+                .first()
+                .map(|w| w.display(self.interner))
+                .unwrap_or_else(|| "_".to_owned());
+            self.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0410,
+                    format!("non-exhaustive match expression: missing pattern `{missing}`"),
+                )
+                .with_primary_label(span, format!("pattern `{missing}` not covered")),
+            );
+        }
+    }
+
+    fn is_useful(&mut self, matrix: &[Vec<Pat>], row: &[Pat], col_tys: &[TyId]) -> bool {
+        self.find_witness(matrix, row, col_tys).is_some()
+    }
+
+    /// Maranget usefulness with concrete witness construction.
+    /// Returns `Some(witness_row)` if `row` matches at least one value not matched by `matrix`.
+    fn find_witness(
+        &mut self,
+        matrix: &[Vec<Pat>],
+        row: &[Pat],
+        col_tys: &[TyId],
+    ) -> Option<Vec<Witness>> {
+        if row.is_empty() {
+            return if matrix.is_empty() {
+                Some(Vec::new())
+            } else {
+                None
+            };
+        }
+
+        // Expand OR pattern in the query row
+        if let Pat::Or(alts) = &row[0] {
+            for alt in alts {
+                let mut sub_row = row.to_vec();
+                sub_row[0] = alt.clone();
+                if let Some(w) = self.find_witness(matrix, &sub_row, col_tys) {
+                    return Some(w);
+                }
+            }
+            return None;
+        }
+
+        let col_ty = self.tys.expand_head(col_tys[0], &self.transparent_scopes);
+        let rest_tys = &col_tys[1..];
+
+        match self.tys.get(col_ty).clone() {
+            TyKind::Never => {
+                // Uninhabited type has 0 values -> no witness exists (trivially exhaustive!)
+                None
+            }
+            TyKind::Error => None,
+            TyKind::Unit => {
+                let spec_m = specialize_unit(matrix);
+                let spec_r = specialize_row_unit(row)?;
+                let mut w = self.find_witness(&spec_m, &spec_r, rest_tys)?;
+                w.insert(0, Witness::Unit);
+                Some(w)
+            }
+            TyKind::Bool => match &row[0] {
+                Pat::Bool(b) => {
+                    let spec_m = specialize_bool(matrix, *b);
+                    let spec_r = &row[1..];
+                    let mut w = self.find_witness(&spec_m, spec_r, rest_tys)?;
+                    w.insert(0, Witness::Bool(*b));
+                    Some(w)
+                }
+                Pat::Wild => {
+                    for b in [true, false] {
+                        let spec_m = specialize_bool(matrix, b);
+                        if let Some(mut w) = self.find_witness(&spec_m, &row[1..], rest_tys) {
+                            w.insert(0, Witness::Bool(b));
+                            return Some(w);
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            },
+            TyKind::Tuple(elem_tys) => {
+                let arity = elem_tys.len();
+                let mut new_tys = elem_tys;
+                new_tys.extend_from_slice(rest_tys);
+                let spec_m = specialize_tuple(matrix, arity);
+                let spec_r = specialize_row_tuple(row, arity)?;
+                let mut w = self.find_witness(&spec_m, &spec_r, &new_tys)?;
+                let tuple_w: Vec<Witness> = w.drain(0..arity).collect();
+                w.insert(0, Witness::Tuple(tuple_w));
+                Some(w)
+            }
+            TyKind::Record(rec_row) => {
+                // Collect ordered field keys mentioned in matrix or query row
+                let mut field_keys = fx_index_set();
+                collect_record_fields_in_col(matrix, &mut field_keys);
+                if let Pat::Record(fs) = &row[0] {
+                    for (k, _) in fs {
+                        field_keys.insert(*k);
+                    }
+                }
+                let keys: Vec<Symbol> = field_keys.into_iter().collect();
+                let mut new_tys: Vec<TyId> = keys
+                    .iter()
+                    .map(|k| rec_row.fields.get(k).copied().unwrap_or(self.tys.error))
+                    .collect();
+                new_tys.extend_from_slice(rest_tys);
+
+                let spec_m = specialize_record(matrix, &keys);
+                let spec_r = specialize_row_record(row, &keys)?;
+                let mut w = self.find_witness(&spec_m, &spec_r, &new_tys)?;
+                let field_ws: Vec<(Symbol, Witness)> =
+                    keys.iter().copied().zip(w.drain(0..keys.len())).collect();
+                w.insert(0, Witness::Record(field_ws));
+                Some(w)
+            }
+            TyKind::Variant(vrow) => {
+                match &row[0] {
+                    Pat::Variant { tag, payload } => {
+                        let case_pty = vrow.cases.get(tag).copied().flatten();
+                        let mut new_tys = Vec::new();
+                        if let Some(pty) = case_pty {
+                            new_tys.push(pty);
+                        }
+                        new_tys.extend_from_slice(rest_tys);
+
+                        let spec_m = specialize_variant(matrix, *tag, case_pty.is_some());
+                        let mut spec_r = Vec::new();
+                        if case_pty.is_some() {
+                            spec_r.push(payload.as_deref().cloned().unwrap_or(Pat::Wild));
+                        }
+                        spec_r.extend_from_slice(&row[1..]);
+                        let mut w = self.find_witness(&spec_m, &spec_r, &new_tys)?;
+                        let pw = if case_pty.is_some() {
+                            Some(Box::new(w.remove(0)))
+                        } else {
+                            None
+                        };
+                        w.insert(
+                            0,
+                            Witness::Variant {
+                                tag: *tag,
+                                payload: pw,
+                            },
+                        );
+                        Some(w)
+                    }
+                    Pat::Wild => {
+                        // Test every known case in the variant row
+                        for (&tag, &case_pty) in &vrow.cases {
+                            let mut new_tys = Vec::new();
+                            if let Some(pty) = case_pty {
+                                new_tys.push(pty);
+                            }
+                            new_tys.extend_from_slice(rest_tys);
+
+                            let spec_m = specialize_variant(matrix, tag, case_pty.is_some());
+                            let mut spec_r = Vec::new();
+                            if case_pty.is_some() {
+                                spec_r.push(Pat::Wild);
+                            }
+                            spec_r.extend_from_slice(&row[1..]);
+                            if let Some(mut w) = self.find_witness(&spec_m, &spec_r, &new_tys) {
+                                let pw = if case_pty.is_some() {
+                                    Some(Box::new(w.remove(0)))
+                                } else {
+                                    None
+                                };
+                                w.insert(0, Witness::Variant { tag, payload: pw });
+                                return Some(w);
+                            }
+                        }
+
+                        // If the variant row is open (`..Rest` / `..?r`), unseen tags remain possible!
+                        if vrow.tail != RowTail::Closed {
+                            let def_m = default_matrix(matrix);
+                            if let Some(mut w) = self.find_witness(&def_m, &row[1..], rest_tys) {
+                                w.insert(0, Witness::OpenTail);
+                                return Some(w);
+                            }
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            // Infinite / opaque domains (Int, Float, BigInt, String, Opaque outside defining mod, etc.)
+            _ => match &row[0] {
+                Pat::Lit(lit) => {
+                    let spec_m = specialize_lit(matrix, lit);
+                    let mut w = self.find_witness(&spec_m, &row[1..], rest_tys)?;
+                    w.insert(0, Witness::Lit(lit.clone()));
+                    Some(w)
+                }
+                Pat::Wild => {
+                    // Since the domain is infinite, there always exists some uncovered value not
+                    // explicitly named in column 0 -> check default matrix!
+                    let def_m = default_matrix(matrix);
+                    let mut w = self.find_witness(&def_m, &row[1..], rest_tys)?;
+                    w.insert(0, Witness::Wild);
+                    Some(w)
+                }
+                _ => {
+                    let def_m = default_matrix(matrix);
+                    let mut w = self.find_witness(&def_m, &row[1..], rest_tys)?;
+                    w.insert(0, Witness::Wild);
+                    Some(w)
+                }
+            },
+        }
+    }
+}
+
+/// Simplified pattern representation for Maranget matrix operations.
+#[derive(Clone, Debug)]
+enum Pat {
+    Wild,
+    Unit,
+    Bool(bool),
+    Lit(LitKey),
+    Variant {
+        tag: Symbol,
+        payload: Option<Box<Pat>>,
+    },
+    Tuple(Vec<Pat>),
+    Record(Vec<(Symbol, Pat)>),
+    Or(Vec<Pat>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LitKey {
+    Int(i64),
+    FloatBits(u64),
+    BigInt(String),
+    String(String),
+}
+
+fn lower_tir_pat(pat: &TirPat) -> Pat {
+    match pat {
+        TirPat::Wildcard | TirPat::Ident(_, _) => Pat::Wild,
+        TirPat::Literal(lit) => match lit {
+            Literal::Unit => Pat::Unit,
+            Literal::Bool(b) => Pat::Bool(*b),
+            Literal::Int(n) => Pat::Lit(LitKey::Int(*n)),
+            Literal::Float(f) => Pat::Lit(LitKey::FloatBits(f.to_bits())),
+            Literal::BigInt(s) => Pat::Lit(LitKey::BigInt(s.clone())),
+            Literal::String(s) => Pat::Lit(LitKey::String(s.clone())),
+        },
+        TirPat::Variant { tag, payload } => Pat::Variant {
+            tag: *tag,
+            payload: payload.as_deref().map(|p| Box::new(lower_tir_pat(p))),
+        },
+        TirPat::Tuple(elems) => Pat::Tuple(elems.iter().map(lower_tir_pat).collect()),
+        TirPat::Record { fields, .. } => {
+            Pat::Record(fields.iter().map(|(k, p)| (*k, lower_tir_pat(p))).collect())
+        }
+        TirPat::Or(alts) => Pat::Or(alts.iter().map(lower_tir_pat).collect()),
+    }
+}
+
+fn expand_or_pat(pat: &Pat) -> Vec<Pat> {
+    match pat {
+        Pat::Or(alts) => alts.iter().flat_map(expand_or_pat).collect(),
+        other => vec![other.clone()],
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Witness {
+    Wild,
+    OpenTail,
+    Unit,
+    Bool(bool),
+    Lit(LitKey),
+    Variant {
+        tag: Symbol,
+        payload: Option<Box<Witness>>,
+    },
+    Tuple(Vec<Witness>),
+    Record(Vec<(Symbol, Witness)>),
+}
+
+impl Witness {
+    fn display(&self, interner: &Interner) -> String {
+        match self {
+            Self::Wild => "_".to_owned(),
+            Self::OpenTail => "_ (open variant tail)".to_owned(),
+            Self::Unit => "()".to_owned(),
+            Self::Bool(b) => b.to_string(),
+            Self::Lit(LitKey::Int(n)) => n.to_string(),
+            Self::Lit(LitKey::FloatBits(b)) => f64::from_bits(*b).to_string(),
+            Self::Lit(LitKey::BigInt(s)) => format!("{s}n"),
+            Self::Lit(LitKey::String(s)) => format!("{s:?}"),
+            Self::Variant { tag, payload } => match payload {
+                Some(p) => format!("#{}({})", interner.resolve(*tag), p.display(interner)),
+                None => format!("#{}", interner.resolve(*tag)),
+            },
+            Self::Tuple(elems) => {
+                let ps: Vec<String> = elems.iter().map(|e| e.display(interner)).collect();
+                format!("({})", ps.join(", "))
+            }
+            Self::Record(fields) => {
+                if fields.is_empty() {
+                    "{ .. }".to_owned()
+                } else {
+                    let ps: Vec<String> = fields
+                        .iter()
+                        .map(|(k, w)| format!("{}: {}", interner.resolve(*k), w.display(interner)))
+                        .collect();
+                    format!("{{ {}, .. }}", ps.join(", "))
+                }
+            }
+        }
+    }
+}
+
+fn default_matrix(matrix: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            if matches!(p0, Pat::Wild) {
+                out.push(row[1..].to_vec());
+            }
+        }
+    }
+    out
+}
+
+fn specialize_unit(matrix: &[Vec<Pat>]) -> Vec<Vec<Pat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            if matches!(p0, Pat::Wild | Pat::Unit) {
+                out.push(row[1..].to_vec());
+            }
+        }
+    }
+    out
+}
+
+fn specialize_row_unit(row: &[Pat]) -> Option<Vec<Pat>> {
+    match &row[0] {
+        Pat::Wild | Pat::Unit => Some(row[1..].to_vec()),
+        _ => None,
+    }
+}
+
+fn specialize_bool(matrix: &[Vec<Pat>], target: bool) -> Vec<Vec<Pat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            match p0 {
+                Pat::Bool(b) if b == target => out.push(row[1..].to_vec()),
+                Pat::Wild => out.push(row[1..].to_vec()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn specialize_lit(matrix: &[Vec<Pat>], target: &LitKey) -> Vec<Vec<Pat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            match &p0 {
+                Pat::Lit(l) if l == target => out.push(row[1..].to_vec()),
+                Pat::Wild => out.push(row[1..].to_vec()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn specialize_tuple(matrix: &[Vec<Pat>], arity: usize) -> Vec<Vec<Pat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            match p0 {
+                Pat::Tuple(mut elems) if elems.len() == arity => {
+                    elems.extend_from_slice(&row[1..]);
+                    out.push(elems);
+                }
+                Pat::Wild => {
+                    let mut expanded = vec![Pat::Wild; arity];
+                    expanded.extend_from_slice(&row[1..]);
+                    out.push(expanded);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn specialize_row_tuple(row: &[Pat], arity: usize) -> Option<Vec<Pat>> {
+    match &row[0] {
+        Pat::Tuple(elems) if elems.len() == arity => {
+            let mut out = elems.clone();
+            out.extend_from_slice(&row[1..]);
+            Some(out)
+        }
+        Pat::Wild => {
+            let mut out = vec![Pat::Wild; arity];
+            out.extend_from_slice(&row[1..]);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn collect_record_fields_in_col(matrix: &[Vec<Pat>], out: &mut FxIndexSet<Symbol>) {
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            if let Pat::Record(fs) = p0 {
+                for (k, _) in fs {
+                    out.insert(k);
+                }
+            }
+        }
+    }
+}
+
+fn specialize_record(matrix: &[Vec<Pat>], keys: &[Symbol]) -> Vec<Vec<Pat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            match p0 {
+                Pat::Record(fs) => {
+                    let mut expanded = Vec::with_capacity(keys.len() + row.len() - 1);
+                    for k in keys {
+                        let sub = fs
+                            .iter()
+                            .find(|(fk, _)| fk == k)
+                            .map(|(_, p)| p.clone())
+                            .unwrap_or(Pat::Wild);
+                        expanded.push(sub);
+                    }
+                    expanded.extend_from_slice(&row[1..]);
+                    out.push(expanded);
+                }
+                Pat::Wild => {
+                    let mut expanded = vec![Pat::Wild; keys.len()];
+                    expanded.extend_from_slice(&row[1..]);
+                    out.push(expanded);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn specialize_row_record(row: &[Pat], keys: &[Symbol]) -> Option<Vec<Pat>> {
+    match &row[0] {
+        Pat::Record(fs) => {
+            let mut expanded = Vec::with_capacity(keys.len() + row.len() - 1);
+            for k in keys {
+                let sub = fs
+                    .iter()
+                    .find(|(fk, _)| fk == k)
+                    .map(|(_, p)| p.clone())
+                    .unwrap_or(Pat::Wild);
+                expanded.push(sub);
+            }
+            expanded.extend_from_slice(&row[1..]);
+            Some(expanded)
+        }
+        Pat::Wild => {
+            let mut expanded = vec![Pat::Wild; keys.len()];
+            expanded.extend_from_slice(&row[1..]);
+            Some(expanded)
+        }
+        _ => None,
+    }
+}
+
+fn specialize_variant(matrix: &[Vec<Pat>], tag: Symbol, has_payload: bool) -> Vec<Vec<Pat>> {
+    let mut out = Vec::new();
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            match p0 {
+                Pat::Variant { tag: t, payload } if t == tag => {
+                    let mut expanded = Vec::with_capacity(row.len());
+                    if has_payload {
+                        expanded.push(payload.map(|b| *b).unwrap_or(Pat::Wild));
+                    }
+                    expanded.extend_from_slice(&row[1..]);
+                    out.push(expanded);
+                }
+                Pat::Wild => {
+                    let mut expanded = Vec::with_capacity(row.len());
+                    if has_payload {
+                        expanded.push(Pat::Wild);
+                    }
+                    expanded.extend_from_slice(&row[1..]);
+                    out.push(expanded);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use yuzu_base::{FileId, Interner};
+    use yuzu_hir::lower_file;
+    use yuzu_resolve::resolve_module;
+    use yuzu_syntax::parse;
+    use yuzu_ty::check_module;
+
+    use super::*;
+
+    #[test]
+    fn detects_missing_variant_case_and_unreachable_arm() {
+        let mut interner = Interner::new();
+        let src = r#"
+pub fn missing(x: Option<Int>) -> Int {
+  match x {
+    #Some(v) => v,
+  }
+}
+
+pub fn unreachable(x: Option<Int>) -> Int {
+  match x {
+    #Some(v) => v,
+    #None    => 0,
+    _        => 1,
+  }
+}
+
+pub fn guardedNonExhaustive(x: Option<Int>) -> Int {
+  match x {
+    #Some(v) if v > 0 => v,
+    #None             => 0,
+  }
+}
+"#;
+        let parsed = parse(FileId::new(0), src);
+        let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
+        let resolved = resolve_module(&lowered.hir, &mut interner);
+        let checked = check_module(&lowered.hir, &resolved, &mut interner);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+
+        let diags = analyze_module(&checked.tir, &checked.tys, &interner);
+        let e0410_count = diags.iter().filter(|d| d.code == ErrorCode::E0410).count();
+        let w0410_count = diags.iter().filter(|d| d.code == ErrorCode::W0410).count();
+        assert_eq!(e0410_count, 2, "{diags:?}");
+        assert_eq!(w0410_count, 1, "{diags:?}");
+    }
+}

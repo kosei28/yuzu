@@ -1,0 +1,6 @@
+{
+  "name": "opaque-boundary-test",
+  "version": "0.1.0",
+  "srcDir": "src",
+  "outDir": "dist"
+}

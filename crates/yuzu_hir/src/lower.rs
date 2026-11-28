@@ -162,13 +162,19 @@ impl LowerCtx<'_> {
             }
             SyntaxKind::CONST_DECL => ItemKind::Const(self.lower_const_decl(node)),
             SyntaxKind::USE_DECL => {
-                let from = ast::first_token(node, SyntaxKind::STRING_LIT)
-                    .map(|t| self.decode_string_lit(t.text(), ast::token_range(&t)));
+                let from_tok = ast::first_token(node, SyntaxKind::STRING_LIT);
+                let from_range = from_tok.as_ref().map(ast::token_range);
+                let from = from_tok.map(|t| self.decode_string_lit(t.text(), ast::token_range(&t)));
+                let has_from = from.is_some();
                 let mut bindings = Vec::new();
                 if let Some(tree) = ast::first_child(node, SyntaxKind::USE_TREE) {
-                    self.flatten_use_tree(&tree, &mut Vec::new(), &mut bindings);
+                    self.flatten_use_tree(&tree, &mut Vec::new(), has_from, &mut bindings);
                 }
-                ItemKind::Use(UseDecl { from, bindings })
+                ItemKind::Use(UseDecl {
+                    from,
+                    from_range,
+                    bindings,
+                })
             }
             SyntaxKind::EXTERN_DECL => {
                 let name = ast::first_token(node, SyntaxKind::IDENT)
@@ -297,6 +303,7 @@ impl LowerCtx<'_> {
         &mut self,
         node: &SyntaxNode,
         prefix: &mut Vec<Symbol>,
+        is_root_from: bool,
         out: &mut Vec<ImportBinding>,
     ) {
         if ast::has_token(node, SyntaxKind::L_BRACE) {
@@ -314,6 +321,7 @@ impl LowerCtx<'_> {
                         out.push(ImportBinding {
                             path,
                             alias: alias_sym,
+                            is_namespace: false,
                             range: ast::node_range(&child),
                         });
                     }
@@ -330,7 +338,7 @@ impl LowerCtx<'_> {
             if let Some(seg) = idents.first() {
                 let sym = self.intern(seg);
                 prefix.push(sym);
-                self.flatten_use_tree(&sub_tree, prefix, out);
+                self.flatten_use_tree(&sub_tree, prefix, false, out);
                 prefix.pop();
             }
         } else if let Some(orig) = idents.first() {
@@ -341,6 +349,7 @@ impl LowerCtx<'_> {
             out.push(ImportBinding {
                 path,
                 alias: alias_sym,
+                is_namespace: is_root_from && prefix.is_empty(),
                 range: ast::node_range(node),
             });
         }
@@ -1037,10 +1046,13 @@ impl LowerCtx<'_> {
                 Pat::Variant { tag, payload }
             }
             SyntaxKind::TUPLE_PAT => {
-                let elems = ast::child_nodes(node)
+                let elems: Vec<PatId> = ast::child_nodes(node)
                     .filter(|n| is_pat_node(n.kind()))
                     .map(|n| self.lower_pat(&n))
                     .collect();
+                if elems.len() == 1 {
+                    return elems[0];
+                }
                 Pat::Tuple(elems)
             }
             SyntaxKind::RECORD_PAT => {

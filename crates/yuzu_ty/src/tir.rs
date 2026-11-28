@@ -1,21 +1,35 @@
 //! Typed Intermediate Representation (TIR) consumed by analysis and JS codegen.
 
-use yuzu_base::{Span, Symbol};
+use yuzu_base::{FileId, FxIndexMap, Span, Symbol};
+use yuzu_diagnostics::Diagnostic;
 use yuzu_hir::{Literal, Visibility};
-use yuzu_resolve::{DefId, LocalId, StdBuiltinFn};
+use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn};
 
-use crate::ty::TyId;
+use crate::ty::{TyId, TyInterner};
 
-/// Public value re-export (`pub use internal::{foo as bar};`).
+/// Public value/module re-export (`pub use ...` or `pub from "..." use ...`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct TirReexport {
+    pub owner: ScopeOwner,
     pub target: DefId,
     pub alias: Symbol,
+    pub from_file: Option<FileId>,
+    pub is_namespace: bool,
+}
+
+/// Complete typed project across one or more files.
+#[derive(Clone, Debug)]
+pub struct TirProject {
+    pub order: Vec<FileId>,
+    pub tys: TyInterner,
+    pub modules: FxIndexMap<FileId, TirModule>,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Fully typed module ready for static analysis and JS lowering.
 #[derive(Clone, Debug)]
 pub struct TirModule {
+    pub file: FileId,
     pub items: Vec<TirItem>,
     pub reexports: Vec<TirReexport>,
 }
@@ -92,6 +106,14 @@ pub enum ResolvedBinOp {
 }
 
 #[derive(Clone, Debug)]
+pub struct TirMatchArm {
+    pub pat: TirPat,
+    pub guard: Option<TirExpr>,
+    pub body: TirExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct TirExpr {
     pub ty: TyId,
     pub span: Span,
@@ -104,6 +126,10 @@ pub enum TirExprKind {
     Local(LocalId),
     DefRef(DefId),
     StdBuiltin(StdBuiltinFn),
+    Variant {
+        tag: Symbol,
+        payload: Option<Box<TirExpr>>,
+    },
     Record {
         spread: Option<Box<TirExpr>>,
         fields: Vec<(Symbol, TirExpr)>,
@@ -135,6 +161,11 @@ pub enum TirExprKind {
         cond: Box<TirExpr>,
         then_branch: Box<TirExpr>,
         else_branch: Option<Box<TirExpr>>,
+    },
+    Match {
+        scrutinee: Box<TirExpr>,
+        scrutinee_ty: TyId,
+        arms: Vec<TirMatchArm>,
     },
     Closure {
         is_async: bool,
@@ -173,7 +204,16 @@ pub enum TirStmt {
 #[derive(Clone, Debug)]
 pub enum TirPat {
     Wildcard,
+    Literal(Literal),
     Ident(LocalId, Symbol),
+    Variant {
+        tag: Symbol,
+        payload: Option<Box<TirPat>>,
+    },
     Tuple(Vec<TirPat>),
-    Record(Vec<(Symbol, TirPat)>),
+    Record {
+        fields: Vec<(Symbol, TirPat)>,
+        has_rest: bool,
+    },
+    Or(Vec<TirPat>),
 }

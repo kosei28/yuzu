@@ -1,27 +1,48 @@
-//! Name resolution, lexical inline `mod` scoping, visibility checking, and prelude binding.
+//! Name resolution, multi-file import DAG, lexical inline `mod` scoping, type parameters,
+//! visibility, and Private-in-Public (`E0208`) enforcement.
 //!
 //! # Preconditions
 //! - Depends only on `yuzu_base`, `yuzu_diagnostics`, `yuzu_hir`, and `yuzu_std`.
 //!
 //! # Postconditions
-//! - Every path expression, path type, pattern identifier, and assignment target is mapped to a
-//!   concrete [`Res`] or [`LocalId`] (or `Res::Error` on diagnostic recovery).
-//! - Inline `mod` blocks inherit outer lexical bindings and enforce `pub` visibility from outside.
+//! - Every path expression, path type, row tail, pattern identifier, and assignment target is
+//!   mapped to a concrete [`Res`], [`LocalId`], or [`TypeParamId`] (or `Res::Error` on recovery).
+//! - Cross-file imports obey strict DAG ordering (dependencies before dependents), `pub`
+//!   visibility, and Private-in-Public (`E0208`) rules.
 
 #![forbid(unsafe_code)]
 
-use yuzu_base::{FxIndexMap, Interner, Span, Symbol, fx_index_map};
+pub mod graph;
+
+use yuzu_base::{
+    FileId, FxIndexMap, FxIndexSet, Interner, Span, Symbol, fx_index_map, fx_index_set,
+};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::*;
 pub use yuzu_std::StdBuiltinFn;
 
-/// Unique identifier for a module-level item definition.
+pub use graph::{
+    ImportEdge, SpecifierKind, classify_specifier, is_known_std_module, topo_sort_files,
+};
+
+/// Unique identifier for a module-level item definition across a compilation project.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DefId(pub u32);
 
-/// Unique identifier for a local variable or parameter binding.
+/// Unique identifier for a local variable or parameter binding within a file.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalId(pub u32);
+
+/// Unique identifier for a generic type or row parameter (`T`, `..R`, `comptime T: type`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TypeParamId(pub u32);
+
+/// Enclosing module scope owner (either a file root or an inline `mod`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScopeOwner {
+    File(FileId),
+    InlineMod(DefId),
+}
 
 /// Built-in primitive or prelude type.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +64,7 @@ pub enum PrimTy {
 /// Kind of module-level definition.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DefKind {
+    FileMod,
     Mod,
     Fn,
     Const,
@@ -55,11 +77,21 @@ pub enum DefKind {
 #[derive(Clone, Debug)]
 pub struct DefInfo {
     pub id: DefId,
+    pub file: FileId,
     pub kind: DefKind,
     pub name: Symbol,
-    pub item_id: ItemId,
+    pub item_id: Option<ItemId>,
     pub visibility: Visibility,
-    pub owner_mod: Option<DefId>,
+    pub owner: ScopeOwner,
+    pub span: Span,
+}
+
+/// Metadata stored for each generic type/row parameter.
+#[derive(Clone, Debug)]
+pub struct TypeParamInfo {
+    pub id: TypeParamId,
+    pub name: Symbol,
+    pub kind: TypeParamKind,
     pub span: Span,
 }
 
@@ -77,6 +109,7 @@ pub struct LocalInfo {
 pub enum Res {
     Local(LocalId),
     Def(DefKind, DefId),
+    TypeParam(TypeParamId),
     Prim(PrimTy),
     StdFn(StdBuiltinFn),
     Error,
@@ -88,138 +121,260 @@ pub struct ModMember {
     pub kind: DefKind,
     pub def_id: DefId,
     pub visibility: Visibility,
+    pub span: Span,
 }
 
-/// Member table keyed by enclosing module (`None` = file root).
-pub type ModMembersMap = FxIndexMap<Option<DefId>, FxIndexMap<Symbol, ModMember>>;
+/// Member table keyed by enclosing [`ScopeOwner`].
+pub type ModMembersMap = FxIndexMap<ScopeOwner, FxIndexMap<Symbol, ModMember>>;
 
-/// Local `use` / `pub use` re-export recorded for codegen.
+/// Local `use` / `pub use` or cross-file `from "..." use` binding recorded for codegen.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Reexport {
-    pub owner_mod: Option<DefId>,
+    pub owner: ScopeOwner,
     pub target_kind: DefKind,
     pub target_id: DefId,
     pub alias: Symbol,
     pub visibility: Visibility,
+    /// `Some(target_file)` if imported via `from "./..." use ...`.
+    pub from_file: Option<FileId>,
+    /// `true` if `from "./..." use Foo;` whole-file namespace import.
+    pub is_namespace: bool,
 }
 
-/// Output of resolving a single [`ModuleHir`].
+/// Per-file name resolution tables.
 #[derive(Clone, Debug)]
-pub struct ResolvedModule {
-    pub defs: Vec<DefInfo>,
+pub struct ResolvedFile {
+    pub file: FileId,
     pub item_defs: FxIndexMap<ItemId, DefId>,
-    /// Members of each inline `mod` (keyed by module `DefId`, or `None` for file root).
-    pub mod_members: ModMembersMap,
     pub reexports: Vec<Reexport>,
     pub expr_res: FxIndexMap<ExprId, Res>,
     pub type_res: FxIndexMap<TypeExprId, Res>,
+    pub row_tail_res: FxIndexMap<TypeExprId, TypeParamId>,
+    pub type_arg_row_res: FxIndexMap<(TypeExprId, usize), TypeParamId>,
+    pub call_type_arg_row_res: FxIndexMap<(ExprId, usize), TypeParamId>,
     pub pat_locals: FxIndexMap<PatId, LocalId>,
     pub stmt_locals: FxIndexMap<StmtId, LocalId>,
     pub param_locals: FxIndexMap<(ItemId, usize), LocalId>,
     pub closure_param_locals: FxIndexMap<(ExprId, usize), LocalId>,
     pub assign_targets: FxIndexMap<StmtId, LocalId>,
     pub locals: Vec<LocalInfo>,
+}
+
+/// Complete resolved project (or single-file) resolution output.
+#[derive(Clone, Debug)]
+pub struct ResolvedProject {
+    pub order: Vec<FileId>,
+    pub defs: Vec<DefInfo>,
+    pub file_root_defs: FxIndexMap<FileId, DefId>,
+    pub type_params: Vec<TypeParamInfo>,
+    pub item_type_params: FxIndexMap<DefId, Vec<TypeParamId>>,
+    pub mod_members: ModMembersMap,
+    pub files: FxIndexMap<FileId, ResolvedFile>,
+    pub public_defs: FxIndexSet<DefId>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Resolve all names and visibility rules within a single [`ModuleHir`].
-#[must_use]
-pub fn resolve_module(hir: &ModuleHir, interner: &Interner) -> ResolvedModule {
-    let mut r = Resolver {
-        hir,
-        interner,
-        defs: Vec::new(),
-        item_defs: fx_index_map(),
-        mod_members: fx_index_map(),
-        reexports: Vec::new(),
-        expr_res: fx_index_map(),
-        type_res: fx_index_map(),
-        pat_locals: fx_index_map(),
-        stmt_locals: fx_index_map(),
-        param_locals: fx_index_map(),
-        closure_param_locals: fx_index_map(),
-        assign_targets: fx_index_map(),
-        locals: Vec::new(),
-        diagnostics: Vec::new(),
-        mod_stack: vec![None],
-        local_scopes: Vec::new(),
-    };
-
-    // Pass 1: collect all module-level items recursively (supports forward references between fns)
-    r.collect_items(&hir.root_items, None);
-    // Pass 2: process local `use` / `pub use` re-exports
-    r.process_uses(&hir.root_items, None);
-    // Pass 3: resolve all item bodies and type annotations
-    r.resolve_items(&hir.root_items, None);
-
-    ResolvedModule {
-        defs: r.defs,
-        item_defs: r.item_defs,
-        mod_members: r.mod_members,
-        reexports: r.reexports,
-        expr_res: r.expr_res,
-        type_res: r.type_res,
-        pat_locals: r.pat_locals,
-        stmt_locals: r.stmt_locals,
-        param_locals: r.param_locals,
-        closure_param_locals: r.closure_param_locals,
-        assign_targets: r.assign_targets,
-        locals: r.locals,
-        diagnostics: r.diagnostics,
+impl ResolvedProject {
+    /// Convenience accessor for a single resolved file.
+    #[must_use]
+    pub fn file(&self, file_id: FileId) -> Option<&ResolvedFile> {
+        self.files.get(&file_id)
     }
 }
 
-struct Resolver<'a> {
+/// Resolve a single standalone [`ModuleHir`] (convenience wrapper over [`resolve_project`]).
+#[must_use]
+pub fn resolve_module(hir: &ModuleHir, interner: &mut Interner) -> ResolvedProject {
+    let mut hirs = fx_index_map();
+    hirs.insert(hir.file, hir);
+    let order = vec![hir.file];
+    let imports = fx_index_map();
+    resolve_project(&hirs, &order, &imports, interner)
+}
+
+/// Resolve all files in `order` (dependencies before dependents).
+///
+/// `import_map` maps `(importing_file, raw_specifier_string)` to target [`FileId`] for local
+/// `.yuzu` imports already loaded by the driver.
+#[must_use]
+pub fn resolve_project(
+    hirs: &FxIndexMap<FileId, &ModuleHir>,
+    order: &[FileId],
+    import_map: &FxIndexMap<(FileId, String), FileId>,
+    interner: &mut Interner,
+) -> ResolvedProject {
+    let mut state = ProjectState {
+        defs: Vec::new(),
+        file_root_defs: fx_index_map(),
+        type_params: Vec::new(),
+        item_type_params: fx_index_map(),
+        mod_members: fx_index_map(),
+        files: fx_index_map(),
+        diagnostics: Vec::new(),
+    };
+
+    // Allocate a FileMod root DefId for every file in order
+    for &file_id in order {
+        let root_sym = interner.intern(&format!("$file_{}", file_id.raw()));
+        let id = DefId(u32::try_from(state.defs.len()).unwrap_or(u32::MAX));
+        let span = Span::new(file_id, yuzu_base::TextRange::new(0.into(), 0.into()));
+        state.defs.push(DefInfo {
+            id,
+            file: file_id,
+            kind: DefKind::FileMod,
+            name: root_sym,
+            item_id: None,
+            visibility: Visibility::Public,
+            owner: ScopeOwner::File(file_id),
+            span,
+        });
+        state.file_root_defs.insert(file_id, id);
+        state
+            .mod_members
+            .entry(ScopeOwner::File(file_id))
+            .or_insert_with(fx_index_map);
+    }
+
+    // Resolve each file in topological order (deps are fully populated before dependents run)
+    for &file_id in order {
+        let Some(&hir) = hirs.get(&file_id) else {
+            continue;
+        };
+        let mut r = FileResolver {
+            hir,
+            interner,
+            import_map,
+            state: &mut state,
+            item_defs: fx_index_map(),
+            reexports: Vec::new(),
+            expr_res: fx_index_map(),
+            type_res: fx_index_map(),
+            row_tail_res: fx_index_map(),
+            type_arg_row_res: fx_index_map(),
+            call_type_arg_row_res: fx_index_map(),
+            pat_locals: fx_index_map(),
+            stmt_locals: fx_index_map(),
+            param_locals: fx_index_map(),
+            closure_param_locals: fx_index_map(),
+            assign_targets: fx_index_map(),
+            locals: Vec::new(),
+            scope_stack: vec![ScopeOwner::File(file_id)],
+            local_scopes: Vec::new(),
+            type_param_scopes: Vec::new(),
+        };
+
+        // Pass 1: collect all module-level items recursively
+        r.collect_items(&hir.root_items, ScopeOwner::File(file_id));
+        // Pass 2: process `from ... use` and local `use` / `pub use`
+        r.process_uses(&hir.root_items, ScopeOwner::File(file_id));
+        // Pass 3: resolve all item bodies, signatures, and type annotations
+        r.resolve_items(&hir.root_items);
+
+        let resolved_file = ResolvedFile {
+            file: file_id,
+            item_defs: r.item_defs,
+            reexports: r.reexports,
+            expr_res: r.expr_res,
+            type_res: r.type_res,
+            row_tail_res: r.row_tail_res,
+            type_arg_row_res: r.type_arg_row_res,
+            call_type_arg_row_res: r.call_type_arg_row_res,
+            pat_locals: r.pat_locals,
+            stmt_locals: r.stmt_locals,
+            param_locals: r.param_locals,
+            closure_param_locals: r.closure_param_locals,
+            assign_targets: r.assign_targets,
+            locals: r.locals,
+        };
+        state.files.insert(file_id, resolved_file);
+    }
+
+    // Pass 4: compute publicly reachable definitions & enforce Private-in-Public (`E0208`)
+    let public_defs = compute_public_defs(order, &state.mod_members, &state.defs);
+    let mut pip_diags = Vec::new();
+    check_private_in_public(hirs, order, &state, &public_defs, interner, &mut pip_diags);
+    state.diagnostics.extend(pip_diags);
+
+    ResolvedProject {
+        order: order.to_vec(),
+        defs: state.defs,
+        file_root_defs: state.file_root_defs,
+        type_params: state.type_params,
+        item_type_params: state.item_type_params,
+        mod_members: state.mod_members,
+        files: state.files,
+        public_defs,
+        diagnostics: state.diagnostics,
+    }
+}
+
+struct ProjectState {
+    defs: Vec<DefInfo>,
+    file_root_defs: FxIndexMap<FileId, DefId>,
+    type_params: Vec<TypeParamInfo>,
+    item_type_params: FxIndexMap<DefId, Vec<TypeParamId>>,
+    mod_members: ModMembersMap,
+    files: FxIndexMap<FileId, ResolvedFile>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+struct FileResolver<'a> {
     hir: &'a ModuleHir,
     interner: &'a Interner,
-    defs: Vec<DefInfo>,
+    import_map: &'a FxIndexMap<(FileId, String), FileId>,
+    state: &'a mut ProjectState,
     item_defs: FxIndexMap<ItemId, DefId>,
-    mod_members: ModMembersMap,
     reexports: Vec<Reexport>,
     expr_res: FxIndexMap<ExprId, Res>,
     type_res: FxIndexMap<TypeExprId, Res>,
+    row_tail_res: FxIndexMap<TypeExprId, TypeParamId>,
+    type_arg_row_res: FxIndexMap<(TypeExprId, usize), TypeParamId>,
+    call_type_arg_row_res: FxIndexMap<(ExprId, usize), TypeParamId>,
     pat_locals: FxIndexMap<PatId, LocalId>,
     stmt_locals: FxIndexMap<StmtId, LocalId>,
     param_locals: FxIndexMap<(ItemId, usize), LocalId>,
     closure_param_locals: FxIndexMap<(ExprId, usize), LocalId>,
     assign_targets: FxIndexMap<StmtId, LocalId>,
     locals: Vec<LocalInfo>,
-    diagnostics: Vec<Diagnostic>,
-    /// Stack of enclosing inline modules (`None` = file root, outer -> inner).
-    mod_stack: Vec<Option<DefId>>,
+    /// Stack of enclosing scopes (`File(id)`, outer inline `mod` -> inner inline `mod`).
+    scope_stack: Vec<ScopeOwner>,
     /// Stack of block-level local variable scopes.
     local_scopes: Vec<FxIndexMap<Symbol, LocalId>>,
+    /// Stack of generic type/row parameter scopes.
+    type_param_scopes: Vec<FxIndexMap<Symbol, TypeParamId>>,
 }
 
-impl Resolver<'_> {
+impl FileResolver<'_> {
     fn alloc_def(
         &mut self,
         kind: DefKind,
         name: Symbol,
         item_id: ItemId,
         visibility: Visibility,
-        owner_mod: Option<DefId>,
+        owner: ScopeOwner,
     ) -> DefId {
-        let id = DefId(u32::try_from(self.defs.len()).unwrap_or(u32::MAX));
+        let id = DefId(u32::try_from(self.state.defs.len()).unwrap_or(u32::MAX));
         let span = self.hir.source_map.item_span(item_id);
-        self.defs.push(DefInfo {
+        self.state.defs.push(DefInfo {
             id,
+            file: self.hir.file,
             kind,
             name,
-            item_id,
+            item_id: Some(item_id),
             visibility,
-            owner_mod,
+            owner,
             span,
         });
         self.item_defs.insert(item_id, id);
 
         let members = self
+            .state
             .mod_members
-            .entry(owner_mod)
+            .entry(owner)
             .or_insert_with(fx_index_map);
         if let Some(prev) = members.get(&name) {
-            let prev_span = self.defs[prev.def_id.0 as usize].span;
-            self.diagnostics.push(
+            let prev_span = prev.span;
+            self.state.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0202,
                     format!(
@@ -237,10 +392,69 @@ impl Resolver<'_> {
                     kind,
                     def_id: id,
                     visibility,
+                    span,
                 },
             );
         }
         id
+    }
+
+    fn alloc_type_params(&mut self, def_id: DefId, params: &[TypeParam]) {
+        if params.is_empty() {
+            return;
+        }
+        let mut ids = Vec::with_capacity(params.len());
+        let mut seen: FxIndexMap<Symbol, Span> = fx_index_map();
+        for tp in params {
+            let span = Span::new(self.hir.file, tp.range);
+            if let Some(&prev_span) = seen.get(&tp.name) {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0202,
+                        format!(
+                            "duplicate type parameter `{}`",
+                            self.interner.resolve(tp.name)
+                        ),
+                    )
+                    .with_primary_label(span, "redeclared here")
+                    .with_secondary_label(prev_span, "first declared here"),
+                );
+            } else {
+                seen.insert(tp.name, span);
+            }
+            let tp_id =
+                TypeParamId(u32::try_from(self.state.type_params.len()).unwrap_or(u32::MAX));
+            self.state.type_params.push(TypeParamInfo {
+                id: tp_id,
+                name: tp.name,
+                kind: tp.kind,
+                span,
+            });
+            ids.push(tp_id);
+        }
+        self.state.item_type_params.insert(def_id, ids);
+    }
+
+    fn push_type_params(&mut self, def_id: DefId) -> bool {
+        let Some(tp_ids) = self.state.item_type_params.get(&def_id).cloned() else {
+            return false;
+        };
+        let mut scope = fx_index_map();
+        for tp_id in tp_ids {
+            let info = &self.state.type_params[tp_id.0 as usize];
+            scope.insert(info.name, tp_id);
+        }
+        self.type_param_scopes.push(scope);
+        true
+    }
+
+    fn lookup_type_param(&self, sym: Symbol) -> Option<TypeParamId> {
+        for scope in self.type_param_scopes.iter().rev() {
+            if let Some(&tp_id) = scope.get(&sym) {
+                return Some(tp_id);
+            }
+        }
+        None
     }
 
     fn alloc_local(&mut self, name: Symbol, is_mut: bool, span: Span) -> LocalId {
@@ -257,104 +471,233 @@ impl Resolver<'_> {
         id
     }
 
-    fn collect_items(&mut self, items: &[ItemId], owner_mod: Option<DefId>) {
-        self.mod_members
-            .entry(owner_mod)
+    fn collect_items(&mut self, items: &[ItemId], owner: ScopeOwner) {
+        self.state
+            .mod_members
+            .entry(owner)
             .or_insert_with(fx_index_map);
         for &item_id in items {
             let item = &self.hir.items[item_id];
             match &item.kind {
                 ItemKind::Mod(m) => {
                     let mod_def =
-                        self.alloc_def(DefKind::Mod, m.name, item_id, item.visibility, owner_mod);
-                    self.collect_items(&m.items, Some(mod_def));
+                        self.alloc_def(DefKind::Mod, m.name, item_id, item.visibility, owner);
+                    self.collect_items(&m.items, ScopeOwner::InlineMod(mod_def));
                 }
                 ItemKind::Fn(f) => {
-                    self.alloc_def(DefKind::Fn, f.name, item_id, item.visibility, owner_mod);
+                    let def_id =
+                        self.alloc_def(DefKind::Fn, f.name, item_id, item.visibility, owner);
+                    self.alloc_type_params(def_id, &f.type_params);
                 }
                 ItemKind::Const(c) => {
-                    self.alloc_def(DefKind::Const, c.name, item_id, item.visibility, owner_mod);
+                    self.alloc_def(DefKind::Const, c.name, item_id, item.visibility, owner);
                 }
                 ItemKind::TypeAlias(t) => {
-                    self.alloc_def(
-                        DefKind::TypeAlias,
-                        t.name,
-                        item_id,
-                        item.visibility,
-                        owner_mod,
-                    );
+                    let def_id =
+                        self.alloc_def(DefKind::TypeAlias, t.name, item_id, item.visibility, owner);
+                    self.alloc_type_params(def_id, &t.type_params);
                 }
                 ItemKind::OpaqueType(o) => {
-                    self.alloc_def(
+                    let def_id = self.alloc_def(
                         DefKind::OpaqueType,
                         o.name,
                         item_id,
                         item.visibility,
-                        owner_mod,
+                        owner,
                     );
+                    self.alloc_type_params(def_id, &o.type_params);
                 }
                 ItemKind::ExternType(e) => {
-                    self.alloc_def(
+                    let def_id = self.alloc_def(
                         DefKind::ExternType,
                         e.name,
                         item_id,
                         item.visibility,
-                        owner_mod,
+                        owner,
                     );
+                    self.alloc_type_params(def_id, &e.type_params);
                 }
                 ItemKind::Use(_) | ItemKind::ExternBlock(_) => {}
             }
         }
     }
 
-    fn process_uses(&mut self, items: &[ItemId], owner_mod: Option<DefId>) {
+    fn insert_use_binding(&mut self, reexport: Reexport, span: Span) {
+        let members = self
+            .state
+            .mod_members
+            .entry(reexport.owner)
+            .or_insert_with(fx_index_map);
+        if let Some(prev) = members.get(&reexport.alias) {
+            let prev_span = prev.span;
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0202,
+                    format!(
+                        "duplicate binding `{}` in module scope",
+                        self.interner.resolve(reexport.alias)
+                    ),
+                )
+                .with_primary_label(span, "re-imported here")
+                .with_secondary_label(prev_span, "first defined here"),
+            );
+        } else {
+            members.insert(
+                reexport.alias,
+                ModMember {
+                    kind: reexport.target_kind,
+                    def_id: reexport.target_id,
+                    visibility: reexport.visibility,
+                    span,
+                },
+            );
+            self.reexports.push(reexport);
+        }
+    }
+
+    fn process_uses(&mut self, items: &[ItemId], owner: ScopeOwner) {
         for &item_id in items {
             let item = &self.hir.items[item_id];
             match &item.kind {
                 ItemKind::Mod(m) => {
                     if let Some(&mod_def) = self.item_defs.get(&item_id) {
-                        self.mod_stack.push(Some(mod_def));
-                        self.process_uses(&m.items, Some(mod_def));
-                        self.mod_stack.pop();
+                        self.scope_stack.push(ScopeOwner::InlineMod(mod_def));
+                        self.process_uses(&m.items, ScopeOwner::InlineMod(mod_def));
+                        self.scope_stack.pop();
                     }
                 }
-                ItemKind::Use(u) if u.from.is_none() => {
-                    for binding in &u.bindings {
-                        let span = Span::new(self.hir.file, binding.range);
-                        if let Res::Def(kind, target_id) = self.resolve_path(&binding.path, span) {
-                            let members = self
-                                .mod_members
-                                .entry(owner_mod)
-                                .or_insert_with(fx_index_map);
-                            if let Some(prev) = members.get(&binding.alias) {
-                                let prev_span = self.defs[prev.def_id.0 as usize].span;
-                                self.diagnostics.push(
+                ItemKind::Use(u) => {
+                    let item_span = self.hir.source_map.item_span(item_id);
+                    let spec_span = u
+                        .from_range
+                        .map_or(item_span, |r| Span::new(self.hir.file, r));
+                    if let Some(spec) = &u.from {
+                        match classify_specifier(spec) {
+                            SpecifierKind::Npm(_) => {
+                                self.state.diagnostics.push(
                                     Diagnostic::error(
-                                        ErrorCode::E0202,
+                                        ErrorCode::E0205,
                                         format!(
-                                            "duplicate binding `{}` in module scope",
-                                            self.interner.resolve(binding.alias)
+                                            "`npm:` specifier `{spec}` is only allowed in `extern` blocks"
                                         ),
                                     )
-                                    .with_primary_label(span, "re-imported here")
-                                    .with_secondary_label(prev_span, "first defined here"),
+                                    .with_primary_label(spec_span, "use `from \"npm:...\" extern { ... }` instead"),
                                 );
-                            } else {
-                                members.insert(
-                                    binding.alias,
-                                    ModMember {
-                                        kind,
-                                        def_id: target_id,
+                            }
+                            SpecifierKind::Std(mod_name) => {
+                                if !is_known_std_module(mod_name) {
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0204,
+                                            format!(
+                                                "unknown standard library module `std:{mod_name}`"
+                                            ),
+                                        )
+                                        .with_primary_label(spec_span, "unknown `std:` module"),
+                                    );
+                                }
+                            }
+                            SpecifierKind::Invalid => {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0003,
+                                        format!("invalid module specifier `{spec}`"),
+                                    )
+                                    .with_primary_label(
+                                        spec_span,
+                                        "expected `./*.yuzu`, `../*.yuzu`, `#/*.yuzu`, or `std:*`",
+                                    ),
+                                );
+                            }
+                            SpecifierKind::Relative(_) | SpecifierKind::Rooted(_) => {
+                                let Some(&target_file) =
+                                    self.import_map.get(&(self.hir.file, spec.clone()))
+                                else {
+                                    // Driver already emits E0001 if file failed to load, or emit E0003 if standalone
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0001,
+                                            format!("cannot resolve module file `{spec}`"),
+                                        )
+                                        .with_primary_label(spec_span, "module file not found"),
+                                    );
+                                    continue;
+                                };
+                                for binding in &u.bindings {
+                                    let bspan = Span::new(self.hir.file, binding.range);
+                                    if binding.is_namespace {
+                                        if let Some(&root_def) =
+                                            self.state.file_root_defs.get(&target_file)
+                                        {
+                                            self.insert_use_binding(
+                                                Reexport {
+                                                    owner,
+                                                    target_kind: DefKind::FileMod,
+                                                    target_id: root_def,
+                                                    alias: binding.alias,
+                                                    visibility: item.visibility,
+                                                    from_file: Some(target_file),
+                                                    is_namespace: true,
+                                                },
+                                                bspan,
+                                            );
+                                        }
+                                    } else if let Some((kind, target_id)) = self
+                                        .resolve_in_external_file(target_file, &binding.path, bspan)
+                                    {
+                                        self.insert_use_binding(
+                                            Reexport {
+                                                owner,
+                                                target_kind: kind,
+                                                target_id,
+                                                alias: binding.alias,
+                                                visibility: item.visibility,
+                                                from_file: Some(target_file),
+                                                is_namespace: false,
+                                            },
+                                            bspan,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Local `use` / `pub use` starting from current lexical scope
+                        for binding in &u.bindings {
+                            let bspan = Span::new(self.hir.file, binding.range);
+                            if let Res::Def(kind, target_id) =
+                                self.resolve_path(&binding.path, bspan)
+                            {
+                                // Disallow `pub use` of a private item in the same scope
+                                if item.visibility == Visibility::Public
+                                    && self.state.defs[target_id.0 as usize].visibility
+                                        == Visibility::Private
+                                {
+                                    let def_span = self.state.defs[target_id.0 as usize].span;
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0208,
+                                            format!(
+                                                "cannot re-export private item `{}` with `pub use`",
+                                                self.interner.resolve(binding.alias)
+                                            ),
+                                        )
+                                        .with_primary_label(bspan, "private item re-exported here")
+                                        .with_secondary_label(def_span, "defined as private here"),
+                                    );
+                                }
+                                self.insert_use_binding(
+                                    Reexport {
+                                        owner,
+                                        target_kind: kind,
+                                        target_id,
+                                        alias: binding.alias,
                                         visibility: item.visibility,
+                                        from_file: None,
+                                        is_namespace: false,
                                     },
+                                    bspan,
                                 );
-                                self.reexports.push(Reexport {
-                                    owner_mod,
-                                    target_kind: kind,
-                                    target_id,
-                                    alias: binding.alias,
-                                    visibility: item.visibility,
-                                });
                             }
                         }
                     }
@@ -364,28 +707,114 @@ impl Resolver<'_> {
         }
     }
 
-    fn resolve_items(&mut self, items: &[ItemId], _owner_mod: Option<DefId>) {
+    fn resolve_in_external_file(
+        &mut self,
+        target_file: FileId,
+        segments: &[Symbol],
+        span: Span,
+    ) -> Option<(DefKind, DefId)> {
+        let mut cur_scope = ScopeOwner::File(target_file);
+        let mut cur_kind = DefKind::FileMod;
+        let mut cur_id = *self.state.file_root_defs.get(&target_file)?;
+
+        for &seg in segments {
+            let members = self.state.mod_members.get(&cur_scope)?;
+            let Some(&ModMember {
+                kind: next_kind,
+                def_id: next_id,
+                visibility: vis,
+                span: def_span,
+            }) = members.get(&seg)
+            else {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0200,
+                        format!(
+                            "`{}` not found in imported module",
+                            self.interner.resolve(seg)
+                        ),
+                    )
+                    .with_primary_label(span, "unresolved imported item"),
+                );
+                return None;
+            };
+
+            if vis == Visibility::Private {
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0203,
+                        format!(
+                            "`{}` is private in imported module",
+                            self.interner.resolve(seg)
+                        ),
+                    )
+                    .with_primary_label(span, "private item imported here")
+                    .with_secondary_label(def_span, "defined as private here"),
+                );
+            }
+
+            cur_kind = next_kind;
+            cur_id = next_id;
+            cur_scope = match cur_kind {
+                DefKind::Mod => ScopeOwner::InlineMod(cur_id),
+                DefKind::FileMod => ScopeOwner::File(self.state.defs[cur_id.0 as usize].file),
+                _ => cur_scope,
+            };
+        }
+
+        Some((cur_kind, cur_id))
+    }
+
+    fn resolve_items(&mut self, items: &[ItemId]) {
         for &item_id in items {
             let item = &self.hir.items[item_id];
             match &item.kind {
                 ItemKind::Mod(m) => {
                     if let Some(&mod_def) = self.item_defs.get(&item_id) {
-                        self.mod_stack.push(Some(mod_def));
-                        self.resolve_items(&m.items, Some(mod_def));
-                        self.mod_stack.pop();
+                        self.scope_stack.push(ScopeOwner::InlineMod(mod_def));
+                        self.resolve_items(&m.items);
+                        self.scope_stack.pop();
                     }
                 }
-                ItemKind::TypeAlias(t) => self.resolve_type(t.ty),
-                ItemKind::OpaqueType(o) => self.resolve_type(o.underlying),
+                ItemKind::TypeAlias(t) => {
+                    let pushed = self
+                        .item_defs
+                        .get(&item_id)
+                        .copied()
+                        .is_some_and(|id| self.push_type_params(id));
+                    self.resolve_type(t.ty);
+                    if pushed {
+                        self.type_param_scopes.pop();
+                    }
+                }
+                ItemKind::OpaqueType(o) => {
+                    let pushed = self
+                        .item_defs
+                        .get(&item_id)
+                        .copied()
+                        .is_some_and(|id| self.push_type_params(id));
+                    self.resolve_type(o.underlying);
+                    if pushed {
+                        self.type_param_scopes.pop();
+                    }
+                }
                 ItemKind::Const(c) => {
                     self.resolve_type(c.ty);
                     self.resolve_expr(c.value);
                 }
                 ItemKind::Fn(f) => {
+                    let pushed = self
+                        .item_defs
+                        .get(&item_id)
+                        .copied()
+                        .is_some_and(|id| self.push_type_params(id));
                     for p in &f.params {
                         self.resolve_type(p.ty);
                     }
                     self.resolve_type(f.ret_ty);
+                    for eff in &f.effects {
+                        self.resolve_effect_item(eff);
+                    }
                     self.local_scopes.push(fx_index_map());
                     for (idx, p) in f.params.iter().enumerate() {
                         let local_id =
@@ -394,21 +823,68 @@ impl Resolver<'_> {
                     }
                     self.resolve_expr(f.body);
                     self.local_scopes.pop();
+                    if pushed {
+                        self.type_param_scopes.pop();
+                    }
                 }
                 ItemKind::Use(_) | ItemKind::ExternType(_) | ItemKind::ExternBlock(_) => {}
             }
         }
     }
 
+    fn resolve_effect_item(&mut self, eff: &EffectItem) {
+        match eff {
+            EffectItem::Ask(ty) | EffectItem::Throw(ty) => self.resolve_type(*ty),
+            EffectItem::RowVar(_) => {}
+        }
+    }
+
+    fn resolve_row_var(&mut self, sym: Symbol, span: Span) -> Option<TypeParamId> {
+        if let Some(tp_id) = self.lookup_type_param(sym) {
+            let info = &self.state.type_params[tp_id.0 as usize];
+            if info.kind == TypeParamKind::Row {
+                return Some(tp_id);
+            }
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0300,
+                    format!(
+                        "`{}` is a type parameter, not a row parameter (`..{}`)",
+                        self.interner.resolve(sym),
+                        self.interner.resolve(sym)
+                    ),
+                )
+                .with_primary_label(span, "expected row parameter"),
+            );
+            return None;
+        }
+        self.state.diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0200,
+                format!(
+                    "unresolved row parameter `..{}`",
+                    self.interner.resolve(sym)
+                ),
+            )
+            .with_primary_label(span, "not declared in generic parameters"),
+        );
+        None
+    }
+
     fn resolve_type(&mut self, ty_id: TypeExprId) {
+        let span = self.hir.source_map.type_span(ty_id);
         match &self.hir.types[ty_id] {
             TypeExpr::Path { segments, args } => {
-                let span = self.hir.source_map.type_span(ty_id);
                 let res = self.resolve_type_path(segments, span);
                 self.type_res.insert(ty_id, res);
-                for arg in args {
-                    if let TypeArg::Type(t) = arg {
-                        self.resolve_type(*t);
+                for (idx, arg) in args.iter().enumerate() {
+                    match arg {
+                        TypeArg::Type(t) => self.resolve_type(*t),
+                        TypeArg::RowVar(sym) => {
+                            if let Some(tp_id) = self.resolve_row_var(*sym, span) {
+                                self.type_arg_row_res.insert((ty_id, idx), tp_id);
+                            }
+                        }
                     }
                 }
             }
@@ -417,23 +893,41 @@ impl Resolver<'_> {
                     self.resolve_type(e);
                 }
             }
-            TypeExpr::Record { fields, .. } => {
+            TypeExpr::Record { fields, tail } => {
                 for &(_, fty) in fields {
                     self.resolve_type(fty);
                 }
+                if let Some(sym) = tail
+                    && let Some(tp_id) = self.resolve_row_var(*sym, span)
+                {
+                    self.row_tail_res.insert(ty_id, tp_id);
+                }
             }
-            TypeExpr::Variant { cases, .. } => {
+            TypeExpr::Variant { cases, tail } => {
                 for &(_, payload) in cases {
                     if let Some(p) = payload {
                         self.resolve_type(p);
                     }
                 }
+                if let Some(sym) = tail
+                    && let Some(tp_id) = self.resolve_row_var(*sym, span)
+                {
+                    self.row_tail_res.insert(ty_id, tp_id);
+                }
             }
-            TypeExpr::Fn { params, ret, .. } => {
+            TypeExpr::Fn {
+                params,
+                ret,
+                effects,
+                ..
+            } => {
                 for &p in params {
                     self.resolve_type(p);
                 }
                 self.resolve_type(*ret);
+                for eff in effects {
+                    self.resolve_effect_item(eff);
+                }
             }
             TypeExpr::Unit | TypeExpr::Error => {}
         }
@@ -441,6 +935,23 @@ impl Resolver<'_> {
 
     fn resolve_type_path(&mut self, segments: &[Symbol], span: Span) -> Res {
         if segments.len() == 1 {
+            if let Some(tp_id) = self.lookup_type_param(segments[0]) {
+                let info = &self.state.type_params[tp_id.0 as usize];
+                if info.kind == TypeParamKind::Row {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0300,
+                            format!(
+                                "row parameter `{}` must be written with `..` inside a record or variant row",
+                                self.interner.resolve(segments[0])
+                            ),
+                        )
+                        .with_primary_label(span, "row parameter used as plain type"),
+                    );
+                    return Res::Error;
+                }
+                return Res::TypeParam(tp_id);
+            }
             let name = self.interner.resolve(segments[0]);
             if let Some(prim) = lookup_prim_ty(name) {
                 return Res::Prim(prim);
@@ -454,7 +965,7 @@ impl Resolver<'_> {
             )
         {
             let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
-            self.diagnostics.push(
+            self.state.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0200,
                     format!("expected a type, found {kind:?} `{}`", full.join("::")),
@@ -467,10 +978,10 @@ impl Resolver<'_> {
     }
 
     fn resolve_expr(&mut self, expr_id: ExprId) {
+        let span = self.hir.source_map.expr_span(expr_id);
         match &self.hir.exprs[expr_id] {
             Expr::Literal(_) | Expr::PerformAsk | Expr::Missing => {}
             Expr::Path(segments) => {
-                let span = self.hir.source_map.expr_span(expr_id);
                 let res = self.resolve_value_path(segments, span);
                 self.expr_res.insert(expr_id, res);
             }
@@ -504,9 +1015,14 @@ impl Resolver<'_> {
                 args,
             } => {
                 self.resolve_expr(*callee);
-                for ta in type_args {
-                    if let TypeArg::Type(t) = ta {
-                        self.resolve_type(*t);
+                for (idx, ta) in type_args.iter().enumerate() {
+                    match ta {
+                        TypeArg::Type(t) => self.resolve_type(*t),
+                        TypeArg::RowVar(sym) => {
+                            if let Some(tp_id) = self.resolve_row_var(*sym, span) {
+                                self.call_type_arg_row_res.insert((expr_id, idx), tp_id);
+                            }
+                        }
                     }
                 }
                 for &a in args {
@@ -567,11 +1083,15 @@ impl Resolver<'_> {
             Expr::Closure {
                 params,
                 ret_ty,
+                effects,
                 body,
                 ..
             } => {
                 if let Some(r) = ret_ty {
                     self.resolve_type(*r);
+                }
+                for eff in effects {
+                    self.resolve_effect_item(eff);
                 }
                 self.local_scopes.push(fx_index_map());
                 for (idx, p) in params.iter().enumerate() {
@@ -618,7 +1138,7 @@ impl Resolver<'_> {
                 if let Some(lid) = self.lookup_local(*target) {
                     if !self.locals[lid.0 as usize].is_mut {
                         let def_span = self.locals[lid.0 as usize].span;
-                        self.diagnostics.push(
+                        self.state.diagnostics.push(
                             Diagnostic::error(
                                 ErrorCode::E0206,
                                 format!(
@@ -632,7 +1152,7 @@ impl Resolver<'_> {
                     }
                     self.assign_targets.insert(stmt_id, lid);
                 } else {
-                    self.diagnostics.push(
+                    self.state.diagnostics.push(
                         Diagnostic::error(
                             ErrorCode::E0206,
                             format!(
@@ -669,30 +1189,98 @@ impl Resolver<'_> {
     }
 
     fn bind_pat(&mut self, pat_id: PatId, is_mut: bool) {
+        self.bind_pat_with_reuse(pat_id, is_mut, None);
+    }
+
+    fn bind_pat_with_reuse(
+        &mut self,
+        pat_id: PatId,
+        is_mut: bool,
+        reuse: Option<&FxIndexMap<Symbol, LocalId>>,
+    ) {
         match &self.hir.pats[pat_id] {
             Pat::Ident(sym) => {
                 let span = self.hir.source_map.pat_span(pat_id);
-                let lid = self.alloc_local(*sym, is_mut, span);
+                let lid = if let Some(map) = reuse
+                    && let Some(&existing) = map.get(sym)
+                {
+                    existing
+                } else {
+                    self.alloc_local(*sym, is_mut, span)
+                };
                 self.pat_locals.insert(pat_id, lid);
             }
             Pat::Variant { payload, .. } => {
                 if let Some(p) = payload {
-                    self.bind_pat(*p, is_mut);
+                    self.bind_pat_with_reuse(*p, is_mut, reuse);
                 }
             }
             Pat::Tuple(elems) => {
                 for &e in elems {
-                    self.bind_pat(e, is_mut);
+                    self.bind_pat_with_reuse(e, is_mut, reuse);
                 }
             }
             Pat::Record { fields, .. } => {
                 for &(_, sub) in fields {
-                    self.bind_pat(sub, is_mut);
+                    self.bind_pat_with_reuse(sub, is_mut, reuse);
                 }
             }
             Pat::Or(alts) => {
-                for &a in alts {
-                    self.bind_pat(a, is_mut);
+                if alts.is_empty() {
+                    return;
+                }
+                // Bind first alternative and record its bound symbols -> LocalId
+                let mut first_bindings: FxIndexMap<Symbol, LocalId> = fx_index_map();
+                self.bind_pat_with_reuse(alts[0], is_mut, reuse);
+                self.collect_bound_locals(alts[0], &mut first_bindings);
+
+                for &alt in &alts[1..] {
+                    self.bind_pat_with_reuse(alt, is_mut, Some(&first_bindings));
+                    let mut alt_bindings: FxIndexMap<Symbol, LocalId> = fx_index_map();
+                    self.collect_bound_locals(alt, &mut alt_bindings);
+                    if alt_bindings.len() != first_bindings.len()
+                        || !alt_bindings.keys().all(|k| first_bindings.contains_key(k))
+                    {
+                        let span = self.hir.source_map.pat_span(alt);
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0200,
+                                "all alternatives in an OR pattern must bind the same set of variables",
+                            )
+                            .with_primary_label(span, "inconsistent bindings across `|` pattern"),
+                        );
+                    }
+                }
+            }
+            Pat::Wildcard | Pat::Literal(_) | Pat::Error => {}
+        }
+    }
+
+    fn collect_bound_locals(&self, pat_id: PatId, out: &mut FxIndexMap<Symbol, LocalId>) {
+        match &self.hir.pats[pat_id] {
+            Pat::Ident(sym) => {
+                if let Some(&lid) = self.pat_locals.get(&pat_id) {
+                    out.insert(*sym, lid);
+                }
+            }
+            Pat::Variant { payload, .. } => {
+                if let Some(p) = payload {
+                    self.collect_bound_locals(*p, out);
+                }
+            }
+            Pat::Tuple(elems) => {
+                for &e in elems {
+                    self.collect_bound_locals(e, out);
+                }
+            }
+            Pat::Record { fields, .. } => {
+                for &(_, sub) in fields {
+                    self.collect_bound_locals(sub, out);
+                }
+            }
+            Pat::Or(alts) => {
+                if let Some(&first) = alts.first() {
+                    self.collect_bound_locals(first, out);
                 }
             }
             Pat::Wildcard | Pat::Literal(_) | Pat::Error => {}
@@ -716,9 +1304,10 @@ impl Resolver<'_> {
         }
         // Check lexical module chain first so local modules can shadow prelude names
         let shadowed_in_lexical = segments.first().is_some_and(|first| {
-            self.mod_stack.iter().rev().any(|mod_opt| {
-                self.mod_members
-                    .get(mod_opt)
+            self.scope_stack.iter().rev().any(|owner| {
+                self.state
+                    .mod_members
+                    .get(owner)
                     .is_some_and(|m| m.contains_key(first))
             })
         });
@@ -734,7 +1323,7 @@ impl Resolver<'_> {
             && !matches!(kind, DefKind::Fn | DefKind::Const)
         {
             let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
-            self.diagnostics.push(
+            self.state.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0200,
                     format!("expected a value, found {kind:?} `{}`", full.join("::")),
@@ -754,8 +1343,8 @@ impl Resolver<'_> {
 
         // Search enclosing lexical module chain from innermost to file root
         let mut found: Option<(DefKind, DefId)> = None;
-        for &mod_opt in self.mod_stack.iter().rev() {
-            if let Some(members) = self.mod_members.get(&mod_opt)
+        for &owner in self.scope_stack.iter().rev() {
+            if let Some(members) = self.state.mod_members.get(&owner)
                 && let Some(entry) = members.get(&first)
             {
                 found = Some((entry.kind, entry.def_id));
@@ -765,7 +1354,7 @@ impl Resolver<'_> {
 
         let Some((mut cur_kind, mut cur_id)) = found else {
             let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
-            self.diagnostics.push(
+            self.state.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0200,
                     format!("unresolved path `{}`", full.join("::")),
@@ -776,35 +1365,42 @@ impl Resolver<'_> {
         };
 
         for &seg in &segments[1..] {
-            if cur_kind != DefKind::Mod {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0200,
-                        format!(
-                            "`{}` is not a module",
-                            self.interner.resolve(self.defs[cur_id.0 as usize].name)
-                        ),
-                    )
-                    .with_primary_label(span, "expected module"),
-                );
-                return Res::Error;
-            }
-            let Some(members) = self.mod_members.get(&Some(cur_id)) else {
+            let target_owner = match cur_kind {
+                DefKind::Mod => ScopeOwner::InlineMod(cur_id),
+                DefKind::FileMod => ScopeOwner::File(self.state.defs[cur_id.0 as usize].file),
+                _ => {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0200,
+                            format!(
+                                "`{}` is not a module",
+                                self.interner
+                                    .resolve(self.state.defs[cur_id.0 as usize].name)
+                            ),
+                        )
+                        .with_primary_label(span, "expected module"),
+                    );
+                    return Res::Error;
+                }
+            };
+            let Some(members) = self.state.mod_members.get(&target_owner) else {
                 return Res::Error;
             };
             let Some(&ModMember {
                 kind: next_kind,
                 def_id: next_id,
                 visibility: vis,
+                span: def_span,
             }) = members.get(&seg)
             else {
-                self.diagnostics.push(
+                self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0200,
                         format!(
                             "`{}` not found in module `{}`",
                             self.interner.resolve(seg),
-                            self.interner.resolve(self.defs[cur_id.0 as usize].name)
+                            self.interner
+                                .resolve(self.state.defs[cur_id.0 as usize].name)
                         ),
                     )
                     .with_primary_label(span, "unresolved member"),
@@ -812,17 +1408,17 @@ impl Resolver<'_> {
                 return Res::Error;
             };
 
-            // Enforce `pub` visibility unless we are lexically inside `cur_id`
-            let inside_target = self.mod_stack.contains(&Some(cur_id));
+            // Enforce `pub` visibility unless we are lexically inside `target_owner`
+            let inside_target = self.scope_stack.contains(&target_owner);
             if vis == Visibility::Private && !inside_target {
-                let def_span = self.defs[next_id.0 as usize].span;
-                self.diagnostics.push(
+                self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0203,
                         format!(
                             "`{}` is private to module `{}`",
                             self.interner.resolve(seg),
-                            self.interner.resolve(self.defs[cur_id.0 as usize].name)
+                            self.interner
+                                .resolve(self.state.defs[cur_id.0 as usize].name)
                         ),
                     )
                     .with_primary_label(span, "private item accessed here")
@@ -835,6 +1431,198 @@ impl Resolver<'_> {
         }
 
         Res::Def(cur_kind, cur_id)
+    }
+}
+
+/// Compute all [`DefId`]s publicly reachable from each file's root exports (including `pub use`).
+fn compute_public_defs(
+    order: &[FileId],
+    mod_members: &ModMembersMap,
+    defs: &[DefInfo],
+) -> FxIndexSet<DefId> {
+    let mut public_defs = fx_index_set();
+    let mut worklist: Vec<ScopeOwner> = order.iter().map(|&f| ScopeOwner::File(f)).collect();
+    let mut visited_scopes: FxIndexSet<ScopeOwner> = fx_index_set();
+
+    while let Some(scope) = worklist.pop() {
+        if !visited_scopes.insert(scope) {
+            continue;
+        }
+        let Some(members) = mod_members.get(&scope) else {
+            continue;
+        };
+        for member in members.values() {
+            if member.visibility != Visibility::Public {
+                continue;
+            }
+            // Only treat a definition as genuinely public if the definition itself is `pub`
+            if defs[member.def_id.0 as usize].visibility != Visibility::Public {
+                continue;
+            }
+            public_defs.insert(member.def_id);
+            match member.kind {
+                DefKind::Mod => worklist.push(ScopeOwner::InlineMod(member.def_id)),
+                DefKind::FileMod => {
+                    worklist.push(ScopeOwner::File(defs[member.def_id.0 as usize].file));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    public_defs
+}
+
+/// Enforce Private-in-Public (`E0208`): a publicly reachable `fn`, `const`, or `type` signature
+/// must not expose a non-publicly-reachable type definition.
+fn check_private_in_public(
+    hirs: &FxIndexMap<FileId, &ModuleHir>,
+    order: &[FileId],
+    state: &ProjectState,
+    public_defs: &FxIndexSet<DefId>,
+    interner: &Interner,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for &file_id in order {
+        let Some(&hir) = hirs.get(&file_id) else {
+            continue;
+        };
+        let Some(rf) = state.files.get(&file_id) else {
+            continue;
+        };
+        check_items_pip(
+            hir,
+            rf,
+            &hir.root_items,
+            state,
+            public_defs,
+            interner,
+            diagnostics,
+        );
+    }
+}
+
+fn check_items_pip(
+    hir: &ModuleHir,
+    rf: &ResolvedFile,
+    items: &[ItemId],
+    state: &ProjectState,
+    public_defs: &FxIndexSet<DefId>,
+    interner: &Interner,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for &item_id in items {
+        let item = &hir.items[item_id];
+        let Some(&def_id) = rf.item_defs.get(&item_id) else {
+            continue;
+        };
+        let is_pub_api = public_defs.contains(&def_id);
+        match &item.kind {
+            ItemKind::Mod(m) => {
+                // Still recurse because a private mod may contain `pub` items re-exported via `pub use`
+                check_items_pip(hir, rf, &m.items, state, public_defs, interner, diagnostics);
+            }
+            ItemKind::Fn(f) if is_pub_api => {
+                for p in &f.params {
+                    check_type_pip(hir, rf, p.ty, state, public_defs, interner, diagnostics);
+                }
+                check_type_pip(hir, rf, f.ret_ty, state, public_defs, interner, diagnostics);
+                for eff in &f.effects {
+                    match eff {
+                        EffectItem::Ask(t) | EffectItem::Throw(t) => {
+                            check_type_pip(hir, rf, *t, state, public_defs, interner, diagnostics);
+                        }
+                        EffectItem::RowVar(_) => {}
+                    }
+                }
+            }
+            ItemKind::Const(c) if is_pub_api => {
+                check_type_pip(hir, rf, c.ty, state, public_defs, interner, diagnostics);
+            }
+            ItemKind::TypeAlias(t) if is_pub_api => {
+                check_type_pip(hir, rf, t.ty, state, public_defs, interner, diagnostics);
+            }
+            // `OpaqueType`'s underlying representation is intentionally private!
+            _ => {}
+        }
+    }
+}
+
+fn check_type_pip(
+    hir: &ModuleHir,
+    rf: &ResolvedFile,
+    ty_id: TypeExprId,
+    state: &ProjectState,
+    public_defs: &FxIndexSet<DefId>,
+    interner: &Interner,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match &hir.types[ty_id] {
+        TypeExpr::Path { args, .. } => {
+            if let Some(&Res::Def(kind, target_def)) = rf.type_res.get(&ty_id)
+                && matches!(
+                    kind,
+                    DefKind::TypeAlias | DefKind::OpaqueType | DefKind::ExternType
+                )
+                && !public_defs.contains(&target_def)
+            {
+                let span = hir.source_map.type_span(ty_id);
+                let def_info = &state.defs[target_def.0 as usize];
+                diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0208,
+                        format!(
+                            "private type `{}` cannot be exposed in public API",
+                            interner.resolve(def_info.name)
+                        ),
+                    )
+                    .with_primary_label(span, "private type exposed here")
+                    .with_secondary_label(def_info.span, "type is private here"),
+                );
+            }
+            for arg in args {
+                if let TypeArg::Type(t) = arg {
+                    check_type_pip(hir, rf, *t, state, public_defs, interner, diagnostics);
+                }
+            }
+        }
+        TypeExpr::Tuple(elems) => {
+            for &e in elems {
+                check_type_pip(hir, rf, e, state, public_defs, interner, diagnostics);
+            }
+        }
+        TypeExpr::Record { fields, .. } => {
+            for &(_, fty) in fields {
+                check_type_pip(hir, rf, fty, state, public_defs, interner, diagnostics);
+            }
+        }
+        TypeExpr::Variant { cases, .. } => {
+            for &(_, payload) in cases {
+                if let Some(p) = payload {
+                    check_type_pip(hir, rf, p, state, public_defs, interner, diagnostics);
+                }
+            }
+        }
+        TypeExpr::Fn {
+            params,
+            ret,
+            effects,
+            ..
+        } => {
+            for &p in params {
+                check_type_pip(hir, rf, p, state, public_defs, interner, diagnostics);
+            }
+            check_type_pip(hir, rf, *ret, state, public_defs, interner, diagnostics);
+            for eff in effects {
+                match eff {
+                    EffectItem::Ask(t) | EffectItem::Throw(t) => {
+                        check_type_pip(hir, rf, *t, state, public_defs, interner, diagnostics);
+                    }
+                    EffectItem::RowVar(_) => {}
+                }
+            }
+        }
+        TypeExpr::Unit | TypeExpr::Error => {}
     }
 }
 
@@ -879,7 +1667,7 @@ pub fn bad() -> Int { Inner::secret() }
 "#;
         let parsed = parse(FileId::new(0), src);
         let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-        let resolved = resolve_module(&lowered.hir, &interner);
+        let resolved = resolve_module(&lowered.hir, &mut interner);
 
         assert_eq!(resolved.diagnostics.len(), 1, "{:?}", resolved.diagnostics);
         assert_eq!(resolved.diagnostics[0].code, ErrorCode::E0203);
@@ -891,8 +1679,37 @@ pub fn bad() -> Int { Inner::secret() }
         let src = "fn f() -> Int { let x = 1; x = 2; x }";
         let parsed = parse(FileId::new(0), src);
         let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-        let resolved = resolve_module(&lowered.hir, &interner);
+        let resolved = resolve_module(&lowered.hir, &mut interner);
         assert_eq!(resolved.diagnostics.len(), 1);
         assert_eq!(resolved.diagnostics[0].code, ErrorCode::E0206);
+    }
+
+    #[test]
+    fn enforces_private_in_public_and_allows_reexported_opaque() {
+        let mut interner = Interner::new();
+        let src = r#"
+type Secret = Int;
+
+mod internalId {
+  pub opaque type RawId = String;
+}
+
+pub use internalId::{RawId as UserId};
+
+pub fn ok(id: UserId) -> UserId { id }
+pub fn leak(s: Secret) -> Secret { s }
+"#;
+        let parsed = parse(FileId::new(0), src);
+        let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
+        let resolved = resolve_module(&lowered.hir, &mut interner);
+        assert!(
+            resolved
+                .diagnostics
+                .iter()
+                .all(|d| d.code == ErrorCode::E0208)
+                && !resolved.diagnostics.is_empty(),
+            "{:?}",
+            resolved.diagnostics
+        );
     }
 }

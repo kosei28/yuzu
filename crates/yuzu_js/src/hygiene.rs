@@ -62,7 +62,11 @@ pub fn is_js_reserved(ident: &str) -> bool {
 /// Escape a JS identifier binding name if it collides with JS reserved words or internal `$` prefix.
 #[must_use]
 pub fn sanitize_ident(raw: &str) -> String {
-    if is_js_reserved(raw) || raw.starts_with("$yuzu") || raw.starts_with("$tmp") {
+    if is_js_reserved(raw)
+        || raw.starts_with("$yuzu")
+        || raw.starts_with("$tmp")
+        || raw.starts_with("$imp")
+    {
         format!("${raw}")
     } else {
         raw.to_owned()
@@ -124,6 +128,17 @@ impl HygieneScope {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| format!("$local_{}", id.0))
+    }
+
+    /// Snapshot only the `LocalId -> String` mapping (preserving monotonic `used` / `temp_counter`).
+    #[must_use]
+    pub fn snapshot_locals(&self) -> FxIndexMap<LocalId, String> {
+        self.locals.clone()
+    }
+
+    /// Restore a previously snapshotted `LocalId -> String` mapping without freeing used names.
+    pub fn restore_locals(&mut self, locals: FxIndexMap<LocalId, String>) {
+        self.locals = locals;
     }
 
     /// Allocate a fresh temporary variable name (`$tmp0`, `$tmp1`, ...).

@@ -13,12 +13,33 @@ pub fn print_module(module: &JsModule) -> String {
     };
 
     for imp in &module.imports {
-        let _ = writeln!(
-            p.out,
-            "import {{ {} }} from {};",
-            imp.specifiers.join(", "),
-            escape_js_string(&imp.from)
-        );
+        match &imp.kind {
+            JsImportKind::Named(specs) => {
+                let parts: Vec<String> = specs
+                    .iter()
+                    .map(|(orig, local)| {
+                        if orig == local {
+                            orig.clone()
+                        } else {
+                            format!("{orig} as {local}")
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(
+                    p.out,
+                    "import {{ {} }} from {};",
+                    parts.join(", "),
+                    escape_js_string(&imp.from)
+                );
+            }
+            JsImportKind::Namespace(alias) => {
+                let _ = writeln!(
+                    p.out,
+                    "import * as {alias} from {};",
+                    escape_js_string(&imp.from)
+                );
+            }
+        }
     }
     if !module.imports.is_empty() && !module.stmts.is_empty() {
         p.out.push('\n');
@@ -121,6 +142,44 @@ impl Printer {
                 } else {
                     self.out.push_str("}\n");
                 }
+            }
+            JsStmt::Switch { discr, cases } => {
+                self.write_indent();
+                self.out.push_str("switch (");
+                self.print_expr(discr);
+                self.out.push_str(") {\n");
+                self.indent += 1;
+                for (label, body) in cases {
+                    self.write_indent();
+                    if let Some(lbl) = label {
+                        self.out.push_str("case ");
+                        self.print_expr(lbl);
+                        self.out.push_str(": {\n");
+                    } else {
+                        self.out.push_str("default: {\n");
+                    }
+                    self.indent += 1;
+                    for s in body {
+                        self.print_stmt(s);
+                    }
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
+            }
+            JsStmt::Block(body) => {
+                self.write_indent();
+                self.out.push_str("{\n");
+                self.indent += 1;
+                for s in body {
+                    self.print_stmt(s);
+                }
+                self.indent -= 1;
+                self.write_indent();
+                self.out.push_str("}\n");
             }
             JsStmt::While { cond, body } => {
                 self.write_indent();
@@ -290,6 +349,25 @@ impl Printer {
                 }
                 self.out.push('.');
                 self.out.push_str(property);
+            }
+            JsExpr::Index { object, index } => {
+                let needs_parens = matches!(
+                    object.as_ref(),
+                    JsExpr::Binary { .. }
+                        | JsExpr::Unary { .. }
+                        | JsExpr::Arrow { .. }
+                        | JsExpr::Number(_)
+                );
+                if needs_parens {
+                    self.out.push('(');
+                }
+                self.print_expr(object);
+                if needs_parens {
+                    self.out.push(')');
+                }
+                self.out.push('[');
+                self.print_expr(index);
+                self.out.push(']');
             }
             JsExpr::Call { callee, args } => {
                 let needs_parens = matches!(callee.as_ref(), JsExpr::Arrow { .. });

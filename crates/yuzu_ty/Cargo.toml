@@ -17,4 +17,5 @@ yuzu_hir.workspace = true
 yuzu_resolve.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 yuzu_syntax.workspace = true

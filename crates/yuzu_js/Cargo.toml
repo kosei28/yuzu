@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+yuzu_analysis.workspace = true
 yuzu_base.workspace = true
 yuzu_diagnostics.workspace = true
 yuzu_hir.workspace = true

@@ -1,20 +1,49 @@
-//! Union-Find unification engine with occurs check and error poisoning.
+//! Rémy Row Unification with Lacks constraints, opaque type transparency, and coinductive
+//! equi-recursive alias/opaque unification.
 
-use yuzu_base::{Interner, Span};
+use yuzu_base::{FxIndexMap, FxIndexSet, Interner, Span, Symbol, fx_index_map, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
+use yuzu_resolve::{ScopeOwner, TypeParamId};
 
-use crate::ty::{TyId, TyInterner, TyKind, TyVarId};
+use crate::ty::{
+    CanonArg, CanonTy, GenericArg, RecordRow, RowKind, RowTail, RowVarId, TyId, TyInterner, TyKind,
+    TyVarId, VariantRow,
+};
+
+const MAX_UNFOLD_DEPTH: u32 = 64;
+
+/// Ambient scope context passed to [`UnifyTable::unify`].
+#[derive(Copy, Clone, Debug)]
+pub struct UnifyCtx<'a> {
+    pub interner: &'a Interner,
+    pub transparent_scopes: &'a FxIndexSet<ScopeOwner>,
+    pub param_lacks: &'a FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
+}
 
 #[derive(Copy, Clone, Debug)]
-enum VarState {
+enum TyVarState {
     Unbound,
     Linked(TyId),
 }
 
-/// Type unification table managing inference variables (`?T`).
+#[derive(Clone, Debug)]
+enum RowVarState {
+    Unbound {
+        kind: RowKind,
+        lacks: FxIndexSet<Symbol>,
+    },
+    LinkedRecord(RecordRow),
+    LinkedVariant(VariantRow),
+}
+
+/// Union-Find unification engine for types (`?T`) and Rémy rows (`..?r` / `..?v`) with Lacks.
 #[derive(Clone, Debug, Default)]
 pub struct UnifyTable {
-    vars: Vec<VarState>,
+    ty_vars: Vec<TyVarState>,
+    row_vars: Vec<RowVarState>,
+    /// Coinductive assumption set keyed by canonical structural keys (handles generic recursive aliases).
+    active_pairs: FxIndexSet<(CanonTy, CanonTy)>,
+    unfold_depth: u32,
 }
 
 impl UnifyTable {
@@ -24,56 +53,255 @@ impl UnifyTable {
     }
 
     pub fn fresh_var(&mut self, tys: &mut TyInterner) -> TyId {
-        let id = TyVarId(u32::try_from(self.vars.len()).unwrap_or(u32::MAX));
-        self.vars.push(VarState::Unbound);
+        let id = TyVarId(u32::try_from(self.ty_vars.len()).unwrap_or(u32::MAX));
+        self.ty_vars.push(TyVarState::Unbound);
         tys.alloc(TyKind::Infer(id))
     }
 
-    /// Follow inference links to the representative [`TyId`].
+    pub fn fresh_row_var(&mut self, kind: RowKind, lacks: FxIndexSet<Symbol>) -> RowVarId {
+        let id = RowVarId(u32::try_from(self.row_vars.len()).unwrap_or(u32::MAX));
+        self.row_vars.push(RowVarState::Unbound { kind, lacks });
+        id
+    }
+
+    /// Add a lacks label to an unbound row variable.
+    pub fn add_row_lacks(&mut self, var: RowVarId, label: Symbol) {
+        if let Some(RowVarState::Unbound { lacks, .. }) = self.row_vars.get_mut(var.0 as usize) {
+            lacks.insert(label);
+        }
+    }
+
+    /// Inspect lacks labels on an unbound row variable.
+    #[must_use]
+    pub fn row_lacks(&self, var: RowVarId) -> FxIndexSet<Symbol> {
+        match self.row_vars.get(var.0 as usize) {
+            Some(RowVarState::Unbound { lacks, .. }) => lacks.clone(),
+            _ => fx_index_set(),
+        }
+    }
+
+    fn row_var_kind(&self, var: RowVarId) -> RowKind {
+        match self.row_vars.get(var.0 as usize) {
+            Some(RowVarState::Unbound { kind, .. }) => *kind,
+            Some(RowVarState::LinkedVariant(_)) => RowKind::Variant,
+            _ => RowKind::Record,
+        }
+    }
+
+    /// Follow type inference links to the representative [`TyId`].
     #[must_use]
     pub fn resolve(&self, tys: &TyInterner, mut id: TyId) -> TyId {
         while let TyKind::Infer(v) = tys.get(id) {
-            match self.vars.get(v.0 as usize) {
-                Some(VarState::Linked(next)) => id = *next,
+            match self.ty_vars.get(v.0 as usize) {
+                Some(TyVarState::Linked(next)) => id = *next,
                 _ => break,
             }
         }
         id
     }
 
-    /// Recursively normalize all nested inference links inside `id`.
-    pub fn normalize(&self, tys: &mut TyInterner, id: TyId) -> TyId {
+    /// Compute a depth-bounded structural canonical key with all inference links resolved.
+    #[must_use]
+    pub fn canonical_ty(&self, tys: &TyInterner, id: TyId, max_depth: u32) -> CanonTy {
+        if max_depth == 0 {
+            return CanonTy::DepthCap;
+        }
         let id = self.resolve(tys, id);
-        match tys.get(id).clone() {
+        let next = max_depth - 1;
+        match tys.get(id) {
+            TyKind::Unit => CanonTy::Unit,
+            TyKind::Never => CanonTy::Never,
+            TyKind::Bool => CanonTy::Bool,
+            TyKind::Int => CanonTy::Int,
+            TyKind::Float => CanonTy::Float,
+            TyKind::BigInt => CanonTy::BigInt,
+            TyKind::String => CanonTy::String,
+            TyKind::Tuple(elems) => CanonTy::Tuple(
+                elems
+                    .iter()
+                    .map(|&e| self.canonical_ty(tys, e, next))
+                    .collect(),
+            ),
+            TyKind::Array(e) => CanonTy::Array(Box::new(self.canonical_ty(tys, *e, next))),
+            TyKind::Dict(k, v) => CanonTy::Dict(
+                Box::new(self.canonical_ty(tys, *k, next)),
+                Box::new(self.canonical_ty(tys, *v, next)),
+            ),
+            TyKind::Task { ok, err } => CanonTy::Task(
+                Box::new(self.canonical_ty(tys, *ok, next)),
+                Box::new(self.canonical_ty(tys, *err, next)),
+            ),
+            TyKind::Record(row) => {
+                let flat = self.normalize_record_row(row);
+                let mut fs: Vec<(Symbol, CanonTy)> = flat
+                    .fields
+                    .iter()
+                    .map(|(&k, &v)| (k, self.canonical_ty(tys, v, next)))
+                    .collect();
+                fs.sort_by_key(|(k, _)| *k);
+                CanonTy::Record(fs, flat.tail)
+            }
+            TyKind::Variant(row) => {
+                let flat = self.normalize_variant_row(row);
+                let mut cs: Vec<(Symbol, Option<CanonTy>)> = flat
+                    .cases
+                    .iter()
+                    .map(|(&k, &v)| (k, v.map(|t| self.canonical_ty(tys, t, next))))
+                    .collect();
+                cs.sort_by_key(|(k, _)| *k);
+                CanonTy::Variant(cs, flat.tail)
+            }
+            TyKind::Fn {
+                is_async,
+                params,
+                ret,
+                ..
+            } => CanonTy::Fn(
+                *is_async,
+                params
+                    .iter()
+                    .map(|&p| self.canonical_ty(tys, p, next))
+                    .collect(),
+                Box::new(self.canonical_ty(tys, *ret, next)),
+            ),
+            TyKind::Opaque { def_id, args } => {
+                CanonTy::Opaque(*def_id, self.canonical_args(tys, args, next))
+            }
+            TyKind::Extern { def_id, args } => {
+                CanonTy::Extern(*def_id, self.canonical_args(tys, args, next))
+            }
+            TyKind::Alias { def_id, args } => {
+                CanonTy::Alias(*def_id, self.canonical_args(tys, args, next))
+            }
+            TyKind::Param(tp) => CanonTy::Param(*tp),
+            TyKind::Infer(v) => CanonTy::Infer(*v),
+            TyKind::Error => CanonTy::Error,
+        }
+    }
+
+    fn canonical_args(&self, tys: &TyInterner, args: &[GenericArg], depth: u32) -> Vec<CanonArg> {
+        args.iter()
+            .map(|a| match a {
+                GenericArg::Type(t) => CanonArg::Type(self.canonical_ty(tys, *t, depth)),
+                GenericArg::RecordRow(r) => {
+                    let flat = self.normalize_record_row(r);
+                    let mut fs: Vec<(Symbol, CanonTy)> = flat
+                        .fields
+                        .iter()
+                        .map(|(&k, &v)| (k, self.canonical_ty(tys, v, depth)))
+                        .collect();
+                    fs.sort_by_key(|(k, _)| *k);
+                    CanonArg::RecordRow(fs, flat.tail)
+                }
+                GenericArg::VariantRow(v) => {
+                    let flat = self.normalize_variant_row(v);
+                    let mut cs: Vec<(Symbol, Option<CanonTy>)> = flat
+                        .cases
+                        .iter()
+                        .map(|(&k, &p)| (k, p.map(|t| self.canonical_ty(tys, t, depth))))
+                        .collect();
+                    cs.sort_by_key(|(k, _)| *k);
+                    CanonArg::VariantRow(cs, flat.tail)
+                }
+                GenericArg::RowTail(t) => CanonArg::RowTail(*t),
+            })
+            .collect()
+    }
+
+    /// Flatten linked row variables in a [`RecordRow`] into a single normalized row.
+    #[must_use]
+    pub fn normalize_record_row(&self, row: &RecordRow) -> RecordRow {
+        let mut fields = row.fields.clone();
+        let mut tail = row.tail;
+        let mut visited = fx_index_set();
+        while let RowTail::Infer(v) = tail {
+            if !visited.insert(v) {
+                tail = RowTail::Error;
+                break;
+            }
+            match self.row_vars.get(v.0 as usize) {
+                Some(RowVarState::LinkedRecord(next)) => {
+                    for (&k, &val) in &next.fields {
+                        fields.entry(k).or_insert(val);
+                    }
+                    tail = next.tail;
+                }
+                _ => break,
+            }
+        }
+        RecordRow { fields, tail }
+    }
+
+    /// Flatten linked row variables in a [`VariantRow`] into a single normalized row.
+    #[must_use]
+    pub fn normalize_variant_row(&self, row: &VariantRow) -> VariantRow {
+        let mut cases = row.cases.clone();
+        let mut tail = row.tail;
+        let mut visited = fx_index_set();
+        while let RowTail::Infer(v) = tail {
+            if !visited.insert(v) {
+                tail = RowTail::Error;
+                break;
+            }
+            match self.row_vars.get(v.0 as usize) {
+                Some(RowVarState::LinkedVariant(next)) => {
+                    for (&tag, &payload) in &next.cases {
+                        cases.entry(tag).or_insert(payload);
+                    }
+                    tail = next.tail;
+                }
+                _ => break,
+            }
+        }
+        VariantRow { cases, tail }
+    }
+
+    /// Recursively normalize all nested type and row inference links inside `id`.
+    pub fn normalize(&self, tys: &mut TyInterner, id: TyId) -> TyId {
+        let mut seen = fx_index_set();
+        self.normalize_inner(tys, id, &mut seen)
+    }
+
+    fn normalize_inner(&self, tys: &mut TyInterner, id: TyId, seen: &mut FxIndexSet<TyId>) -> TyId {
+        let id = self.resolve(tys, id);
+        if !seen.insert(id) {
+            return id;
+        }
+        let out = match tys.get(id).clone() {
             TyKind::Tuple(elems) => {
-                let norm: Vec<TyId> = elems.into_iter().map(|e| self.normalize(tys, e)).collect();
+                let norm: Vec<TyId> = elems
+                    .into_iter()
+                    .map(|e| self.normalize_inner(tys, e, seen))
+                    .collect();
                 tys.alloc(TyKind::Tuple(norm))
             }
             TyKind::Array(elem) => {
-                let norm = self.normalize(tys, elem);
+                let norm = self.normalize_inner(tys, elem, seen);
                 tys.alloc(TyKind::Array(norm))
             }
             TyKind::Dict(k, v) => {
-                let nk = self.normalize(tys, k);
-                let nv = self.normalize(tys, v);
+                let nk = self.normalize_inner(tys, k, seen);
+                let nv = self.normalize_inner(tys, v, seen);
                 tys.alloc(TyKind::Dict(nk, nv))
             }
             TyKind::Task { ok, err } => {
-                let nok = self.normalize(tys, ok);
-                let nerr = self.normalize(tys, err);
+                let nok = self.normalize_inner(tys, ok, seen);
+                let nerr = self.normalize_inner(tys, err, seen);
                 tys.alloc(TyKind::Task { ok: nok, err: nerr })
             }
-            TyKind::Record(mut row) => {
-                for val in row.fields.values_mut() {
-                    *val = self.normalize(tys, *val);
+            TyKind::Record(row) => {
+                let mut flat = self.normalize_record_row(&row);
+                for val in flat.fields.values_mut() {
+                    *val = self.normalize_inner(tys, *val, seen);
                 }
-                tys.alloc(TyKind::Record(row))
+                tys.alloc(TyKind::Record(flat))
             }
-            TyKind::Variant(mut row) => {
-                for payload in row.cases.values_mut().flatten() {
-                    *payload = self.normalize(tys, *payload);
+            TyKind::Variant(row) => {
+                let mut flat = self.normalize_variant_row(&row);
+                for payload in flat.cases.values_mut().flatten() {
+                    *payload = self.normalize_inner(tys, *payload, seen);
                 }
-                tys.alloc(TyKind::Variant(row))
+                tys.alloc(TyKind::Variant(flat))
             }
             TyKind::Fn {
                 is_async,
@@ -81,8 +309,11 @@ impl UnifyTable {
                 ret,
                 effects,
             } => {
-                let np: Vec<TyId> = params.into_iter().map(|p| self.normalize(tys, p)).collect();
-                let nr = self.normalize(tys, ret);
+                let np: Vec<TyId> = params
+                    .into_iter()
+                    .map(|p| self.normalize_inner(tys, p, seen))
+                    .collect();
+                let nr = self.normalize_inner(tys, ret, seen);
                 tys.alloc(TyKind::Fn {
                     is_async,
                     params: np,
@@ -90,30 +321,266 @@ impl UnifyTable {
                     effects,
                 })
             }
+            TyKind::Opaque { def_id, args } => {
+                let nargs = self.normalize_args(tys, args, seen);
+                tys.alloc(TyKind::Opaque {
+                    def_id,
+                    args: nargs,
+                })
+            }
+            TyKind::Extern { def_id, args } => {
+                let nargs = self.normalize_args(tys, args, seen);
+                tys.alloc(TyKind::Extern {
+                    def_id,
+                    args: nargs,
+                })
+            }
+            TyKind::Alias { def_id, args } => {
+                let nargs = self.normalize_args(tys, args, seen);
+                tys.alloc(TyKind::Alias {
+                    def_id,
+                    args: nargs,
+                })
+            }
             _ => id,
+        };
+        seen.shift_remove(&id);
+        out
+    }
+
+    fn normalize_args(
+        &self,
+        tys: &mut TyInterner,
+        args: Vec<GenericArg>,
+        seen: &mut FxIndexSet<TyId>,
+    ) -> Vec<GenericArg> {
+        args.into_iter()
+            .map(|a| match a {
+                GenericArg::Type(t) => GenericArg::Type(self.normalize_inner(tys, t, seen)),
+                GenericArg::RecordRow(r) => {
+                    let mut flat = self.normalize_record_row(&r);
+                    for val in flat.fields.values_mut() {
+                        *val = self.normalize_inner(tys, *val, seen);
+                    }
+                    GenericArg::RecordRow(flat)
+                }
+                GenericArg::VariantRow(v) => {
+                    let mut flat = self.normalize_variant_row(&v);
+                    for p in flat.cases.values_mut().flatten() {
+                        *p = self.normalize_inner(tys, *p, seen);
+                    }
+                    GenericArg::VariantRow(flat)
+                }
+                GenericArg::RowTail(tail) => match tail {
+                    RowTail::Infer(rv) => match self.row_vars.get(rv.0 as usize) {
+                        Some(RowVarState::LinkedRecord(_)) => {
+                            let mut flat =
+                                self.normalize_record_row(&RecordRow::open(fx_index_map(), tail));
+                            for val in flat.fields.values_mut() {
+                                *val = self.normalize_inner(tys, *val, seen);
+                            }
+                            if flat.fields.is_empty() {
+                                GenericArg::RowTail(flat.tail)
+                            } else {
+                                GenericArg::RecordRow(flat)
+                            }
+                        }
+                        Some(RowVarState::LinkedVariant(_)) => {
+                            let mut flat =
+                                self.normalize_variant_row(&VariantRow::open(fx_index_map(), tail));
+                            for p in flat.cases.values_mut().flatten() {
+                                *p = self.normalize_inner(tys, *p, seen);
+                            }
+                            if flat.cases.is_empty() {
+                                GenericArg::RowTail(flat.tail)
+                            } else {
+                                GenericArg::VariantRow(flat)
+                            }
+                        }
+                        _ => GenericArg::RowTail(tail),
+                    },
+                    other => GenericArg::RowTail(other),
+                },
+            })
+            .collect()
+    }
+
+    fn occurs_ty(&self, tys: &TyInterner, needle: TyVarId, ty: TyId) -> bool {
+        let mut seen = fx_index_set();
+        self.occurs_ty_inner(tys, needle, ty, &mut seen)
+    }
+
+    fn occurs_ty_inner(
+        &self,
+        tys: &TyInterner,
+        needle: TyVarId,
+        ty: TyId,
+        seen: &mut FxIndexSet<TyId>,
+    ) -> bool {
+        let ty = self.resolve(tys, ty);
+        if !seen.insert(ty) {
+            return false;
+        }
+        match tys.get(ty) {
+            TyKind::Infer(v) => *v == needle,
+            TyKind::Tuple(elems) => elems
+                .iter()
+                .any(|&e| self.occurs_ty_inner(tys, needle, e, seen)),
+            TyKind::Array(elem) => self.occurs_ty_inner(tys, needle, *elem, seen),
+            TyKind::Dict(k, v) => {
+                self.occurs_ty_inner(tys, needle, *k, seen)
+                    || self.occurs_ty_inner(tys, needle, *v, seen)
+            }
+            TyKind::Task { ok, err } => {
+                self.occurs_ty_inner(tys, needle, *ok, seen)
+                    || self.occurs_ty_inner(tys, needle, *err, seen)
+            }
+            TyKind::Record(row) => {
+                let flat = self.normalize_record_row(row);
+                flat.fields
+                    .values()
+                    .any(|&v| self.occurs_ty_inner(tys, needle, v, seen))
+            }
+            TyKind::Variant(row) => {
+                let flat = self.normalize_variant_row(row);
+                flat.cases
+                    .values()
+                    .flatten()
+                    .any(|&v| self.occurs_ty_inner(tys, needle, v, seen))
+            }
+            TyKind::Fn { params, ret, .. } => {
+                params
+                    .iter()
+                    .any(|&p| self.occurs_ty_inner(tys, needle, p, seen))
+                    || self.occurs_ty_inner(tys, needle, *ret, seen)
+            }
+            TyKind::Opaque { args, .. }
+            | TyKind::Extern { args, .. }
+            | TyKind::Alias { args, .. } => args.iter().any(|a| match a {
+                GenericArg::Type(t) => self.occurs_ty_inner(tys, needle, *t, seen),
+                GenericArg::RecordRow(r) => self
+                    .normalize_record_row(r)
+                    .fields
+                    .values()
+                    .any(|&v| self.occurs_ty_inner(tys, needle, v, seen)),
+                GenericArg::VariantRow(v) => self
+                    .normalize_variant_row(v)
+                    .cases
+                    .values()
+                    .flatten()
+                    .any(|&p| self.occurs_ty_inner(tys, needle, p, seen)),
+                GenericArg::RowTail(_) => false,
+            }),
+            _ => false,
         }
     }
 
-    fn occurs(&self, tys: &TyInterner, needle: TyVarId, ty: TyId) -> bool {
+    fn occurs_row(&self, tys: &TyInterner, needle: RowVarId, ty: TyId) -> bool {
+        let mut seen = fx_index_set();
+        self.occurs_row_inner(tys, needle, ty, &mut seen)
+    }
+
+    fn occurs_row_inner(
+        &self,
+        tys: &TyInterner,
+        needle: RowVarId,
+        ty: TyId,
+        seen: &mut FxIndexSet<TyId>,
+    ) -> bool {
         let ty = self.resolve(tys, ty);
+        if !seen.insert(ty) {
+            return false;
+        }
         match tys.get(ty) {
-            TyKind::Infer(v) => *v == needle,
-            TyKind::Tuple(elems) => elems.iter().any(|&e| self.occurs(tys, needle, e)),
-            TyKind::Array(elem) => self.occurs(tys, needle, *elem),
-            TyKind::Dict(k, v) => self.occurs(tys, needle, *k) || self.occurs(tys, needle, *v),
+            TyKind::Tuple(elems) => elems
+                .iter()
+                .any(|&e| self.occurs_row_inner(tys, needle, e, seen)),
+            TyKind::Array(elem) => self.occurs_row_inner(tys, needle, *elem, seen),
+            TyKind::Dict(k, v) => {
+                self.occurs_row_inner(tys, needle, *k, seen)
+                    || self.occurs_row_inner(tys, needle, *v, seen)
+            }
             TyKind::Task { ok, err } => {
-                self.occurs(tys, needle, *ok) || self.occurs(tys, needle, *err)
+                self.occurs_row_inner(tys, needle, *ok, seen)
+                    || self.occurs_row_inner(tys, needle, *err, seen)
             }
-            TyKind::Record(row) => row.fields.values().any(|&v| self.occurs(tys, needle, v)),
-            TyKind::Variant(row) => row
-                .cases
-                .values()
-                .flatten()
-                .any(|&v| self.occurs(tys, needle, v)),
+            TyKind::Record(row) => {
+                let flat = self.normalize_record_row(row);
+                flat.tail == RowTail::Infer(needle)
+                    || flat
+                        .fields
+                        .values()
+                        .any(|&v| self.occurs_row_inner(tys, needle, v, seen))
+            }
+            TyKind::Variant(row) => {
+                let flat = self.normalize_variant_row(row);
+                flat.tail == RowTail::Infer(needle)
+                    || flat
+                        .cases
+                        .values()
+                        .flatten()
+                        .any(|&v| self.occurs_row_inner(tys, needle, v, seen))
+            }
             TyKind::Fn { params, ret, .. } => {
-                params.iter().any(|&p| self.occurs(tys, needle, p))
-                    || self.occurs(tys, needle, *ret)
+                params
+                    .iter()
+                    .any(|&p| self.occurs_row_inner(tys, needle, p, seen))
+                    || self.occurs_row_inner(tys, needle, *ret, seen)
             }
+            TyKind::Opaque { args, .. }
+            | TyKind::Extern { args, .. }
+            | TyKind::Alias { args, .. } => args.iter().any(|a| match a {
+                GenericArg::Type(t) => self.occurs_row_inner(tys, needle, *t, seen),
+                GenericArg::RecordRow(r) => {
+                    let flat = self.normalize_record_row(r);
+                    flat.tail == RowTail::Infer(needle)
+                        || flat
+                            .fields
+                            .values()
+                            .any(|&v| self.occurs_row_inner(tys, needle, v, seen))
+                }
+                GenericArg::VariantRow(v) => {
+                    let flat = self.normalize_variant_row(v);
+                    flat.tail == RowTail::Infer(needle)
+                        || flat
+                            .cases
+                            .values()
+                            .flatten()
+                            .any(|&p| self.occurs_row_inner(tys, needle, p, seen))
+                }
+                GenericArg::RowTail(tail) => {
+                    if *tail == RowTail::Infer(needle) {
+                        true
+                    } else if let RowTail::Infer(rv) = tail {
+                        match self.row_vars.get(rv.0 as usize) {
+                            Some(RowVarState::LinkedRecord(_)) => {
+                                let flat = self
+                                    .normalize_record_row(&RecordRow::open(fx_index_map(), *tail));
+                                flat.tail == RowTail::Infer(needle)
+                                    || flat
+                                        .fields
+                                        .values()
+                                        .any(|&v| self.occurs_row_inner(tys, needle, v, seen))
+                            }
+                            Some(RowVarState::LinkedVariant(_)) => {
+                                let flat = self.normalize_variant_row(&VariantRow::open(
+                                    fx_index_map(),
+                                    *tail,
+                                ));
+                                flat.tail == RowTail::Infer(needle)
+                                    || flat
+                                        .cases
+                                        .values()
+                                        .flatten()
+                                        .any(|&p| self.occurs_row_inner(tys, needle, p, seen))
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+            }),
             _ => false,
         }
     }
@@ -121,32 +588,151 @@ impl UnifyTable {
     /// Unify `expected` and `actual`, emitting structured diagnostics on mismatch.
     pub fn unify(
         &mut self,
-        tys: &TyInterner,
-        interner: &Interner,
+        tys: &mut TyInterner,
+        ctx: UnifyCtx<'_>,
         expected: TyId,
         actual: TyId,
         span: Span,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
+        let interner = ctx.interner;
         let a = self.resolve(tys, expected);
         let b = self.resolve(tys, actual);
         if a == b {
             return;
         }
 
-        // Error poisoning: absorb silently to prevent cascading diagnostics
+        // Error poisoning
         if matches!(tys.get(a), TyKind::Error) || matches!(tys.get(b), TyKind::Error) {
             return;
         }
 
-        // `Never` (diverging expressions like `return` / `throw`) unifies with any expected type
-        if matches!(tys.get(a), TyKind::Never) || matches!(tys.get(b), TyKind::Never) {
+        // Unfold `TyKind::Alias` lazily (1 step) with canonical coinductive guard + depth cap
+        if let TyKind::Alias { def_id, args } = tys.get(a).clone() {
+            if let Some(info) = tys.alias_defs.get(&def_id).cloned() {
+                let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
+                if self.active_pairs.contains(&pair)
+                    || self
+                        .active_pairs
+                        .contains(&(pair.1.clone(), pair.0.clone()))
+                {
+                    return;
+                }
+                if self.unfold_depth >= MAX_UNFOLD_DEPTH {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0330,
+                            "recursive type expansion exceeded maximum depth",
+                        )
+                        .with_primary_label(span, "non-regular or overly deep recursive type"),
+                    );
+                    return;
+                }
+                self.active_pairs.insert(pair.clone());
+                self.unfold_depth += 1;
+                let expanded = tys.substitute(info.target, &info.type_params, &args);
+                self.unify(tys, ctx, expanded, b, span, diagnostics);
+                self.unfold_depth -= 1;
+                self.active_pairs.shift_remove(&pair);
+                return;
+            }
+        }
+        if let TyKind::Alias { def_id, args } = tys.get(b).clone() {
+            if let Some(info) = tys.alias_defs.get(&def_id).cloned() {
+                let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
+                if self.active_pairs.contains(&pair)
+                    || self
+                        .active_pairs
+                        .contains(&(pair.1.clone(), pair.0.clone()))
+                {
+                    return;
+                }
+                if self.unfold_depth >= MAX_UNFOLD_DEPTH {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0330,
+                            "recursive type expansion exceeded maximum depth",
+                        )
+                        .with_primary_label(span, "non-regular or overly deep recursive type"),
+                    );
+                    return;
+                }
+                self.active_pairs.insert(pair.clone());
+                self.unfold_depth += 1;
+                let expanded = tys.substitute(info.target, &info.type_params, &args);
+                self.unify(tys, ctx, a, expanded, span, diagnostics);
+                self.unfold_depth -= 1;
+                self.active_pairs.shift_remove(&pair);
+                return;
+            }
+        }
+
+        // Transparent opaque expansion inside defining module or descendant inline `mod`
+        // (with coinductive pair guard + depth cap for recursive opaque types!)
+        if let TyKind::Opaque { def_id, args } = tys.get(a).clone()
+            && let Some(info) = tys.opaque_defs.get(&def_id).cloned()
+            && ctx.transparent_scopes.contains(&info.owner)
+        {
+            let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
+            if self.active_pairs.contains(&pair)
+                || self
+                    .active_pairs
+                    .contains(&(pair.1.clone(), pair.0.clone()))
+            {
+                return;
+            }
+            if self.unfold_depth >= MAX_UNFOLD_DEPTH {
+                diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0330,
+                        "recursive opaque type expansion exceeded maximum depth",
+                    )
+                    .with_primary_label(span, "non-regular or overly deep recursive type"),
+                );
+                return;
+            }
+            self.active_pairs.insert(pair.clone());
+            self.unfold_depth += 1;
+            let expanded = tys.substitute(info.underlying, &info.type_params, &args);
+            self.unify(tys, ctx, expanded, b, span, diagnostics);
+            self.unfold_depth -= 1;
+            self.active_pairs.shift_remove(&pair);
+            return;
+        }
+        if let TyKind::Opaque { def_id, args } = tys.get(b).clone()
+            && let Some(info) = tys.opaque_defs.get(&def_id).cloned()
+            && ctx.transparent_scopes.contains(&info.owner)
+        {
+            let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
+            if self.active_pairs.contains(&pair)
+                || self
+                    .active_pairs
+                    .contains(&(pair.1.clone(), pair.0.clone()))
+            {
+                return;
+            }
+            if self.unfold_depth >= MAX_UNFOLD_DEPTH {
+                diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0330,
+                        "recursive opaque type expansion exceeded maximum depth",
+                    )
+                    .with_primary_label(span, "non-regular or overly deep recursive type"),
+                );
+                return;
+            }
+            self.active_pairs.insert(pair.clone());
+            self.unfold_depth += 1;
+            let expanded = tys.substitute(info.underlying, &info.type_params, &args);
+            self.unify(tys, ctx, a, expanded, span, diagnostics);
+            self.unfold_depth -= 1;
+            self.active_pairs.shift_remove(&pair);
             return;
         }
 
         match (tys.get(a).clone(), tys.get(b).clone()) {
             (TyKind::Infer(v), _) => {
-                if self.occurs(tys, v, b) {
+                if self.occurs_ty(tys, v, b) {
                     diagnostics.push(
                         Diagnostic::error(
                             ErrorCode::E0302,
@@ -155,11 +741,11 @@ impl UnifyTable {
                         .with_primary_label(span, "cyclic type inference"),
                     );
                 } else {
-                    self.vars[v.0 as usize] = VarState::Linked(b);
+                    self.ty_vars[v.0 as usize] = TyVarState::Linked(b);
                 }
             }
             (_, TyKind::Infer(v)) => {
-                if self.occurs(tys, v, a) {
+                if self.occurs_ty(tys, v, a) {
                     diagnostics.push(
                         Diagnostic::error(
                             ErrorCode::E0302,
@@ -168,94 +754,92 @@ impl UnifyTable {
                         .with_primary_label(span, "cyclic type inference"),
                     );
                 } else {
-                    self.vars[v.0 as usize] = VarState::Linked(a);
+                    self.ty_vars[v.0 as usize] = TyVarState::Linked(a);
                 }
             }
             (TyKind::Unit, TyKind::Unit)
+            | (TyKind::Never, TyKind::Never)
             | (TyKind::Bool, TyKind::Bool)
             | (TyKind::Int, TyKind::Int)
             | (TyKind::Float, TyKind::Float)
             | (TyKind::BigInt, TyKind::BigInt)
             | (TyKind::String, TyKind::String) => {}
+            // `Never` is equivalent to the empty closed variant `[]`
+            (TyKind::Never, TyKind::Variant(v)) | (TyKind::Variant(v), TyKind::Never) => {
+                let flat = self.normalize_variant_row(&v);
+                if !(flat.cases.is_empty() && flat.tail == RowTail::Closed) {
+                    self.emit_mismatch(tys, interner, a, b, span, diagnostics);
+                }
+            }
+            (TyKind::Param(p1), TyKind::Param(p2)) if p1 == p2 => {}
+            (
+                TyKind::Opaque {
+                    def_id: d1,
+                    args: a1,
+                },
+                TyKind::Opaque {
+                    def_id: d2,
+                    args: a2,
+                },
+            ) if d1 == d2 && a1.len() == a2.len() => {
+                for (x1, x2) in a1.into_iter().zip(a2) {
+                    self.unify_generic_arg(tys, ctx, x1, x2, span, diagnostics);
+                }
+            }
+            (TyKind::Opaque { def_id, .. }, _) | (_, TyKind::Opaque { def_id, .. }) => {
+                let opaque_name = tys
+                    .opaque_defs
+                    .get(&def_id)
+                    .map(|i| interner.resolve(i.name).to_owned())
+                    .unwrap_or_else(|| format!("opaque#{}", def_id.0));
+                let exp_str = tys.display(a, interner);
+                let act_str = tys.display(b, interner);
+                diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0320,
+                        format!(
+                            "opaque type `{opaque_name}` cannot be unified across module boundary (expected `{exp_str}`, found `{act_str}`)"
+                        ),
+                    )
+                    .with_primary_label(span, "opaque type mismatch outside defining module")
+                    .with_note("use public functions exported by the defining module to construct or inspect this opaque type"),
+                );
+            }
+            (
+                TyKind::Extern {
+                    def_id: d1,
+                    args: a1,
+                },
+                TyKind::Extern {
+                    def_id: d2,
+                    args: a2,
+                },
+            ) if d1 == d2 && a1.len() == a2.len() => {
+                for (x1, x2) in a1.into_iter().zip(a2) {
+                    self.unify_generic_arg(tys, ctx, x1, x2, span, diagnostics);
+                }
+            }
             (TyKind::Array(e1), TyKind::Array(e2)) => {
-                self.unify(tys, interner, e1, e2, span, diagnostics);
+                self.unify(tys, ctx, e1, e2, span, diagnostics);
             }
             (TyKind::Dict(k1, v1), TyKind::Dict(k2, v2)) => {
-                self.unify(tys, interner, k1, k2, span, diagnostics);
-                self.unify(tys, interner, v1, v2, span, diagnostics);
+                self.unify(tys, ctx, k1, k2, span, diagnostics);
+                self.unify(tys, ctx, v1, v2, span, diagnostics);
             }
             (TyKind::Task { ok: o1, err: e1 }, TyKind::Task { ok: o2, err: e2 }) => {
-                self.unify(tys, interner, o1, o2, span, diagnostics);
-                self.unify(tys, interner, e1, e2, span, diagnostics);
+                self.unify(tys, ctx, o1, o2, span, diagnostics);
+                self.unify(tys, ctx, e1, e2, span, diagnostics);
             }
             (TyKind::Tuple(t1), TyKind::Tuple(t2)) if t1.len() == t2.len() => {
                 for (e1, e2) in t1.into_iter().zip(t2) {
-                    self.unify(tys, interner, e1, e2, span, diagnostics);
+                    self.unify(tys, ctx, e1, e2, span, diagnostics);
                 }
             }
             (TyKind::Record(r1), TyKind::Record(r2)) => {
-                let mut missing = Vec::new();
-                let mut extra = Vec::new();
-                for (&k, &v1) in &r1.fields {
-                    if let Some(&v2) = r2.fields.get(&k) {
-                        self.unify(tys, interner, v1, v2, span, diagnostics);
-                    } else {
-                        missing.push(interner.resolve(k).to_owned());
-                    }
-                }
-                for &k in r2.fields.keys() {
-                    if !r1.fields.contains_key(&k) {
-                        extra.push(interner.resolve(k).to_owned());
-                    }
-                }
-                if !missing.is_empty() || !extra.is_empty() {
-                    let mut parts = Vec::new();
-                    if !missing.is_empty() {
-                        parts.push(format!("missing field(s): {}", missing.join(", ")));
-                    }
-                    if !extra.is_empty() {
-                        parts.push(format!("unexpected field(s): {}", extra.join(", ")));
-                    }
-                    diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0310,
-                            format!("record row mismatch: {}", parts.join("; ")),
-                        )
-                        .with_primary_label(span, "record fields do not match"),
-                    );
-                }
+                self.unify_record_rows(tys, ctx, &r1, &r2, span, diagnostics);
             }
             (TyKind::Variant(v1), TyKind::Variant(v2)) => {
-                if v1.cases.len() != v2.cases.len() {
-                    self.emit_mismatch(tys, interner, a, b, span, diagnostics);
-                    return;
-                }
-                for (&tag, &p1) in &v1.cases {
-                    match v2.cases.get(&tag) {
-                        Some(&p2) => match (p1, p2) {
-                            (Some(t1), Some(t2)) => {
-                                self.unify(tys, interner, t1, t2, span, diagnostics);
-                            }
-                            (None, None) => {}
-                            _ => {
-                                diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0312,
-                                        format!(
-                                            "variant tag `#{}` payload mismatch",
-                                            interner.resolve(tag)
-                                        ),
-                                    )
-                                    .with_primary_label(span, "payload presence differs"),
-                                );
-                            }
-                        },
-                        None => {
-                            self.emit_mismatch(tys, interner, a, b, span, diagnostics);
-                            return;
-                        }
-                    }
-                }
+                self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
             }
             (
                 TyKind::Fn {
@@ -272,14 +856,694 @@ impl UnifyTable {
                 },
             ) if a1 == a2 && p1.len() == p2.len() => {
                 for (x1, x2) in p1.into_iter().zip(p2) {
-                    self.unify(tys, interner, x1, x2, span, diagnostics);
+                    self.unify(tys, ctx, x1, x2, span, diagnostics);
                 }
-                self.unify(tys, interner, r1, r2, span, diagnostics);
+                self.unify(tys, ctx, r1, r2, span, diagnostics);
             }
             _ => {
                 self.emit_mismatch(tys, interner, a, b, span, diagnostics);
             }
         }
+    }
+
+    fn unify_generic_arg(
+        &mut self,
+        tys: &mut TyInterner,
+        ctx: UnifyCtx<'_>,
+        a1: GenericArg,
+        a2: GenericArg,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        match (a1, a2) {
+            (GenericArg::Type(t1), GenericArg::Type(t2)) => {
+                self.unify(tys, ctx, t1, t2, span, diagnostics);
+            }
+            (GenericArg::RecordRow(r1), GenericArg::RecordRow(r2)) => {
+                self.unify_record_rows(tys, ctx, &r1, &r2, span, diagnostics);
+            }
+            (GenericArg::VariantRow(v1), GenericArg::VariantRow(v2)) => {
+                self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
+            }
+            (GenericArg::RowTail(t1), GenericArg::RowTail(t2)) => {
+                let is_variant = match (t1, t2) {
+                    (RowTail::Infer(rv), _) | (_, RowTail::Infer(rv)) => {
+                        self.row_var_kind(rv) == RowKind::Variant
+                    }
+                    _ => false,
+                };
+                if is_variant {
+                    self.unify_variant_rows(
+                        tys,
+                        ctx,
+                        &VariantRow::open(fx_index_map(), t1),
+                        &VariantRow::open(fx_index_map(), t2),
+                        span,
+                        diagnostics,
+                    );
+                } else {
+                    self.unify_record_rows(
+                        tys,
+                        ctx,
+                        &RecordRow::open(fx_index_map(), t1),
+                        &RecordRow::open(fx_index_map(), t2),
+                        span,
+                        diagnostics,
+                    );
+                }
+            }
+            (GenericArg::RowTail(t1), GenericArg::RecordRow(r2)) => {
+                self.unify_record_rows(
+                    tys,
+                    ctx,
+                    &RecordRow::open(fx_index_map(), t1),
+                    &r2,
+                    span,
+                    diagnostics,
+                );
+            }
+            (GenericArg::RecordRow(r1), GenericArg::RowTail(t2)) => {
+                self.unify_record_rows(
+                    tys,
+                    ctx,
+                    &r1,
+                    &RecordRow::open(fx_index_map(), t2),
+                    span,
+                    diagnostics,
+                );
+            }
+            (GenericArg::RowTail(t1), GenericArg::VariantRow(v2)) => {
+                self.unify_variant_rows(
+                    tys,
+                    ctx,
+                    &VariantRow::open(fx_index_map(), t1),
+                    &v2,
+                    span,
+                    diagnostics,
+                );
+            }
+            (GenericArg::VariantRow(v1), GenericArg::RowTail(t2)) => {
+                self.unify_variant_rows(
+                    tys,
+                    ctx,
+                    &v1,
+                    &VariantRow::open(fx_index_map(), t2),
+                    span,
+                    diagnostics,
+                );
+            }
+            _ => {
+                diagnostics.push(
+                    Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                        .with_primary_label(span, "incompatible generic arguments"),
+                );
+            }
+        }
+    }
+
+    /// Rémy record row unification with Lacks constraints (ADR-0003).
+    pub fn unify_record_rows(
+        &mut self,
+        tys: &mut TyInterner,
+        ctx: UnifyCtx<'_>,
+        raw_r1: &RecordRow,
+        raw_r2: &RecordRow,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let interner = ctx.interner;
+        let r1 = self.normalize_record_row(raw_r1);
+        let r2 = self.normalize_record_row(raw_r2);
+
+        let mut only1 = fx_index_map();
+        let mut only2 = fx_index_map();
+        let mut common = Vec::new();
+
+        for (&k, &v1) in &r1.fields {
+            if let Some(&v2) = r2.fields.get(&k) {
+                common.push((v1, v2));
+            } else {
+                only1.insert(k, v1);
+            }
+        }
+        for (&k, &v2) in &r2.fields {
+            if !r1.fields.contains_key(&k) {
+                only2.insert(k, v2);
+            }
+        }
+
+        for (v1, v2) in common {
+            self.unify(tys, ctx, v1, v2, span, diagnostics);
+        }
+
+        // Re-normalize remainder rows in case unifying common fields linked `r1.tail` or `r2.tail`!
+        let rem1 = self.normalize_record_row(&RecordRow {
+            fields: only1,
+            tail: r1.tail,
+        });
+        let rem2 = self.normalize_record_row(&RecordRow {
+            fields: only2,
+            tail: r2.tail,
+        });
+        if rem1.tail != r1.tail || rem2.tail != r2.tail {
+            self.unify_record_rows(tys, ctx, &rem1, &rem2, span, diagnostics);
+            return;
+        }
+        let only1 = rem1.fields;
+        let only2 = rem2.fields;
+
+        match (rem1.tail, rem2.tail) {
+            (RowTail::Error, _) | (_, RowTail::Error) => {}
+            (RowTail::Closed, RowTail::Closed) => {
+                if !only1.is_empty() || !only2.is_empty() {
+                    self.emit_record_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                }
+            }
+            (RowTail::Param(p1), RowTail::Param(p2)) => {
+                if p1 != p2 || !only1.is_empty() || !only2.is_empty() {
+                    self.emit_record_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                }
+            }
+            (RowTail::Param(_), RowTail::Closed) | (RowTail::Closed, RowTail::Param(_)) => {
+                self.emit_record_row_mismatch(interner, &only1, &only2, span, diagnostics);
+            }
+            (RowTail::Infer(v), other_tail @ (RowTail::Closed | RowTail::Param(_))) => {
+                if !only1.is_empty() {
+                    self.emit_record_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                    return;
+                }
+                if !self.check_lacks(
+                    v,
+                    only2.keys().copied(),
+                    interner,
+                    "field",
+                    span,
+                    diagnostics,
+                ) {
+                    return;
+                }
+                if let RowTail::Param(p) = other_tail
+                    && !self.check_param_lacks(
+                        v,
+                        p,
+                        ctx.param_lacks,
+                        interner,
+                        "field",
+                        span,
+                        diagnostics,
+                    )
+                {
+                    return;
+                }
+                if only2.values().any(|&t| self.occurs_row(tys, v, t)) {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0302,
+                            "infinite record row detected (occurs check)",
+                        )
+                        .with_primary_label(span, "cyclic record row"),
+                    );
+                    return;
+                }
+                self.row_vars[v.0 as usize] = RowVarState::LinkedRecord(RecordRow {
+                    fields: only2,
+                    tail: other_tail,
+                });
+            }
+            (other_tail @ (RowTail::Closed | RowTail::Param(_)), RowTail::Infer(v)) => {
+                if !only2.is_empty() {
+                    self.emit_record_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                    return;
+                }
+                if !self.check_lacks(
+                    v,
+                    only1.keys().copied(),
+                    interner,
+                    "field",
+                    span,
+                    diagnostics,
+                ) {
+                    return;
+                }
+                if let RowTail::Param(p) = other_tail
+                    && !self.check_param_lacks(
+                        v,
+                        p,
+                        ctx.param_lacks,
+                        interner,
+                        "field",
+                        span,
+                        diagnostics,
+                    )
+                {
+                    return;
+                }
+                if only1.values().any(|&t| self.occurs_row(tys, v, t)) {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0302,
+                            "infinite record row detected (occurs check)",
+                        )
+                        .with_primary_label(span, "cyclic record row"),
+                    );
+                    return;
+                }
+                self.row_vars[v.0 as usize] = RowVarState::LinkedRecord(RecordRow {
+                    fields: only1,
+                    tail: other_tail,
+                });
+            }
+            (RowTail::Infer(v1), RowTail::Infer(v2)) => {
+                if v1 == v2 {
+                    if !only1.is_empty() || !only2.is_empty() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0302,
+                                "infinite record row detected (self-referential row variable)",
+                            )
+                            .with_primary_label(span, "cyclic record row"),
+                        );
+                    }
+                    return;
+                }
+                let ok1 = self.check_lacks(
+                    v1,
+                    only2.keys().copied(),
+                    interner,
+                    "field",
+                    span,
+                    diagnostics,
+                );
+                let ok2 = self.check_lacks(
+                    v2,
+                    only1.keys().copied(),
+                    interner,
+                    "field",
+                    span,
+                    diagnostics,
+                );
+                if !ok1 || !ok2 {
+                    return;
+                }
+                if only2.values().any(|&t| self.occurs_row(tys, v1, t))
+                    || only1.values().any(|&t| self.occurs_row(tys, v2, t))
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0302,
+                            "infinite record row detected (occurs check)",
+                        )
+                        .with_primary_label(span, "cyclic record row"),
+                    );
+                    return;
+                }
+                let mut merged_lacks = self.row_lacks(v1);
+                merged_lacks.extend(self.row_lacks(v2));
+                merged_lacks.extend(only1.keys().copied());
+                merged_lacks.extend(only2.keys().copied());
+                let v3 = self.fresh_row_var(RowKind::Record, merged_lacks);
+                self.row_vars[v1.0 as usize] = RowVarState::LinkedRecord(RecordRow {
+                    fields: only2,
+                    tail: RowTail::Infer(v3),
+                });
+                self.row_vars[v2.0 as usize] = RowVarState::LinkedRecord(RecordRow {
+                    fields: only1,
+                    tail: RowTail::Infer(v3),
+                });
+            }
+        }
+    }
+
+    /// Rémy variant row unification with Lacks constraints (ADR-0003).
+    pub fn unify_variant_rows(
+        &mut self,
+        tys: &mut TyInterner,
+        ctx: UnifyCtx<'_>,
+        raw_v1: &VariantRow,
+        raw_v2: &VariantRow,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let interner = ctx.interner;
+        let v1 = self.normalize_variant_row(raw_v1);
+        let v2 = self.normalize_variant_row(raw_v2);
+
+        let mut only1 = fx_index_map();
+        let mut only2 = fx_index_map();
+        let mut common = Vec::new();
+
+        for (&tag, &p1) in &v1.cases {
+            if let Some(&p2) = v2.cases.get(&tag) {
+                common.push((tag, p1, p2));
+            } else {
+                only1.insert(tag, p1);
+            }
+        }
+        for (&tag, &p2) in &v2.cases {
+            if !v1.cases.contains_key(&tag) {
+                only2.insert(tag, p2);
+            }
+        }
+
+        for (tag, p1, p2) in common {
+            match (p1, p2) {
+                (Some(t1), Some(t2)) => {
+                    self.unify(tys, ctx, t1, t2, span, diagnostics);
+                }
+                (None, None) => {}
+                _ => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0312,
+                            format!(
+                                "variant tag `#{}` payload mismatch (0-arg tag vs payload tag)",
+                                interner.resolve(tag)
+                            ),
+                        )
+                        .with_primary_label(span, "payload presence differs"),
+                    );
+                }
+            }
+        }
+
+        // Re-normalize remainder rows in case unifying common payloads linked `v1.tail` or `v2.tail`!
+        let rem1 = self.normalize_variant_row(&VariantRow {
+            cases: only1,
+            tail: v1.tail,
+        });
+        let rem2 = self.normalize_variant_row(&VariantRow {
+            cases: only2,
+            tail: v2.tail,
+        });
+        if rem1.tail != v1.tail || rem2.tail != v2.tail {
+            self.unify_variant_rows(tys, ctx, &rem1, &rem2, span, diagnostics);
+            return;
+        }
+        let only1 = rem1.cases;
+        let only2 = rem2.cases;
+
+        match (rem1.tail, rem2.tail) {
+            (RowTail::Error, _) | (_, RowTail::Error) => {}
+            (RowTail::Closed, RowTail::Closed) => {
+                if !only1.is_empty() || !only2.is_empty() {
+                    self.emit_variant_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                }
+            }
+            (RowTail::Param(p1), RowTail::Param(p2)) => {
+                if p1 != p2 || !only1.is_empty() || !only2.is_empty() {
+                    self.emit_variant_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                }
+            }
+            (RowTail::Param(_), RowTail::Closed) | (RowTail::Closed, RowTail::Param(_)) => {
+                self.emit_variant_row_mismatch(interner, &only1, &only2, span, diagnostics);
+            }
+            (RowTail::Infer(rv), other_tail @ (RowTail::Closed | RowTail::Param(_))) => {
+                if !only1.is_empty() {
+                    self.emit_variant_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                    return;
+                }
+                if !self.check_lacks(
+                    rv,
+                    only2.keys().copied(),
+                    interner,
+                    "variant tag",
+                    span,
+                    diagnostics,
+                ) {
+                    return;
+                }
+                if let RowTail::Param(p) = other_tail
+                    && !self.check_param_lacks(
+                        rv,
+                        p,
+                        ctx.param_lacks,
+                        interner,
+                        "variant tag",
+                        span,
+                        diagnostics,
+                    )
+                {
+                    return;
+                }
+                if only2
+                    .values()
+                    .flatten()
+                    .any(|&t| self.occurs_row(tys, rv, t))
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0302,
+                            "infinite variant row detected (occurs check)",
+                        )
+                        .with_primary_label(span, "cyclic variant row"),
+                    );
+                    return;
+                }
+                self.row_vars[rv.0 as usize] = RowVarState::LinkedVariant(VariantRow {
+                    cases: only2,
+                    tail: other_tail,
+                });
+            }
+            (other_tail @ (RowTail::Closed | RowTail::Param(_)), RowTail::Infer(rv)) => {
+                if !only2.is_empty() {
+                    self.emit_variant_row_mismatch(interner, &only1, &only2, span, diagnostics);
+                    return;
+                }
+                if !self.check_lacks(
+                    rv,
+                    only1.keys().copied(),
+                    interner,
+                    "variant tag",
+                    span,
+                    diagnostics,
+                ) {
+                    return;
+                }
+                if let RowTail::Param(p) = other_tail
+                    && !self.check_param_lacks(
+                        rv,
+                        p,
+                        ctx.param_lacks,
+                        interner,
+                        "variant tag",
+                        span,
+                        diagnostics,
+                    )
+                {
+                    return;
+                }
+                if only1
+                    .values()
+                    .flatten()
+                    .any(|&t| self.occurs_row(tys, rv, t))
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0302,
+                            "infinite variant row detected (occurs check)",
+                        )
+                        .with_primary_label(span, "cyclic variant row"),
+                    );
+                    return;
+                }
+                self.row_vars[rv.0 as usize] = RowVarState::LinkedVariant(VariantRow {
+                    cases: only1,
+                    tail: other_tail,
+                });
+            }
+            (RowTail::Infer(rv1), RowTail::Infer(rv2)) => {
+                if rv1 == rv2 {
+                    if !only1.is_empty() || !only2.is_empty() {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0302,
+                                "infinite variant row detected (self-referential row variable)",
+                            )
+                            .with_primary_label(span, "cyclic variant row"),
+                        );
+                    }
+                    return;
+                }
+                let ok1 = self.check_lacks(
+                    rv1,
+                    only2.keys().copied(),
+                    interner,
+                    "variant tag",
+                    span,
+                    diagnostics,
+                );
+                let ok2 = self.check_lacks(
+                    rv2,
+                    only1.keys().copied(),
+                    interner,
+                    "variant tag",
+                    span,
+                    diagnostics,
+                );
+                if !ok1 || !ok2 {
+                    return;
+                }
+                if only2
+                    .values()
+                    .flatten()
+                    .any(|&t| self.occurs_row(tys, rv1, t))
+                    || only1
+                        .values()
+                        .flatten()
+                        .any(|&t| self.occurs_row(tys, rv2, t))
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0302,
+                            "infinite variant row detected (occurs check)",
+                        )
+                        .with_primary_label(span, "cyclic variant row"),
+                    );
+                    return;
+                }
+                let mut merged_lacks = self.row_lacks(rv1);
+                merged_lacks.extend(self.row_lacks(rv2));
+                merged_lacks.extend(only1.keys().copied());
+                merged_lacks.extend(only2.keys().copied());
+                let rv3 = self.fresh_row_var(RowKind::Variant, merged_lacks);
+                self.row_vars[rv1.0 as usize] = RowVarState::LinkedVariant(VariantRow {
+                    cases: only2,
+                    tail: RowTail::Infer(rv3),
+                });
+                self.row_vars[rv2.0 as usize] = RowVarState::LinkedVariant(VariantRow {
+                    cases: only1,
+                    tail: RowTail::Infer(rv3),
+                });
+            }
+        }
+    }
+
+    fn check_lacks(
+        &self,
+        var: RowVarId,
+        incoming: impl Iterator<Item = Symbol>,
+        interner: &Interner,
+        noun: &str,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let lacks = self.row_lacks(var);
+        let mut ok = true;
+        for sym in incoming {
+            if lacks.contains(&sym) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0311,
+                        format!(
+                            "duplicate {noun} `{}` violates row lacks constraint",
+                            interner.resolve(sym)
+                        ),
+                    )
+                    .with_primary_label(
+                        span,
+                        format!("row already contains `{}`", interner.resolve(sym)),
+                    ),
+                );
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_param_lacks(
+        &self,
+        var: RowVarId,
+        param: TypeParamId,
+        param_lacks: &FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
+        interner: &Interner,
+        noun: &str,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> bool {
+        let required = self.row_lacks(var);
+        let guaranteed = param_lacks.get(&param);
+        let mut ok = true;
+        for sym in required {
+            if !guaranteed.is_some_and(|set| set.contains(&sym)) {
+                diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0311,
+                        format!(
+                            "row parameter is not guaranteed to lack {noun} `{}`",
+                            interner.resolve(sym)
+                        ),
+                    )
+                    .with_primary_label(span, "missing lacks constraint on rigid row parameter"),
+                );
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    fn emit_record_row_mismatch(
+        &self,
+        interner: &Interner,
+        only1: &FxIndexMap<Symbol, TyId>,
+        only2: &FxIndexMap<Symbol, TyId>,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let mut parts = Vec::new();
+        if !only1.is_empty() {
+            let names: Vec<&str> = only1.keys().map(|&k| interner.resolve(k)).collect();
+            parts.push(format!("missing field(s): {}", names.join(", ")));
+        }
+        if !only2.is_empty() {
+            let names: Vec<&str> = only2.keys().map(|&k| interner.resolve(k)).collect();
+            parts.push(format!("unexpected field(s): {}", names.join(", ")));
+        }
+        if parts.is_empty() {
+            parts.push("row tails do not match".to_owned());
+        }
+        diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0310,
+                format!("record row mismatch: {}", parts.join("; ")),
+            )
+            .with_primary_label(span, "record fields do not match"),
+        );
+    }
+
+    fn emit_variant_row_mismatch(
+        &self,
+        interner: &Interner,
+        only1: &FxIndexMap<Symbol, Option<TyId>>,
+        only2: &FxIndexMap<Symbol, Option<TyId>>,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let mut parts = Vec::new();
+        if !only1.is_empty() {
+            let names: Vec<String> = only1
+                .keys()
+                .map(|&k| format!("#{}", interner.resolve(k)))
+                .collect();
+            parts.push(format!("missing tag(s): {}", names.join(", ")));
+        }
+        if !only2.is_empty() {
+            let names: Vec<String> = only2
+                .keys()
+                .map(|&k| format!("#{}", interner.resolve(k)))
+                .collect();
+            parts.push(format!("unexpected tag(s): {}", names.join(", ")));
+        }
+        if parts.is_empty() {
+            parts.push("variant row tails do not match".to_owned());
+        }
+        diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0300,
+                format!("variant row mismatch: {}", parts.join("; ")),
+            )
+            .with_primary_label(span, "variant tags do not match"),
+        );
     }
 
     fn emit_mismatch(
@@ -300,5 +1564,98 @@ impl UnifyTable {
             )
             .with_primary_label(span, format!("expected `{exp_str}`, found `{act_str}`")),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+    use yuzu_base::{FileId, TextRange};
+
+    use super::*;
+
+    fn dummy_span() -> Span {
+        Span::new(FileId::new(0), TextRange::new(0.into(), 0.into()))
+    }
+
+    proptest! {
+        #[test]
+        fn remy_record_unification_obeys_reflexivity_symmetry_and_order_independence(
+            keys in prop::collection::btree_set("[a-z]{1,4}", 0..6)
+        ) {
+            let mut interner = Interner::new();
+            let mut tys = TyInterner::new();
+            let empty_scopes = fx_index_set();
+            let empty_lacks = fx_index_map();
+
+            let syms: Vec<Symbol> = keys.iter().map(|k| interner.intern(k)).collect();
+            let ctx = UnifyCtx {
+                interner: &interner,
+                transparent_scopes: &empty_scopes,
+                param_lacks: &empty_lacks,
+            };
+            let mut fwd = fx_index_map();
+            for &s in &syms {
+                fwd.insert(s, tys.int);
+            }
+            let mut rev = fx_index_map();
+            for &s in syms.iter().rev() {
+                rev.insert(s, tys.int);
+            }
+
+            let t_fwd = tys.alloc(TyKind::Record(RecordRow::closed(fwd)));
+            let t_rev = tys.alloc(TyKind::Record(RecordRow::closed(rev)));
+
+            // Reflexivity
+            let mut u1 = UnifyTable::new();
+            let mut d1 = Vec::new();
+            u1.unify(&mut tys, ctx, t_fwd, t_fwd, dummy_span(), &mut d1);
+            prop_assert!(d1.is_empty());
+
+            // Field-order independence & symmetry
+            let mut u2 = UnifyTable::new();
+            let mut d2 = Vec::new();
+            u2.unify(&mut tys, ctx, t_fwd, t_rev, dummy_span(), &mut d2);
+            prop_assert!(d2.is_empty());
+
+            let mut u3 = UnifyTable::new();
+            let mut d3 = Vec::new();
+            u3.unify(&mut tys, ctx, t_rev, t_fwd, dummy_span(), &mut d3);
+            prop_assert!(d3.is_empty());
+        }
+
+        #[test]
+        fn remy_lacks_constraint_rejects_duplicate_label(
+            forbidden in "[a-z]{1,4}",
+            extra in "[a-z]{1,4}"
+        ) {
+            let mut interner = Interner::new();
+            let mut tys = TyInterner::new();
+            let empty_scopes = fx_index_set();
+            let empty_lacks = fx_index_map();
+
+            let k_forbid = interner.intern(&forbidden);
+            let k_extra = interner.intern(&extra);
+            let ctx = UnifyCtx {
+                interner: &interner,
+                transparent_scopes: &empty_scopes,
+                param_lacks: &empty_lacks,
+            };
+
+            let mut u = UnifyTable::new();
+            let mut lacks = fx_index_set();
+            lacks.insert(k_forbid);
+            let rv = u.fresh_row_var(RowKind::Record, lacks);
+
+            let open_ty = tys.alloc(TyKind::Record(RecordRow::open(fx_index_map(), RowTail::Infer(rv))));
+            let mut concrete_fields = fx_index_map();
+            concrete_fields.insert(k_forbid, tys.int);
+            concrete_fields.insert(k_extra, tys.string);
+            let concrete_ty = tys.alloc(TyKind::Record(RecordRow::closed(concrete_fields)));
+
+            let mut diags = Vec::new();
+            u.unify(&mut tys, ctx, open_ty, concrete_ty, dummy_span(), &mut diags);
+            prop_assert!(diags.iter().any(|d| d.code == ErrorCode::E0311));
+        }
     }
 }
