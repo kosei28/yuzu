@@ -636,6 +636,18 @@ impl DefaultComptimeEngine {
                 self.eval_call(host, file, *callee, args, env, span, call_span)
             }
             Expr::Block { stmts, tail } => {
+                if stmts.is_empty()
+                    && let Some(t) = tail
+                    && let Some(&field_sym) = host.shorthand_record_exprs.get(&(file, expr_id))
+                {
+                    let val = match self.eval_expr_inner(host, file, *t, env, call_span) {
+                        EvalFlow::Value(v) => v,
+                        other => return other,
+                    };
+                    let mut map = fx_index_map();
+                    map.insert(field_sym, val);
+                    return EvalFlow::Value(ComptimeValue::Record(map));
+                }
                 for &sid in stmts {
                     match self.eval_stmt(host, file, sid, env, call_span) {
                         EvalFlow::Value(_) => {}

@@ -139,6 +139,8 @@ pub struct ComptimeHost<'a> {
     pub tys: &'a mut TyInterner,
     pub interner: &'a mut Interner,
     pub transparent_scopes: &'a FxIndexSet<ScopeOwner>,
+    /// 1-field shorthand record expressions (`{ ident }`) disambiguated by type checking.
+    pub shorthand_record_exprs: &'a FxIndexMap<(FileId, ExprId), Symbol>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
 }
 

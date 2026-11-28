@@ -1720,3 +1720,92 @@ pub fn bad() -> Token {
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn e2e_ctfe_shorthand_record_recursion_and_non_finite_floats()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Tests Issue #11 fixes:
+    // 1. `comptime fn` returning 1-field shorthand `{ x }` called BEFORE its own definition
+    //    must materialize a real JS object `{ x: 42 }` (NEVER `42`!).
+    // 2. Recursive `comptime fn` (`fact(6)`) typechecks and folds to `720` with zero runtime fn.
+    // 3. Non-finite `Float` CTFE results (`1.0 / 0.0`, `-1.0 / 0.0`, `0.0 / 0.0`, `-0.0`)
+    //    emit valid JS (`Infinity`, `-Infinity`, `NaN`, `-0`) without `ReferenceError`.
+    let src = r#"
+pub const BEFORE_DEF: { x: Int } = makeBox(42);
+pub const FACT_6: Int = fact(6);
+pub const POS_INF: Float = divF(1.0, 0.0);
+pub const NEG_INF: Float = divF(-1.0, 0.0);
+pub const NOT_NUM: Float = divF(0.0, 0.0);
+pub const NEG_ZERO: Float = -0.0;
+
+pub comptime fn makeBox(x: Int) -> { x: Int } {
+  { x }
+}
+
+pub comptime fn fact(n: Int) -> Int {
+  if n <= 1 {
+    1
+  } else {
+    n * fact(n - 1)
+  }
+}
+
+pub comptime fn divF(a: Float, b: Float) -> Float {
+  a / b
+}
+
+pub fn main() -> {
+  boxX: Int,
+  fact6: Int,
+  posInfGt: Bool,
+  negInfLt: Bool,
+  nanNeqSelf: Bool,
+  negZeroIsZero: Bool,
+} {
+  {
+    boxX: BEFORE_DEF.x,
+    fact6: FACT_6,
+    posInfGt: POS_INF > 1000000.0,
+    negInfLt: NEG_INF < -1000000.0,
+    nanNeqSelf: NOT_NUM != NOT_NUM,
+    negZeroIsZero: NEG_ZERO == 0.0,
+  }
+}
+"#;
+    let compiled = yuzu_driver::compile_source("ctfe_soundness.yuzu", src, true);
+    assert!(
+        !compiled.has_errors(),
+        "unexpected errors: {:?}",
+        compiled.diagnostics
+    );
+    let js = &compiled.emitted.as_ref().ok_or("missing js")?.code;
+    assert!(
+        js.contains("export const BEFORE_DEF = { x: 42 };"),
+        "1-field shorthand record in comptime fn must emit object literal:\n{js}"
+    );
+    assert!(
+        js.contains("export const FACT_6 = 720;"),
+        "recursive comptime fn must fold to 720:\n{js}"
+    );
+    assert!(
+        js.contains("export const POS_INF = Infinity;"),
+        "positive infinity must emit `Infinity`:\n{js}"
+    );
+    assert!(
+        js.contains("export const NEG_INF = -Infinity;"),
+        "negative infinity must emit `-Infinity`:\n{js}"
+    );
+    assert!(
+        js.contains("export const NOT_NUM = NaN;"),
+        "NaN must emit `NaN`:\n{js}"
+    );
+
+    let res = run_yuzu_e2e("issue11_ctfe_soundness", src)?;
+    assert_eq!(res["boxX"], 42);
+    assert_eq!(res["fact6"], 720);
+    assert_eq!(res["posInfGt"], true);
+    assert_eq!(res["negInfLt"], true);
+    assert_eq!(res["nanNeqSelf"], true);
+    assert_eq!(res["negZeroIsZero"], true);
+    Ok(())
+}
