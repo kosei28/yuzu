@@ -1,0 +1,17 @@
+// mode: check-fail
+
+fn mayFail(flag: Bool) -> Int ! { Throw<[#NotFound]> } {
+  if flag {
+    throw #NotFound;
+  }
+  42
+}
+
+pub fn catchImpossible(flag: Bool) -> Int {
+  try {
+    mayFail(flag)
+  } catch _ {
+    #NotFound => 0,
+    #NeverThrown => 1, //~ ERROR E0411
+  }
+}

@@ -5,7 +5,7 @@ use yuzu_diagnostics::Diagnostic;
 use yuzu_hir::{Literal, Visibility};
 use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn};
 
-use crate::ty::{TyId, TyInterner};
+use crate::ty::{EffectAbi, TyId, TyInterner};
 
 /// Public value/module re-export (`pub use ...` or `pub from "..." use ...`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub struct TirModule {
     pub file: FileId,
     pub items: Vec<TirItem>,
     pub reexports: Vec<TirReexport>,
+    /// Final normalized types of all local variables & parameters in this module (used by `yuzu_analysis`).
+    pub local_tys: FxIndexMap<LocalId, TyId>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +41,25 @@ pub enum TirItem {
     Mod(TirMod),
     Fn(TirFn),
     Const(TirConst),
+    ExternBlock(TirExternBlock),
+}
+
+#[derive(Clone, Debug)]
+pub struct TirExternBlock {
+    pub from: String,
+    pub fns: Vec<TirExternFn>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TirExternFn {
+    pub def_id: DefId,
+    pub name: Symbol,
+    pub visibility: Visibility,
+    pub is_async: bool,
+    pub abi: EffectAbi,
+    pub param_count: usize,
+    /// `true` iff `#JsError` is declared in this `extern fn`'s `Throw` row.
+    pub wraps_js_error: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +85,7 @@ pub struct TirFn {
     pub name: Symbol,
     pub visibility: Visibility,
     pub is_async: bool,
+    pub abi: EffectAbi,
     pub params: Vec<(LocalId, Symbol, TyId)>,
     pub ret_ty: TyId,
     pub body: TirExpr,
@@ -151,6 +173,10 @@ pub enum TirExprKind {
     },
     Call {
         callee: Box<TirExpr>,
+        callee_abi: EffectAbi,
+        is_async_call: bool,
+        /// `true` when directly wrapped in `await f(...)` so `$yuzuSpawn` can be omitted (ADR-0005).
+        immediate_await: bool,
         args: Vec<TirExpr>,
     },
     Block {
@@ -167,12 +193,58 @@ pub enum TirExprKind {
         scrutinee_ty: TyId,
         arms: Vec<TirMatchArm>,
     },
+    Try {
+        body: Box<TirExpr>,
+        catch_binder: Option<(LocalId, Symbol)>,
+        scrutinee_ty: TyId,
+        arms: Vec<TirMatchArm>,
+        caught_all: bool,
+    },
+    PerformAsk,
+    Provide {
+        env: Box<TirExpr>,
+        body: Box<TirExpr>,
+        has_outer_ctx: bool,
+    },
+    Throw(Box<TirExpr>),
+    Await(Box<TirExpr>),
+    /// General Effect ABI adapter between `Pure` and `WithCtx` calling conventions (ADR-0005),
+    /// including higher-order callback parameters and returned function values.
+    EffectAdapt {
+        inner: Box<TirExpr>,
+        outer_abi: EffectAbi,
+        inner_abi: EffectAbi,
+        param_adapts: Vec<FnParamAdapt>,
+        ret_adapt: Option<Box<FnReturnAdapt>>,
+    },
     Closure {
         is_async: bool,
+        abi: EffectAbi,
         params: Vec<(LocalId, Symbol, TyId)>,
         body: Box<TirExpr>,
     },
     Error,
+}
+
+/// Per-parameter ABI adaptation performed inside [`TirExprKind::EffectAdapt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FnParamAdapt {
+    /// Forward argument unchanged.
+    Pass,
+    /// Adapt a function argument from `outer_abi` to `inner_abi`.
+    AdaptFn {
+        outer_abi: EffectAbi,
+        inner_abi: EffectAbi,
+        param_count: usize,
+    },
+}
+
+/// Return-value ABI adaptation performed inside [`TirExprKind::EffectAdapt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnReturnAdapt {
+    pub outer_abi: EffectAbi,
+    pub inner_abi: EffectAbi,
+    pub param_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -195,7 +267,11 @@ pub enum TirStmt {
         cond: TirExpr,
         body: TirExpr,
     },
+    Detach {
+        body: TirExpr,
+    },
     Return(Option<TirExpr>),
+    Throw(TirExpr),
     Break,
     Continue,
     Expr(TirExpr),

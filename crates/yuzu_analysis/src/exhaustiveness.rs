@@ -72,6 +72,7 @@ impl Analyzer<'_> {
                 }
                 TirItem::Const(c) => self.walk_expr(&c.value),
                 TirItem::Fn(f) => self.walk_expr(&f.body),
+                TirItem::ExternBlock(_) => {}
             }
         }
     }
@@ -96,13 +97,16 @@ impl Analyzer<'_> {
                     self.walk_expr(x);
                 }
             }
-            TirExprKind::Unary { expr: inner, .. } => self.walk_expr(inner),
+            TirExprKind::Unary { expr: inner, .. }
+            | TirExprKind::Throw(inner)
+            | TirExprKind::Await(inner)
+            | TirExprKind::EffectAdapt { inner, .. } => self.walk_expr(inner),
             TirExprKind::Binary { lhs, rhs, .. } => {
                 self.walk_expr(lhs);
                 self.walk_expr(rhs);
             }
             TirExprKind::Field { base, .. } => self.walk_expr(base),
-            TirExprKind::Call { callee, args } => {
+            TirExprKind::Call { callee, args, .. } => {
                 self.walk_expr(callee);
                 for a in args {
                     self.walk_expr(a);
@@ -133,7 +137,7 @@ impl Analyzer<'_> {
                 arms,
             } => {
                 self.walk_expr(scrutinee);
-                self.check_match(*scrutinee_ty, arms, expr.span);
+                self.check_match(*scrutinee_ty, arms, expr.span, true);
                 for arm in arms {
                     if let Some(g) = &arm.guard {
                         self.walk_expr(g);
@@ -141,18 +145,43 @@ impl Analyzer<'_> {
                     self.walk_expr(&arm.body);
                 }
             }
+            TirExprKind::Try {
+                body,
+                scrutinee_ty,
+                arms,
+                ..
+            } => {
+                self.walk_expr(body);
+                // Partial catch is valid in `try ... catch`, so only check unreachable arms (W0410)
+                self.check_match(*scrutinee_ty, arms, expr.span, false);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.walk_expr(g);
+                    }
+                    self.walk_expr(&arm.body);
+                }
+            }
+            TirExprKind::Provide { env, body, .. } => {
+                self.walk_expr(env);
+                self.walk_expr(body);
+            }
             TirExprKind::Closure { body, .. } => self.walk_expr(body),
             TirExprKind::Literal(_)
             | TirExprKind::Local(_)
             | TirExprKind::DefRef(_)
             | TirExprKind::StdBuiltin(_)
+            | TirExprKind::PerformAsk
             | TirExprKind::Error => {}
         }
     }
 
     fn walk_stmt(&mut self, stmt: &TirStmt) {
         match stmt {
-            TirStmt::Let { value, .. } | TirStmt::Assign { value, .. } | TirStmt::Expr(value) => {
+            TirStmt::Let { value, .. }
+            | TirStmt::Assign { value, .. }
+            | TirStmt::Expr(value)
+            | TirStmt::Throw(value)
+            | TirStmt::Detach { body: value } => {
                 self.walk_expr(value);
             }
             TirStmt::For { iter, body, .. } => {
@@ -172,9 +201,18 @@ impl Analyzer<'_> {
         }
     }
 
-    fn check_match(&mut self, scrutinee_ty: TyId, arms: &[TirMatchArm], span: Span) {
+    fn check_match(
+        &mut self,
+        scrutinee_ty: TyId,
+        arms: &[TirMatchArm],
+        span: Span,
+        require_exhaustive: bool,
+    ) {
         let head = self.tys.expand_head(scrutinee_ty, &self.transparent_scopes);
         if matches!(self.tys.get(head), TyKind::Error) {
+            return;
+        }
+        if !require_exhaustive && matches!(self.tys.get(head), TyKind::Never) {
             return;
         }
 
@@ -188,8 +226,15 @@ impl Analyzer<'_> {
             // Check usefulness against all prior UNGUARDED rows
             if !self.is_useful(&covered_matrix, &row, &col_tys) {
                 self.diagnostics.push(
-                    Diagnostic::warning(ErrorCode::W0410, "unreachable match arm")
-                        .with_primary_label(arm.span, "this arm will never be reached"),
+                    Diagnostic::warning(
+                        ErrorCode::W0410,
+                        if require_exhaustive {
+                            "unreachable match arm"
+                        } else {
+                            "unreachable catch arm"
+                        },
+                    )
+                    .with_primary_label(arm.span, "this arm will never be reached"),
                 );
             }
 
@@ -199,6 +244,10 @@ impl Analyzer<'_> {
                     covered_matrix.push(vec![expanded]);
                 }
             }
+        }
+
+        if !require_exhaustive {
+            return;
         }
 
         // Check overall exhaustiveness by searching for a witness matching `_` not in `covered_matrix`

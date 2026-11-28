@@ -1,0 +1,10 @@
+// mode: check-fail
+
+fn readCfg() -> Int ! { Ask<{ port: Int }> } {
+  let { port } = perform Ask();
+  port
+}
+
+pub fn missingAsk() -> Int {
+  readCfg() //~ ERROR E0401
+}

@@ -15,6 +15,19 @@ pub struct TyVarId(pub u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowVarId(pub u32);
 
+/// Effect row inference variable identifier (`..?e`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EffVarId(pub u32);
+
+/// 3-tier JS calling convention for functions and closures (ADR-0005).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum EffectAbi {
+    /// Pure or `Throw`-only (no `Ask`, no `..E`): `function f(args...)`
+    Pure,
+    /// Requires `Ask<R>` or carries effect polymorphism `..E`: `function f($ctx, args...)`
+    WithCtx,
+}
+
 /// Whether a row variable stands for a record row or a variant row.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RowKind {
@@ -85,6 +98,12 @@ pub enum GenericArg {
     RowTail(RowTail),
 }
 
+/// Canonical record row fields + tail used inside [`CanonTy`].
+pub type CanonRecordRow = (Vec<(Symbol, CanonTy)>, RowTail);
+
+/// Canonical variant row cases + tail used inside [`CanonTy`].
+pub type CanonVariantRow = (Vec<(Symbol, Option<CanonTy>)>, RowTail);
+
 /// Depth-bounded structural canonical key for coinductive recursion checks on generic aliases/opaques.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CanonTy {
@@ -101,10 +120,18 @@ pub enum CanonTy {
     Task(Box<CanonTy>, Box<CanonTy>),
     Record(Vec<(Symbol, CanonTy)>, RowTail),
     Variant(Vec<(Symbol, Option<CanonTy>)>, RowTail),
-    Fn(bool, Vec<CanonTy>, Box<CanonTy>),
+    Fn(
+        bool,
+        Vec<CanonTy>,
+        Box<CanonTy>,
+        Option<CanonRecordRow>,
+        Option<CanonVariantRow>,
+        EffectTail,
+    ),
     Opaque(DefId, Vec<CanonArg>),
     Extern(DefId, Vec<CanonArg>),
     Alias(DefId, Vec<CanonArg>),
+    Unknown,
     Param(TypeParamId),
     Infer(TyVarId),
     Error,
@@ -120,11 +147,12 @@ pub enum CanonArg {
     RowTail(RowTail),
 }
 
-/// Effect row tail (extensible for M3 effect polymorphism).
+/// Effect row tail (`Closed`, rigid `..E`, or inference `..?e`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EffectTail {
     Closed,
     Param(TypeParamId),
+    Infer(EffVarId),
     Error,
 }
 
@@ -143,6 +171,16 @@ impl EffectRow {
             ask: None,
             throw: None,
             tail: EffectTail::Closed,
+        }
+    }
+
+    /// Determine the JS Effect ABI (ADR-0005): `WithCtx` iff `Ask` or effect row tail is present.
+    #[must_use]
+    pub const fn abi(&self) -> EffectAbi {
+        if self.ask.is_some() || matches!(self.tail, EffectTail::Param(_) | EffectTail::Infer(_)) {
+            EffectAbi::WithCtx
+        } else {
+            EffectAbi::Pure
         }
     }
 }
@@ -204,6 +242,8 @@ pub enum TyKind {
         def_id: DefId,
         args: Vec<GenericArg>,
     },
+    /// Built-in `std:ffi::Unknown` nominal external type.
+    Unknown,
     Param(TypeParamId),
     Infer(TyVarId),
     Error,
@@ -299,6 +339,7 @@ impl TyInterner {
         let mut ty_map: FxIndexMap<TypeParamId, TyId> = fx_index_map();
         let mut rec_map: FxIndexMap<TypeParamId, RecordRow> = fx_index_map();
         let mut var_map: FxIndexMap<TypeParamId, VariantRow> = fx_index_map();
+        let eff_map: FxIndexMap<TypeParamId, EffectRow> = fx_index_map();
         for (&tp, arg) in params.iter().zip(args) {
             match arg {
                 GenericArg::Type(t) => {
@@ -316,7 +357,7 @@ impl TyInterner {
                 }
             }
         }
-        self.substitute_maps(ty, &ty_map, &rec_map, &var_map)
+        self.substitute_maps(ty, &ty_map, &rec_map, &var_map, &eff_map)
     }
 
     /// Substitute using explicit parameter-to-argument maps.
@@ -326,6 +367,7 @@ impl TyInterner {
         ty_map: &FxIndexMap<TypeParamId, TyId>,
         rec_map: &FxIndexMap<TypeParamId, RecordRow>,
         var_map: &FxIndexMap<TypeParamId, VariantRow>,
+        eff_map: &FxIndexMap<TypeParamId, EffectRow>,
     ) -> TyId {
         match self.get(ty).clone() {
             TyKind::Unit
@@ -335,36 +377,37 @@ impl TyInterner {
             | TyKind::Float
             | TyKind::BigInt
             | TyKind::String
+            | TyKind::Unknown
             | TyKind::Infer(_)
             | TyKind::Error => ty,
             TyKind::Param(tp) => ty_map.get(&tp).copied().unwrap_or(ty),
             TyKind::Tuple(elems) => {
                 let ns = elems
                     .into_iter()
-                    .map(|e| self.substitute_maps(e, ty_map, rec_map, var_map))
+                    .map(|e| self.substitute_maps(e, ty_map, rec_map, var_map, eff_map))
                     .collect();
                 self.alloc(TyKind::Tuple(ns))
             }
             TyKind::Array(elem) => {
-                let ne = self.substitute_maps(elem, ty_map, rec_map, var_map);
+                let ne = self.substitute_maps(elem, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Array(ne))
             }
             TyKind::Dict(k, v) => {
-                let nk = self.substitute_maps(k, ty_map, rec_map, var_map);
-                let nv = self.substitute_maps(v, ty_map, rec_map, var_map);
+                let nk = self.substitute_maps(k, ty_map, rec_map, var_map, eff_map);
+                let nv = self.substitute_maps(v, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Dict(nk, nv))
             }
             TyKind::Task { ok, err } => {
-                let nok = self.substitute_maps(ok, ty_map, rec_map, var_map);
-                let nerr = self.substitute_maps(err, ty_map, rec_map, var_map);
+                let nok = self.substitute_maps(ok, ty_map, rec_map, var_map, eff_map);
+                let nerr = self.substitute_maps(err, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Task { ok: nok, err: nerr })
             }
             TyKind::Record(row) => {
-                let nr = self.substitute_record_row(row, ty_map, rec_map, var_map);
+                let nr = self.substitute_record_row(row, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Record(nr))
             }
             TyKind::Variant(row) => {
-                let nr = self.substitute_variant_row(row, ty_map, rec_map, var_map);
+                let nr = self.substitute_variant_row(row, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Variant(nr))
             }
             TyKind::Fn {
@@ -375,42 +418,33 @@ impl TyInterner {
             } => {
                 let np = params
                     .into_iter()
-                    .map(|p| self.substitute_maps(p, ty_map, rec_map, var_map))
+                    .map(|p| self.substitute_maps(p, ty_map, rec_map, var_map, eff_map))
                     .collect();
-                let nr = self.substitute_maps(ret, ty_map, rec_map, var_map);
-                let ask = effects
-                    .ask
-                    .map(|r| self.substitute_record_row(r, ty_map, rec_map, var_map));
-                let throw = effects
-                    .throw
-                    .map(|v| self.substitute_variant_row(v, ty_map, rec_map, var_map));
+                let nr = self.substitute_maps(ret, ty_map, rec_map, var_map, eff_map);
+                let neff = self.substitute_effect_row(effects, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Fn {
                     is_async,
                     params: np,
                     ret: nr,
-                    effects: EffectRow {
-                        ask,
-                        throw,
-                        tail: effects.tail,
-                    },
+                    effects: neff,
                 })
             }
             TyKind::Opaque { def_id, args } => {
-                let nargs = self.substitute_generic_args(args, ty_map, rec_map, var_map);
+                let nargs = self.substitute_generic_args(args, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Opaque {
                     def_id,
                     args: nargs,
                 })
             }
             TyKind::Extern { def_id, args } => {
-                let nargs = self.substitute_generic_args(args, ty_map, rec_map, var_map);
+                let nargs = self.substitute_generic_args(args, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Extern {
                     def_id,
                     args: nargs,
                 })
             }
             TyKind::Alias { def_id, args } => {
-                let nargs = self.substitute_generic_args(args, ty_map, rec_map, var_map);
+                let nargs = self.substitute_generic_args(args, ty_map, rec_map, var_map, eff_map);
                 self.alloc(TyKind::Alias {
                     def_id,
                     args: nargs,
@@ -419,24 +453,72 @@ impl TyInterner {
         }
     }
 
+    pub fn substitute_effect_row(
+        &mut self,
+        effects: EffectRow,
+        ty_map: &FxIndexMap<TypeParamId, TyId>,
+        rec_map: &FxIndexMap<TypeParamId, RecordRow>,
+        var_map: &FxIndexMap<TypeParamId, VariantRow>,
+        eff_map: &FxIndexMap<TypeParamId, EffectRow>,
+    ) -> EffectRow {
+        let mut ask = effects
+            .ask
+            .map(|r| self.substitute_record_row(r, ty_map, rec_map, var_map, eff_map));
+        let mut throw = effects
+            .throw
+            .map(|v| self.substitute_variant_row(v, ty_map, rec_map, var_map, eff_map));
+        let tail = match effects.tail {
+            EffectTail::Param(tp) => {
+                if let Some(sub) = eff_map.get(&tp) {
+                    if let Some(sub_ask) = &sub.ask {
+                        match &mut ask {
+                            Some(cur) => {
+                                for (&k, &v) in &sub_ask.fields {
+                                    cur.fields.entry(k).or_insert(v);
+                                }
+                            }
+                            None => ask = Some(sub_ask.clone()),
+                        }
+                    }
+                    if let Some(sub_throw) = &sub.throw {
+                        match &mut throw {
+                            Some(cur) => {
+                                for (&k, &v) in &sub_throw.cases {
+                                    cur.cases.entry(k).or_insert(v);
+                                }
+                            }
+                            None => throw = Some(sub_throw.clone()),
+                        }
+                    }
+                    sub.tail
+                } else {
+                    EffectTail::Param(tp)
+                }
+            }
+            other => other,
+        };
+        EffectRow { ask, throw, tail }
+    }
+
     fn substitute_generic_args(
         &mut self,
         args: Vec<GenericArg>,
         ty_map: &FxIndexMap<TypeParamId, TyId>,
         rec_map: &FxIndexMap<TypeParamId, RecordRow>,
         var_map: &FxIndexMap<TypeParamId, VariantRow>,
+        eff_map: &FxIndexMap<TypeParamId, EffectRow>,
     ) -> Vec<GenericArg> {
         args.into_iter()
             .map(|a| match a {
                 GenericArg::Type(t) => {
-                    GenericArg::Type(self.substitute_maps(t, ty_map, rec_map, var_map))
+                    GenericArg::Type(self.substitute_maps(t, ty_map, rec_map, var_map, eff_map))
                 }
-                GenericArg::RecordRow(r) => {
-                    GenericArg::RecordRow(self.substitute_record_row(r, ty_map, rec_map, var_map))
-                }
-                GenericArg::VariantRow(v) => {
-                    GenericArg::VariantRow(self.substitute_variant_row(v, ty_map, rec_map, var_map))
-                }
+                GenericArg::RecordRow(r) => GenericArg::RecordRow(
+                    self.substitute_record_row(r, ty_map, rec_map, var_map, eff_map),
+                ),
+                GenericArg::VariantRow(v) => GenericArg::VariantRow(
+                    self.substitute_variant_row(v, ty_map, rec_map, var_map, eff_map),
+                ),
                 GenericArg::RowTail(tail) => match tail {
                     RowTail::Param(tp) => {
                         if let Some(sub) = rec_map.get(&tp) {
@@ -467,10 +549,14 @@ impl TyInterner {
         ty_map: &FxIndexMap<TypeParamId, TyId>,
         rec_map: &FxIndexMap<TypeParamId, RecordRow>,
         var_map: &FxIndexMap<TypeParamId, VariantRow>,
+        eff_map: &FxIndexMap<TypeParamId, EffectRow>,
     ) -> RecordRow {
         let mut fields = fx_index_map();
         for (k, v) in row.fields {
-            fields.insert(k, self.substitute_maps(v, ty_map, rec_map, var_map));
+            fields.insert(
+                k,
+                self.substitute_maps(v, ty_map, rec_map, var_map, eff_map),
+            );
         }
         let tail = match row.tail {
             RowTail::Param(tp) => {
@@ -494,10 +580,11 @@ impl TyInterner {
         ty_map: &FxIndexMap<TypeParamId, TyId>,
         rec_map: &FxIndexMap<TypeParamId, RecordRow>,
         var_map: &FxIndexMap<TypeParamId, VariantRow>,
+        eff_map: &FxIndexMap<TypeParamId, EffectRow>,
     ) -> VariantRow {
         let mut cases = fx_index_map();
         for (tag, payload) in row.cases {
-            let np = payload.map(|p| self.substitute_maps(p, ty_map, rec_map, var_map));
+            let np = payload.map(|p| self.substitute_maps(p, ty_map, rec_map, var_map, eff_map));
             cases.insert(tag, np);
         }
         let tail = match row.tail {
@@ -565,15 +652,38 @@ impl TyInterner {
                 is_async,
                 params,
                 ret,
-                ..
-            } => CanonTy::Fn(
-                *is_async,
-                params
-                    .iter()
-                    .map(|&p| self.canonical_key(p, next))
-                    .collect(),
-                Box::new(self.canonical_key(*ret, next)),
-            ),
+                effects,
+            } => {
+                let ask_canon = effects.ask.as_ref().map(|r| {
+                    let mut fs: Vec<(Symbol, CanonTy)> = r
+                        .fields
+                        .iter()
+                        .map(|(&k, &v)| (k, self.canonical_key(v, next)))
+                        .collect();
+                    fs.sort_by_key(|(k, _)| *k);
+                    (fs, r.tail)
+                });
+                let throw_canon = effects.throw.as_ref().map(|v| {
+                    let mut cs: Vec<(Symbol, Option<CanonTy>)> = v
+                        .cases
+                        .iter()
+                        .map(|(&k, &p)| (k, p.map(|t| self.canonical_key(t, next))))
+                        .collect();
+                    cs.sort_by_key(|(k, _)| *k);
+                    (cs, v.tail)
+                });
+                CanonTy::Fn(
+                    *is_async,
+                    params
+                        .iter()
+                        .map(|&p| self.canonical_key(p, next))
+                        .collect(),
+                    Box::new(self.canonical_key(*ret, next)),
+                    ask_canon,
+                    throw_canon,
+                    effects.tail,
+                )
+            }
             TyKind::Opaque { def_id, args } => {
                 CanonTy::Opaque(*def_id, self.canonical_args(args, next))
             }
@@ -583,6 +693,7 @@ impl TyInterner {
             TyKind::Alias { def_id, args } => {
                 CanonTy::Alias(*def_id, self.canonical_args(args, next))
             }
+            TyKind::Unknown => CanonTy::Unknown,
             TyKind::Param(tp) => CanonTy::Param(*tp),
             TyKind::Infer(v) => CanonTy::Infer(*v),
             TyKind::Error => CanonTy::Error,
@@ -750,6 +861,7 @@ impl TyInterner {
                     .unwrap_or_else(|| format!("type#{}", def_id.0));
                 self.display_named_args(&name, args, interner)
             }
+            TyKind::Unknown => "Unknown".to_owned(),
             TyKind::Param(tp) => self
                 .type_param_names
                 .get(tp)

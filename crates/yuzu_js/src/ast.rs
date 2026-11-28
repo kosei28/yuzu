@@ -61,6 +61,12 @@ pub enum JsStmt {
         iter: JsExpr,
         body: Vec<JsStmt>,
     },
+    TryCatch {
+        try_body: Vec<JsStmt>,
+        catch_param: String,
+        catch_body: Vec<JsStmt>,
+    },
+    Throw(JsExpr),
     Return(Option<JsExpr>),
     Break,
     Continue,
@@ -104,6 +110,7 @@ pub enum JsExpr {
         op: &'static str,
         expr: Box<JsExpr>,
     },
+    Await(Box<JsExpr>),
     Binary {
         op: &'static str,
         lhs: Box<JsExpr>,
