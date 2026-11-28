@@ -62,7 +62,11 @@ pub fn is_js_reserved(ident: &str) -> bool {
 /// Escape a JS identifier binding name if it collides with JS reserved words or internal `$` prefix.
 #[must_use]
 pub fn sanitize_ident(raw: &str) -> String {
-    if is_js_reserved(raw) || raw.starts_with("$yuzu") || raw.starts_with("$tmp") {
+    if is_js_reserved(raw)
+        || raw.starts_with("$yuzu")
+        || raw.starts_with("$tmp")
+        || raw.starts_with("$imp")
+    {
         format!("${raw}")
     } else {
         raw.to_owned()

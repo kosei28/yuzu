@@ -1,0 +1,5 @@
+from "./a.yuzu" use { fromA };
+
+pub fn fromB() -> Int {
+  fromA() + 1
+}

@@ -682,6 +682,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 
 [[package]]
+name = "yuzu_analysis"
+version = "0.1.0"
+dependencies = [
+ "yuzu_base",
+ "yuzu_diagnostics",
+ "yuzu_hir",
+ "yuzu_resolve",
+ "yuzu_syntax",
+ "yuzu_ty",
+]
+
+[[package]]
 name = "yuzu_base"
 version = "0.1.0"
 dependencies = [
@@ -717,8 +729,10 @@ dependencies = [
 name = "yuzu_driver"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
  "thiserror",
+ "yuzu_analysis",
  "yuzu_base",
  "yuzu_diagnostics",
  "yuzu_hir",
@@ -744,6 +758,7 @@ dependencies = [
 name = "yuzu_js"
 version = "0.1.0"
 dependencies = [
+ "yuzu_analysis",
  "yuzu_base",
  "yuzu_diagnostics",
  "yuzu_hir",
@@ -792,6 +807,7 @@ name = "yuzu_ty"
 version = "0.1.0"
 dependencies = [
  "la-arena",
+ "proptest",
  "yuzu_base",
  "yuzu_diagnostics",
  "yuzu_hir",

@@ -1,0 +1,18 @@
+// mode: check-fail
+// expect-error: E0320, E0341
+
+pub mod Email {
+  pub opaque type T = String;
+
+  pub fn make(raw: String) -> T {
+    raw
+  }
+}
+
+pub fn badAssign() -> Email::T {
+  "raw@example.com" //~ ERROR E0320
+}
+
+pub fn badEq(a: Email::T, b: Email::T) -> Bool {
+  a == b //~ ERROR E0341
+}

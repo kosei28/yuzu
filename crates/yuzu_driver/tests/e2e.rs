@@ -296,3 +296,222 @@ pub fn main() -> {
     assert_eq!(res["reexported"], 42);
     Ok(())
 }
+
+#[test]
+fn e2e_rows_variants_match_opaque_recursive_execute_on_nodejs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+pub type JsonValue = [
+  | #Null
+  | #Bool(Bool)
+  | #Num(Float)
+  | #Str(String)
+  | #Arr(Array<JsonValue>)
+  | #Obj(Dict<String, JsonValue>)
+];
+
+fn attachAudit<..R>(rec: { ..R }, now: Int) -> { updatedAt: Int, ..R } {
+  { ...rec, updatedAt: now }
+}
+
+fn unwrapOrSkip<T, ..Rest>(state: [#Idle | #Ready(T) | ..Rest]) -> Option<[..Rest]> {
+  match state {
+    #Idle     => #None,
+    #Ready(_) => #None,
+    other     => #Some(other),
+  }
+}
+
+pub mod Email {
+  pub opaque type T = String;
+
+  pub fn make(raw: String) -> T {
+    raw
+  }
+
+  pub fn toStr(e: T) -> String {
+    e
+  }
+
+  pub fn eq(a: T, b: T) -> Bool {
+    a == b
+  }
+}
+
+pub fn default() -> Int {
+  77
+}
+
+fn classify(resp: [#Ok({ name: String, score: Int }) | #Err([#NotFound | #Forbidden]) | #Pending]) -> String {
+  match resp {
+    #Ok({ name, .. }) if name != "" => "Hello, " ++ name,
+    #Ok(_)                          => "Hello, anonymous",
+    #Err(#NotFound | #Forbidden)    => "Access denied",
+    #Pending                        => "Waiting",
+  }
+}
+
+fn findFirstBreak(xs: Array<[#Stop | #Skip | #Keep(Int)]>) -> Int {
+  let mut sum = 0;
+  for item in xs {
+    match item {
+      #Stop    => { break; }
+      #Skip    => (),
+      #Keep(n) => { sum = sum + n; }
+    }
+  }
+  sum
+}
+
+pub fn main() -> {
+  auditSum: Int,
+  narrowed: String,
+  greetNamed: String,
+  greetAnon: String,
+  denied: String,
+  waiting: String,
+  loopBreakSum: Int,
+  emailSame: Bool,
+  jsonEq: Bool,
+  unitPayloadHasValue: Bool,
+  zeroArgHasNoValue: Bool,
+  reservedExport: Int,
+} {
+  let r = attachAudit({ id: 10 }, 32);
+  let auditSum = r.id + r.updatedAt;
+
+  let rem: Option<[#Failed(String)]> = unwrapOrSkip(#Failed("timeout"));
+  let narrowed = match rem {
+    #Some(#Failed(msg)) => msg,
+    #None               => "none",
+  };
+
+  let greetNamed = classify(#Ok({ name: "Yuzu", score: 10 }));
+  let greetAnon = classify(#Ok({ name: "", score: 0 }));
+  let denied = classify(#Err(#Forbidden));
+  let waiting = classify(#Pending);
+  let loopBreakSum = findFirstBreak([#Keep(3), #Skip, #Keep(4), #Stop, #Keep(100)]);
+
+  let e1 = Email::make("a@b.dev");
+  let e2 = Email::make("a@b.dev");
+  let emailSame = Email::eq(e1, e2);
+
+  let j1: JsonValue = #Arr([#Null, #Str("ok"), #Bool(true)]);
+  let j2: JsonValue = #Arr([#Null, #Str("ok"), #Bool(true)]);
+  let jsonEq = j1 == j2;
+
+  let unitTag: [#UnitTag(Unit)] = #UnitTag(());
+  let zeroTag: [#ZeroTag] = #ZeroTag;
+  let unitPayloadHasValue = match unitTag {
+    #UnitTag(()) => true,
+  };
+  let zeroArgHasNoValue = match zeroTag {
+    #ZeroTag => true,
+  };
+
+  let reservedExport = default();
+
+  {
+    auditSum,
+    narrowed,
+    greetNamed,
+    greetAnon,
+    denied,
+    waiting,
+    loopBreakSum,
+    emailSame,
+    jsonEq,
+    unitPayloadHasValue,
+    zeroArgHasNoValue,
+    reservedExport,
+  }
+}
+"#;
+
+    let res = run_yuzu_e2e("m2_rows_variants_opaque", src)?;
+    assert_eq!(res["auditSum"], 42);
+    assert_eq!(res["narrowed"], "timeout");
+    assert_eq!(res["greetNamed"], "Hello, Yuzu");
+    assert_eq!(res["greetAnon"], "Hello, anonymous");
+    assert_eq!(res["denied"], "Access denied");
+    assert_eq!(res["waiting"], "Waiting");
+    assert_eq!(res["loopBreakSum"], 7);
+    assert_eq!(res["emailSame"], true);
+    assert_eq!(res["jsonEq"], true);
+    assert_eq!(res["unitPayloadHasValue"], true);
+    assert_eq!(res["zeroArgHasNoValue"], true);
+    assert_eq!(res["reservedExport"], 77);
+    Ok(())
+}
+
+#[test]
+fn e2e_multifile_project_opaque_boundary_and_cycle_detection()
+-> Result<(), Box<dyn std::error::Error>> {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let projects_root = manifest_dir.join("../../tests/projects");
+
+    // 1. Build and execute multi-file `opaque_boundary` project on Node.js
+    let entry = projects_root.join("opaque_boundary/src/main.yuzu");
+    let out_dir = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_opaque_proj", std::process::id()));
+    let _ = fs::remove_dir_all(&out_dir);
+
+    let (res, mjs_path) = build_file(&entry, &out_dir)?;
+    assert!(
+        !res.has_errors(),
+        "unexpected errors in opaque_boundary/main.yuzu: {:?}",
+        res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing entry .mjs")?;
+
+    let runner = format!(
+        "import * as m from {}; const res = await m.main(); console.log(JSON.stringify(res));",
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for opaque_boundary:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(val["ok"], "alice@yuzu.dev");
+    assert_eq!(val["missing"], true);
+    assert_eq!(val["sub"], "bob@yuzu.dev");
+    let _ = fs::remove_dir_all(&out_dir);
+
+    // 2. Verify cross-file opaque violation fails with E0320
+    let bad_entry = projects_root.join("opaque_boundary/src/bad.yuzu");
+    let bad_res = yuzu_driver::compile_project_entry(&bad_entry, false)?;
+    assert!(
+        bad_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0320),
+        "expected E0320, got {:?}",
+        bad_res.diagnostics
+    );
+
+    // 3. Verify circular file import fails with E0201
+    let cycle_entry = projects_root.join("cycle_error/src/a.yuzu");
+    let cycle_res = yuzu_driver::compile_project_entry(&cycle_entry, false)?;
+    assert!(
+        cycle_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0201),
+        "expected E0201, got {:?}",
+        cycle_res.diagnostics
+    );
+    Ok(())
+}

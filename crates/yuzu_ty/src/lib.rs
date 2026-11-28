@@ -1,12 +1,12 @@
-//! Static type system, unification, deferred operator resolution, and Typed IR (TIR).
+//! Static type checking, Rémy row unification with Lacks, polymorphic variants, opaque types,
+//! guarded recursive type aliases, and Typed IR (TIR).
 //!
 //! # Preconditions
 //! - Depends only on `yuzu_base`, `yuzu_diagnostics`, `yuzu_hir`, `yuzu_resolve`, and `la-arena`.
 //!
 //! # Postconditions
-//! - Every TIR expression carries a resolved [`TyId`] (no unresolved inference variables remain
-//!   when no error diagnostics are emitted).
-//! - All overloaded operators (`+`, `-`, `*`, `<`, `++`, `==`) are resolved to explicit typed ops.
+//! - Emits a complete [`TirProject`] / [`TirModule`] with resolved operators, normalized row
+//!   types, and structured `E03xx` diagnostics on violations.
 
 #![forbid(unsafe_code)]
 
@@ -15,9 +15,11 @@ pub mod tir;
 pub mod ty;
 pub mod unify;
 
-pub use infer::{CheckOutput, check_module};
+pub use infer::{CheckOutput, check_module, check_project};
 pub use tir::*;
 pub use ty::{
-    EffectRow, EffectTail, RecordRow, RowTail, TyId, TyInterner, TyKind, TyVarId, VariantRow,
+    AliasDefInfo, EffectRow, EffectTail, GenericArg, OpaqueDefInfo, RecordRow, RowKind, RowTail,
+    RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
 };
-pub use yuzu_resolve::{DefId, LocalId, StdBuiltinFn};
+pub use unify::UnifyTable;
+pub use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn, TypeParamId};

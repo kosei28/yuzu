@@ -1,0 +1,21 @@
+pub mod Email {
+  pub opaque type T = String;
+
+  pub mod Sub {
+    pub fn wrap(raw: String) -> T {
+      raw
+    }
+  }
+
+  pub fn parse(raw: String) -> Option<T> {
+    if String::contains(raw, "@") {
+      #Some(raw)
+    } else {
+      #None
+    }
+  }
+
+  pub fn toStr(e: T) -> String {
+    e
+  }
+}

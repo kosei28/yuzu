@@ -74,6 +74,7 @@ pub struct ConstDecl {
 #[derive(Clone, Debug)]
 pub struct UseDecl {
     pub from: Option<String>,
+    pub from_range: Option<TextRange>,
     pub bindings: Vec<ImportBinding>,
 }
 
@@ -81,6 +82,8 @@ pub struct UseDecl {
 pub struct ImportBinding {
     pub path: Vec<Symbol>,
     pub alias: Symbol,
+    /// `true` for whole-file module binding (`from "./a.yuzu" use Foo [as Bar];`).
+    pub is_namespace: bool,
     pub range: TextRange,
 }
 

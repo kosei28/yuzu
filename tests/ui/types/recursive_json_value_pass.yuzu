@@ -1,0 +1,25 @@
+// mode: build-pass
+
+pub type JsonValue = [
+  | #Null
+  | #Bool(Bool)
+  | #Num(Float)
+  | #Str(String)
+  | #Arr(Array<JsonValue>)
+  | #Obj(Dict<String, JsonValue>)
+];
+
+pub fn describe(v: JsonValue) -> String {
+  match v {
+    #Null   => "null",
+    #Bool(b) => if b { "true" } else { "false" },
+    #Num(_) => "num",
+    #Str(s) => s,
+    #Arr(_) => "arr",
+    #Obj(_) => "obj",
+  }
+}
+
+pub fn same(a: JsonValue, b: JsonValue) -> Bool {
+  a == b
+}

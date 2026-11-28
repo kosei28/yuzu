@@ -1,0 +1,14 @@
+from "#/domain/email.yuzu" use { Email };
+
+pub fn main() -> { ok: String, missing: Bool, sub: String } {
+  let ok = match Email::parse("alice@yuzu.dev") {
+    #Some(e) => Email::toStr(e),
+    #None    => "invalid",
+  };
+  let missing = match Email::parse("no-at-sign") {
+    #Some(_) => false,
+    #None    => true,
+  };
+  let sub = Email::toStr(Email::Sub::wrap("bob@yuzu.dev"));
+  { ok, missing, sub }
+}

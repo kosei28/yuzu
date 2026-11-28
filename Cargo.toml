@@ -8,6 +8,7 @@ members = [
     "crates/yuzu_std",
     "crates/yuzu_resolve",
     "crates/yuzu_ty",
+    "crates/yuzu_analysis",
     "crates/yuzu_js",
     "crates/yuzu_driver",
     "crates/yuzu_cli",
@@ -45,6 +46,7 @@ yuzu_hir = { version = "0.1.0", path = "crates/yuzu_hir" }
 yuzu_std = { version = "0.1.0", path = "crates/yuzu_std" }
 yuzu_resolve = { version = "0.1.0", path = "crates/yuzu_resolve" }
 yuzu_ty = { version = "0.1.0", path = "crates/yuzu_ty" }
+yuzu_analysis = { version = "0.1.0", path = "crates/yuzu_analysis" }
 yuzu_js = { version = "0.1.0", path = "crates/yuzu_js" }
 yuzu_driver = { version = "0.1.0", path = "crates/yuzu_driver" }
 yuzu_test_harness = { version = "0.1.0", path = "crates/yuzu_test_harness" }

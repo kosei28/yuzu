@@ -10,7 +10,10 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+yuzu_analysis.workspace = true
 yuzu_base.workspace = true
 yuzu_diagnostics.workspace = true
 yuzu_hir.workspace = true
