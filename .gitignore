@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Yuzu build outputs
+/dist/
+/_std/
+
+# Unreviewed insta snapshots
+*.snap.new
+
+# OS & Editors
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.swp
+*.swo
+
+# Local secrets & env
+.env
+.env.*
+*.pem
+*.key

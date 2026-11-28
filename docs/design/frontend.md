@@ -1,0 +1,178 @@
+# フロントエンド設計（Lexer / Parser / HIR / 名前解決）
+
+本ドキュメントは、ソーステキスト（`.yuzu`）から名前解決済み HIR とモジュールグラフを構築するフロントエンド群（`yuzu_syntax`, `yuzu_hir`, `yuzu_resolve`）の詳細設計を定義します。  
+対応仕様：[`language-spec.md` §2, §4, §6, §11](../spec/language-spec.md)
+
+---
+
+## 1. 字句解析（`yuzu_syntax::lexer`）
+
+### 設計原則
+- 入力 `&str` に対して 1 パス・ゼロコピー（`Token { kind: SyntaxKind, len: TextSize }` のみ出力）で動作する。
+- **空白・改行・コメントを破棄せずトークン（Trivia）として保持**し、Lossless CST へそのまま流し込む。
+- 不正文字や未終端文字列・未終端コメントに遭遇してもパニックせず、`SyntaxKind::Error` トークンと診断イベントを発行して継続する。
+
+### 固有トークン規則
+
+| トークン種別 | 規則・エッジケース処理 |
+| :--- | :--- |
+| **行コメント / Doc コメント** | `///`（かつ 4 文字目が `/` でない）は `DOC_COMMENT`。`//` や `////...` は通常の `LINE_COMMENT`。 |
+| **ブロックコメント** | `/*` 〜 `*/` をネスト深度カウンタ（`depth: u32`）で追跡。EOF 到達時に `depth > 0` なら未終端エラー診断を出す。 |
+| **予約語と識別子** | `[A-Za-z_][A-Za-z0-9_]*` を読み取り、仕様 §2.2 の 32 予約語テーブルで完全一致判定。 |
+| **バリアントタグ** | `#` 直後に `[A-Za-z_][A-Za-z0-9_]*` が続く場合、単一トークン `VARIANT_TAG`（例：`#Some`）とする。`#` 単独や空白後続は字句エラー。 |
+| **数値リテラル** | ・整数：`0x[0-9a-fA-F_]+`, `[0-9][0-9_]*` → `INT_LIT`<br>・`BigInt`：整数直後に `n` → `BIGINT_LIT`<br>・浮動小数：`[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?` または `[0-9][0-9_]*[eE][+-]?[0-9_]+` → `FLOAT_LIT`<br>※ `1.toString()` 等との誤認を避けるため、`.` の直後が数字の場合のみ小数点として消費する。 |
+| **文字列リテラル** | `"` で囲まれた UTF-8 文字列。エスケープ `\n`, `\r`, `\t`, `\\`, `\"`, `\u{...}` を検証（構文木では生テキストを保持し、デコードと不正エスケープ検証は HIR ローワリング時に行う）。 |
+| **記号・演算子** | `...`（スプレッド）, `..`（行変数・パターン残余）, `::`, `->`, `=>`, `\|>`, `++`, `==`, `!=`, `<=`, `>=`, `&&`, `\|\|` を最長一致で切り出す。 |
+
+> **安全整数範囲の検査**: `INT_LIT` の値解析は HIR ローワリング時に行い、単項 `-` との組み合わせを考慮したうえで `-(2^53 - 1) <= v <= (2^53 - 1)` を検証する。
+
+---
+
+## 2. 構文解析と Lossless CST（`yuzu_syntax::parser`）
+
+### イベント駆動パーサ + `rowan` 構成
+`rust-analyzer` と同じ **Event-based Parser** パターンを採用します（[ADR-0002](../adr/0002-lossless-cst-with-arena-hir.md)）。
+
+```text
+Token Stream ──▶ Parser (Vec<Event>) ──▶ TreeSink (Trivia 付与 + GreenNodeBuilder) ──▶ SyntaxNode (rowan)
+                                                                                         │
+                                                                                         ▼
+                                                                                 Typed AST Wrappers
+```
+
+- パーサ本体は `Trivia`（空白・通常コメント）を自動的に読み飛ばし、`StartNode` / `Token` / `FinishNode` / `Error` イベント列のみを生成する。
+- `TreeSink` が `GreenNode` 構築時に Trivia を適切なノード境界に再接続し、元のソースと完全一致する Lossless CST を構築する。
+- `///` ドキュメントコメントは直後の `Item` ノードの先頭子要素として取り込む。
+
+### 式の優先順位（Pratt Parsing）
+仕様 §4.1 の 9 段階優先順位をそのまま Binding Power テーブルへ写像します。
+
+| 優先順位 | 演算子 | 結合性 | Left BP | Right BP |
+| :--- | :--- | :--- | :---: | :---: |
+| 9 | `\|>` | 左 | 10 | 11 |
+| 8 | `\|\|` | 左 | 20 | 21 |
+| 7 | `&&` | 左 | 30 | 31 |
+| 6 | `==`, `!=` | 非結合（※連鎖は構文エラー） | 40 | 40 |
+| 5 | `<`, `<=`, `>`, `>=` | 非結合（※連鎖は構文エラー） | 50 | 50 |
+| 4 | `+`, `-`, `++` | 左 | 60 | 61 |
+| 3 | `*`, `/` | 左 | 70 | 71 |
+| 2 | `!`, `-`, `await`（前置単項） | 右 | — | 80 |
+| 1 | `.field`, `(args)`, `<TypeArgs>(args)`（後置） | 左 | 90 | — |
+
+> **非結合演算子の扱い**: `a == b == c` や `a < b < c` は、`a == b` を構文木として解析しつつ、直後に同階層の比較演算子が続いた場合に「比較演算子は連鎖できません（括弧で明示するか `&&` を使用してください）」と明確な構文エラーを出す。
+
+### 曖昧構文の決定的な先読み規則
+
+Yuzu には LR パーサが苦手とする 4 つの局所曖昧性があるため、トークン先読み（Checkpointing / Lookahead）規則を明文化します。
+
+1. **型引数付き関数呼び出し `f<T, U>(x)` vs 比較式 `f < T`**:
+   - 後置位置で `<` に遭遇した場合、軽量な投機的スキャナ `is_type_arg_list_before_call()` を走らせる。
+   - ネストした `<...>`, `(...)`, `{...}`, `[...]` の対応を追い、対応する `>` の直後が `(` である場合のみ `CallExpr` の型引数リストとして解析する。そうでなければ比較演算子 `<` として Pratt ループへ戻す。
+2. **クロージャ `(x, y) => expr` / `(x: Int) -> Int { ... }` vs タプル/括弧式 `(x, y)`**:
+   - `(` 開始時、対応する `)` の直後が `=>` または `->`（戻り値型・エフェクト注釈付きクロージャ）または `{`（ブロック本体クロージャ）であれば `ClosureExpr` として解析する。`async (` は無条件で `ClosureExpr`。
+3. **レコードリテラル `{ a: 1, b }` vs ブロック式 `{ let x = 1; x }`**:
+   - 式位置での `{` 直後を先読みする：
+     - `{}`（空） → 空レコードリテラル（型 `{}`）
+     - `{ ...` → スプレッド付きレコードリテラル
+     - `{ Ident :` → フィールド付きレコードリテラル
+     - `{ Ident ,` または `{ Ident }` → 短縮レコードリテラル（単一 `{ x }` がブロックか短縮レコードか紛らわしいため、**`{ x }` はブロック式（変数 `x` を評価するブロック）とし、1 フィールド短縮レコードは `{ x: x }` または末尾カンマ `{ x, }` とする**規則を明文化して曖昧さを完全排除する！）
+     - 上記以外 → `BlockExpr`
+4. **再代入文 `x = expr;` vs 式文 `expr;`**:
+   - `Stmt` 先頭が `Ident` に続いて `=`（`==` ではない）の場合、`AssignStmt` として解析する。
+
+### エラー回復戦略
+- **Item レベル同期点**: `pub`, `mod`, `type`, `opaque`, `const`, `fn`, `async`, `comptime`, `from`, `use`, `extern`, `}`
+- **Stmt レベル同期点**: `;`, `}`, `let`, `const`, `for`, `while`, `detach`, `return`, `throw`, `break`, `continue`
+- **区切りリスト（引数・フィールド・要素）**: 要素パース失敗時は次の `,` または閉じ括弧までスキップして `Error` ノードで包み、残りの要素を継続解析する。
+
+---
+
+## 3. HIR と AST → HIR ローワリング（`yuzu_hir`）
+
+CST はツール向けには最適ですが、型検査や Comptime で直接扱うには冗長です。`yuzu_hir` で純粋な意味構造（HIR）へ変換します。
+
+### アリーナ設計と SourceMap
+
+```rust
+pub struct ModuleHir {
+    pub module_id: ModuleId,
+    pub items: Vec<ItemId>,
+    pub exprs: Arena<Expr>,
+    pub stmts: Arena<Stmt>,
+    pub pats: Arena<Pat>,
+    pub types: Arena<TypeExpr>,
+    pub source_map: HirSourceMap,
+}
+
+pub enum ExprOrigin {
+    Direct(TextRange),
+    /// `lhs |> f(args)` から脱糖された呼び出し（診断時に元のパイプ位置を指せる）
+    DesugaredPipe { pipe_span: TextRange, callee_span: TextRange },
+    /// `{ x, }` から脱糖されたフィールド値
+    RecordShorthand(TextRange),
+    /// 省略された `-> Unit`
+    ImplicitUnit(TextRange),
+}
+```
+
+### HIR ローワリングで行う脱糖（構文糖衣のみ）
+1. **パイプ演算子**: 右辺は必ず呼び出し形 `PipeTarget` とし（括弧なしの `x |> f` は構文エラー）、`x |> f(a, b)` → `Call { callee: f, args: [x, a, b] }`、`x |> f()` → `Call { callee: f, args: [x] }` へ統一脱糖する（`ExprOrigin::DesugaredPipe` を記録）。
+2. **レコード短縮記法**: `{ id, count }` → `{ id: Path(id), count: Path(count) }`。
+3. **省略された戻り値型**: `fn f(x: Int) { ... }` → 戻り値型 `TypeExpr::Unit` を補完。
+4. **`use` ツリー平坦化**: `from "#/a.yuzu" use Token::{Claims, verify as v};` および `use internalId::{...};`（`UseDecl = [ "from" StringLit ] "use" UseTree ";"`）を個別の `ImportBinding` リストへ展開し、名前解決を単純化。
+5. **数値・文字列リテラルの検証と正規化**: エスケープ解決、アンダースコア除去、`Int` の安全整数範囲検査（単項 `-` 付きリテラルを特別扱いして `-9007199254740991` を正しく受理）。
+6. **Doc コメントのアイテム紐付け**: 宣言直前の `DOC_COMMENT` を連結し `ItemDoc` として保持。
+
+> **重要**: `match`, `try ... catch`, `provide`, `perform Ask()`, `comptime if/for`, `async`/`await`, `detach` は HIR では脱糖せず**第一級ノードとして保持**する。型検査・網羅性検査・エラーメッセージの正確性を損なわないためである。
+
+---
+
+## 4. モジュールグラフと名前解決（`yuzu_resolve`）
+
+### Phase 1: ファイル間モジュールグラフ構築（DAG 検証）
+
+1. エントリーポイントまたは `yuzu.json` のソースルートから `from "<specifier>"` を収集し、プレフィックスで一意解決する（拡張子省略・ディレクトリ探索なし）：
+   - `"./*.yuzu"`, `"../*.yuzu"` → 現在ファイルの親ディレクトリ基準で正規化（`.` / `..` 解決後、拡張子 `.yuzu` 必須）。
+   - `"#/*.yuzu"` → `yuzu.json` の `srcDir` 基準（既定値 `"src"`）。
+   - `"std:*"` → `yuzu_std` 組み込みモジュールテーブルから解決（不明な名前はエラー）。
+   - `"npm:*"` → 外部パッケージノード（`extern` ブロックのみ許可。通常の `from "npm:..." use ...` は仕様 §6.3 に従いエラーとし、`extern` ブロックでの宣言を案内）。
+2. DFS によりトポロジカルソートを実行し、**後退辺（循環参照 `A.yuzu -> B.yuzu -> A.yuzu`）を検出したら、循環に関与するすべての `from` 文のスパンを連鎖表示する診断エラー `E0201` を発行**する。
+
+### Phase 2: 単一ファイル内のスコープ・可視性・名前解決
+
+仕様 §6.1〜6.3 に基づく厳格な名前空間モデルを採用します。
+
+- **名前空間の分離**:
+  - **値名前空間（Value NS）**: ローカル変数、引数、`fn`、`async fn`、`comptime fn`、`const`、`extern fn`
+  - **型名前空間（Type NS）**: `type`、`opaque type`、`extern type`、型パラメータ `T`、行パラメータ `..R`
+  - **モジュール名前空間（Module NS）**: インライン `mod`、ファイル別名インポート（`from "..." use Auth;`）
+  - （※同名の `mod Email` と `type Email` 等を将来どう扱うか混乱を避けるため、同一モジュールスコープ内で Module NS と Type NS の同名衝突は禁止または警告とするのが保守的。仕様 §3.4 では `mod Email { pub opaque type T = String; }` の慣用パターンを想定しているため、Module/Type 分離または統一を明確化：同一スコープでの同一名の重複定義はエラーとする。）
+- **インライン `mod` のレキシカルスコープ**:
+  - 各 `mod Name { ... }` は親スコープへのリンク（`parent: Option<ScopeId>`）を持つ**通常のレキシカルスコープ**を形成する。
+  - 外側のスコープで定義・`use` された識別子は、インライン `mod` 内部から直接参照可能（内側で同名定義がある場合は内側優先のシャドーイングとなる）。
+  - 一方、モジュールの**外側から内側**への参照（`Email::...`）は `pub` が付与された要素のみを許可する。
+  - `from` を伴わない `use`（例：`pub use internalId::{...};`, `pub use { RawId as UserId };`）は常に現在スコープを起点として解決する。
+  - すべてのファイルの最外側親スコープとして組み込み `std:prelude` を自動導入する（型：`Unit`, `Never`, `Bool`, `Int`, `Float`, `BigInt`, `String`, `Array`, `Dict`, `Task`, `Option`, `Result`／値モジュール：`Int`, `Float`, `BigInt`, `String`, `Array`, `Dict`, `Option`, `Result`, および `comptime` 文脈限定の `Compile`）。
+- **可視性（`pub` / `pub use`）と再公開**:
+  - すべての宣言はデフォルトで非公開（定義モジュール内のみ可視）。
+  - 親モジュールからは子 `mod` の `pub` 要素のみ参照可能。
+  - `pub use` / `pub from ... use` はターゲットが可視である場合のみ許可し、非公開型を `pub fn` のシグネチャに露出する **Private-in-Public** を静的エラー（`E0208`）として検出する。
+- **ワイルドカード禁止と単一ファイル衝突判定**:
+  - `*` インポートが存在しないため、同一スコープ内の重複束縛はすべてそのファイルの解析だけで O(1) 判定できる。
+- **シャドーイング規則**:
+  - 同一ブロック内の `let` によるローカル変数のシャドーイングは許可（イミュータブル変換パターン `let x = parse(x);` が自然に書けるため）。
+  - モジュールトップレベル宣言同士の重複名はエラー。
+
+### 名前解決の出力
+すべての `Path` に `Res` を付与します：
+
+```rust
+pub enum Res {
+    Local(LocalId),
+    Def(DefKind, DefId),        // Fn, Const, TypeAlias, OpaqueType, ExternType, ExternFn, Module
+    TypeParam(TypeParamId),     // T, ..R, comptime T: type
+    Prim(PrimTy),               // Unit, Never, Bool, Int, Float, BigInt, String, Array, Task
+    BuiltinEffect(EffectKind),  // Ask, Throw
+    Error,                      // エラー回復用センチネル
+}
+```

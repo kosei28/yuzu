@@ -1,0 +1,157 @@
+# コンパイル時評価・特殊化設計（`yuzu_comptime`）
+
+本ドキュメントは、Yuzu の単一言語コンパイル時計算（`comptime fn`、`const`、`comptime T: type`、`comptime if` / `comptime for`、`std:type` リフレクション、`std:json` 展開）の詳細設計を定義します。  
+対応仕様：[`language-spec.md` §7, §8.2](../spec/language-spec.md) / 関連 ADR：[ADR-0004](../adr/0004-interleaved-comptime-specialization.md)
+
+---
+
+## 1. Comptime の 2 つの役割と設計原則
+
+Yuzu の `comptime` は、複雑なマクロ構文や型レベル専用言語を導入せずに、以下の 2 つを通常の Yuzu 構文だけで統一実現します。
+
+1. **CTFE（Compile-Time Function Evaluation / 定数評価）**:
+   - `const` 初期化式および `comptime fn`（例：`Port::lit(8080)`）をコンパイル時に決定論的に実行し、定数値へ畳み込む。条件違反時は `Compile::error(msg)` で呼び出し元スパンを指すコンパイルエラーを発行する。
+2. **型リフレクション付き部分評価・特殊化（Monomorphization / Specialization）**:
+   - `comptime T: type` パラメータを持つ関数（例：`Json::decode<CreateOrderInput>(rawBody)`）を、具体的な型 `T` に対して特殊化し、`comptime if` / `comptime for` / `std:type` 呼び出しを展開して通常の具体的な関数（TIR）を生成する。
+
+### 絶対に守るべき 4 つの不変条件
+- **完全決定論**: ネットワーク・ファイルシステム・時刻・乱数・FFI・`async` は `comptime` 内で一切禁止。同一入力は常に同一結果になる。
+- **必ず終了する（Termination）**: ステップ数上限（燃料制）・再帰深度上限・特殊化深度上限により、無限ループや無限型展開でコンパイラがハングしない。
+- **不透明型の完全保護**: `std:type` リフレクションは不透明型の定義モジュール外から基底型や内部構造を絶対に覗けない（公開規約関数 `hasDecl` / `callDecl` のみ許可）。
+- **型検査との協調（Interleaving）**: 特殊化で生成されたコードが持つ `Throw<E>` / `Ask<R>` エフェクトは、呼び出し元の型検査へ正確に返却される。
+
+---
+
+## 2. 値評価エンジン（CTFE）
+
+### 2.1 `ComptimeValue` 表現
+
+```rust
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComptimeValue {
+    Unit,
+    Bool(bool),
+    Int(i64),                        // 安全整数範囲 -(2^53 - 1)..=(2^53 - 1) を厳密検査
+    Float(f64),
+    BigInt(num_bigint::BigInt),
+    String(String),
+    Tuple(Vec<ComptimeValue>),
+    Array(Vec<ComptimeValue>),
+    Record(FxIndexMap<Symbol, ComptimeValue>),
+    Variant {
+        tag: Symbol,
+        payload: Option<Box<ComptimeValue>>,
+    },
+    /// 不透明型の定数値（例：Port::lit(8080) の結果）
+    Opaque {
+        def_id: OpaqueTypeId,
+        inner: Box<ComptimeValue>,
+    },
+    /// 型リフレクション用の第一級型値（実行時値としては消去される）
+    TypeVal(TyId),
+    /// Type::fields / Type::variants が返すメタデータ
+    FieldMeta { name: String, ty: TyId },
+    VariantMeta { tag: String, payload_ty: Option<TyId> },
+}
+```
+
+### 2.2 燃料管理（`FuelBudget`）
+
+```rust
+pub struct FuelBudget {
+    pub remaining_steps: u64,        // デフォルト: 100_000（CLI --comptime-limit で上書き可）
+    pub max_call_depth: u32,         // デフォルト: 256
+    pub max_specializations: u32,    // デフォルト: 1_024（1 モジュールあたり）
+}
+```
+
+- 各式評価・ループ反復・関数呼び出しごとに `consume_step()` を呼び出し、0 に達したら「コンパイル時評価のステップ上限を超過しました（無限ループの可能性があります）」エラー（`E0501`）を**評価スタックトレース付き**で報告する。
+- `comptime fn` 自体は純粋同期関数であることを宣言時に検証する（`async`・`Ask`・`Throw`・`extern` 呼び出しを禁止）。
+- `Compile::error(msg)` が実行されると、評価を即中断し、`msg` をメッセージ本文・呼び出し元（例：`Port::lit(99999)`）をプライマリスパン・`Compile::error` 位置をセカンダリラベルとした診断 `E0502` を発行する。
+
+### 2.3 定数の JS 出力への置換
+`const HTTP_PORT: Port::T = Port::lit(8080);` のように `comptime fn` が評価成功した場合：
+- 戻り値の `ComptimeValue::Opaque { def_id: Port::T, inner: Int(8080) }` を保持する。
+- TIR 上の呼び出し式は評価済み定数リテラル `8080`（型 `Port::T`）に置換され、生成 JS には `const HTTP_PORT = 8080;` のみが残る（`Port::lit` 関数自体は JS に出力されない完全ゼロコスト消去！）。
+
+---
+
+## 3. `comptime T: type` 特殊化と型検査の協調フロー
+
+`Json::decode<CreateOrderInput>(rawBody)` のような型リフレクション関数の処理フローを示します。
+
+```mermaid
+sequenceDiagram
+    participant TC as TypeChecker (yuzu_ty)
+    participant CT as ComptimeEngine (yuzu_comptime)
+    participant Cache as SpecializationCache
+
+    TC->>TC: 呼び出し式 Json::decode<CreateOrderInput>(rawBody) を検出
+    TC->>TC: 型引数 T = CreateOrderInput が具体型（未解決 ?T なし）であることを確認
+    TC->>CT: specialize_call(DefId(Json::decode), [TypeVal(CreateOrderInput)], call_span)
+    CT->>Cache: (DefId, CanonicalKey(CreateOrderInput)) を検索
+    alt キャッシュヒット（または再帰型の展開中スタブ）
+        Cache-->>CT: 既存の SpecializedFnId & Signature
+    else キャッシュミス
+        CT->>Cache: 先行登録（Tie-the-knot 用スタブ）
+        CT->>CT: テンプレート HIR を部分評価<br/>(comptime if 分岐削減 / comptime for 展開 / std:type 展開)
+        CT->>TC: 特殊化済み HIR 本体を型検査・エフェクト推論依頼
+        TC-->>CT: 確定済み TirFn (Throw<[#InvalidJson | #InvalidEmail(String) | ...]> 含む)
+        CT->>Cache: 確定結果をキャッシュ保存
+    end
+    CT-->>TC: SpecializedFnId + 確定シグネチャ（戻り値型 & 確定 EffectRow）
+    TC->>TC: 呼び出し元の AmbientEffects に確定 Throw/Ask を合流
+```
+
+### 3.1 `comptime if` と `comptime for` の部分評価規則
+
+1. **`comptime if cond { then_branch } else { else_branch }`**（`else if` 連鎖可）:
+   - 構文解析（CST）は両枝に対して行う。
+   - `cond` をコンパイル時評価し、`ComptimeValue::Bool(b)` を得る（コンパイル時定数でなければエラー `E0503`）。
+   - `b == true` なら `then_branch` のみを展開し、`else_branch` は**破棄し型検査・特殊化・コード生成を行わない**。
+   - これにより `comptime if Type::isRecord(T) { ... Type::fields(T) ... }` のような型分岐が、`T = Int` のときでも `Type::fields(Int)` のエラーを起こさず安全に動作する。
+2. **`comptime for item in iter_expr { body }`**:
+   - `iter_expr` をコンパイル時評価し、`ComptimeValue::Array(elements)`（例：`Type::fields(T)` の結果配列）を得る。
+   - 各要素 `elem` に対して `item` をコンパイル時定数環境へ束縛し、`body` を複製・展開（ループアンロール）して連結する。
+   - アンロール中に `elem.name`（`String`）はレコードフィールド参照やキー比較のリテラルへ、`elem.ty`（`TypeVal`）は再帰呼び出し `decodeValue<elem.ty>(...)` の型引数へ直接埋め込まれる！
+
+### 3.2 `std:type` リフレクション API と不透明型セキュリティ境界
+
+| 組み込み関数 | 動作 | 不透明型 `T`（定義モジュール外）での挙動 |
+| :--- | :--- | :--- |
+| `Type::isOpaque(T)` | 不透明型なら `true` | `true` を返す（安全） |
+| `Type::isRecord(T)` | レコード型なら `true` | **`false` を返す**（基底型がレコードでも漏洩させない） |
+| `Type::fields(T)` | `Array<{ name: String, ty: type }>` を返す | レコード以外（外部不透明型含む）はコンパイルエラー `E0510` |
+| `Type::isVariant(T)` | 多相バリアント型なら `true` | **`false` を返す** |
+| `Type::variants(T)` | `Array<{ tag: String, hasPayload: Bool, payloadTy: type }>` | バリアント以外（外部不透明型含む）はコンパイルエラー `E0510` |
+| `Type::isOption(T)` / `Type::inner(T)` | `Option<U>` 判定および内部型 `U` の取得 | `false`（不透明型の内部を覗かない） |
+| `Type::isPrimitive(T)` / `Type::isTuple(T)` / `Type::isArray(T)` | プリミティブ・タプル・配列の判定と要素型取得 | `false` |
+| `Type::hasDecl(T, name)` | `T` の定義モジュールに `pub` 宣言 `name` があるか | **許可**：`pub` 宣言の有無のみ `Bool` で返す |
+| `Type::callDecl(T, name, args...)` | `T` の定義モジュールの `pub fn <name>(args...)` への直接呼び出しノードへ展開 | **許可**：可視性検査を通過した `pub` 関数のみ展開。存在しない場合はエラー `E0511` |
+
+> **設計の美しさ**: `Type::callDecl(Email::T, "parseJson", val)` は、特殊化フェーズで通常の関数呼び出し HIR `Email::parseJson(val)` へと直接展開されます。そのため、`Email::parseJson` の引数型・戻り値型・`Throw<[#InvalidEmail(String) | #ExpectedString]>` はすべて**既存の通常の型チェッカによって自動検証・自動伝播**されます！
+
+### 3.3 再帰型（`Json::Value` や木構造）に対する Tie-the-Knot 特殊化
+
+例えば `type Tree = [#Leaf | #Node({ left: Tree, right: Tree })]` に対して `Json::decode<Tree>(raw)` を呼んだ場合：
+
+1. `(Json::decode, Tree)` の特殊化開始時に、関数名 `Json__decode$Tree` のスタブをキャッシュに先行登録する。
+2. `comptime for` の展開中に `Tree` のフィールド型として再び `Tree` が出現し、`Json::decode<Tree>` が再帰呼び出しされる。
+3. キャッシュヒットにより無限展開を防ぎ、そのまま `Json__decode$Tree` への直接再帰呼び出しを生成する。
+4. 関数本体の型検査時に再帰関数のエフェクト不動点（Fixpoint）を計算する：
+   - 初期推定 `Throw = Empty` で本体を検査し、新規タグが増えなくなるまで反復（有限タグ集合のため通常 1〜2 回で収束）。
+   - 仕様上、再帰的な `comptime` 特殊化で非有限に型が成長するケース（例：`Wrap<T>` が `Wrap<Array<T>>` を呼び続ける等）は `max_specializations` / 型サイズ上限で確実に検知してエラー `E0504` とする。
+
+---
+
+## 4. `std:json` の動作トレース（仕様 §10 との整合確認）
+
+`Json::decode<CreateOrderInput>(rawBody)` がどう展開されるかをトレースします：
+
+1. `CreateOrderInput` は `{ email: Email::T, payment: Payment::T, note: Option<String> }`（レコード型）。
+2. `comptime if Type::isRecord(CreateOrderInput)` が選択され、`Type::fields` で 3 フィールドをアンロール：
+   - `email`: `Type::isOpaque(Email::T) == true` → `Type::hasDecl(Email::T, "parseJson") == true` → `Email::parseJson(fieldVal)` へ展開（`Throw` に `#InvalidEmail(String) | #ExpectedString` が合流）。
+   - `payment`: `Type::isOpaque(Payment::T) == true` → `Type::hasDecl(Payment::T, "parseJson") == true` → `Payment::parseJson(fieldVal)` へ展開（`Throw` に `#InvalidPayment` が合流）。
+   - `note`: `Type::isOption(Option<String>) == true` → まず内部型が `Option<_>` や `Json::Value` のような `null` 衝突型でないことを検証し（該当すれば `Compile::error` で即エラー）、問題なければ `#Null => #None`、その他は `String` としてデコード（`#Some(s)`）。
+3. `Email::T` に `parseJson` が未定義だった場合は、`comptime` 内の `Compile::error("Opaque type Email::T does not define pub fn parseJson")` が発火し、仕様 §9 の「未定義時はコンパイルエラー」を宣言的に満たす！
+4. 最終的に `create_order.mjs` 内へ、`CreateOrderInput` 専用の高速・人間可読なデコード関数が 1 つ生成される。
