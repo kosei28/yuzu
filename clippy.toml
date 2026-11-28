@@ -1,0 +1,9 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "Use yuzu_base::FxIndexMap for deterministic iteration order" },
+    { path = "std::collections::HashSet", reason = "Use yuzu_base::FxIndexSet for deterministic iteration order" },
+]

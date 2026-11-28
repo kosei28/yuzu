@@ -1,0 +1,31 @@
+name: Spec / Architecture Decision (Tier 3)
+description: 人間の意思決定が必要な仕様・ADR 論点を起票する
+labels: ["type:decision", "tier:3", "needs-human"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: 論点（1〜2 行）
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: 選択肢とトレードオフ
+      value: |
+        - **案 A**: 
+        - **案 B**: 
+    validations:
+      required: true
+  - type: textarea
+    id: recommendation
+    attributes:
+      label: AI 推奨案と根拠
+    validations:
+      required: true
+  - type: textarea
+    id: next_action
+    attributes:
+      label: 承認後の自動次アクション
+    validations:
+      required: true

@@ -1,0 +1,7 @@
+# Tier 3 protected paths requiring human approval
+/docs/spec/language-spec.md @kosei28
+/docs/adr/ @kosei28
+/.github/ @kosei28
+/deny.toml @kosei28
+/clippy.toml @kosei28
+/Cargo.toml @kosei28
