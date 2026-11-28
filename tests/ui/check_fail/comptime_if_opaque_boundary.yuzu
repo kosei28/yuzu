@@ -1,0 +1,10 @@
+// mode: check-fail
+// expect-error: E0320, E0341
+
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+
+pub const LEAK_UNDERLYING: Int = comptime if Secret::VAL == 42 { 1 } else { 2 }; //~ ERROR E0320
+pub const LEAK_EQ: Int = comptime if Secret::VAL == Secret::VAL { 1 } else { 2 }; //~ ERROR E0341
