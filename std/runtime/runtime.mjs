@@ -1,0 +1,35 @@
+// Minimal Yuzu ESM runtime helpers (zero external dependencies).
+
+export function $yuzuSpawn(promise) {
+  promise.catch(() => {});
+  return promise;
+}
+
+export function $yuzuEq(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!$yuzuEq(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a instanceof Map) {
+    if (!(b instanceof Map) || a.size !== b.size) return false;
+    for (const [k, v] of a.entries()) {
+      if (!b.has(k) || !$yuzuEq(v, b.get(k))) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!$yuzuEq(a[k], b[k])) return false;
+  }
+  return true;
+}

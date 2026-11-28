@@ -1,0 +1,6 @@
+// mode: check-fail
+// expect-error: E0105
+
+fn bad() -> Bool {
+  1 < 2 < 3 //~ ERROR E0105: non-associative
+}

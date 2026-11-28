@@ -1,0 +1,355 @@
+//! Core High-Level IR (HIR) node definitions.
+
+use la_arena::Arena;
+use yuzu_base::{FileId, Symbol, TextRange};
+
+use crate::id::{ExprId, ItemId, PatId, StmtId, TypeExprId};
+use crate::source_map::HirSourceMap;
+
+/// Lowered HIR for a single `.yuzu` file.
+#[derive(Clone, Debug)]
+pub struct ModuleHir {
+    pub file: FileId,
+    pub root_items: Vec<ItemId>,
+    pub items: Arena<Item>,
+    pub exprs: Arena<Expr>,
+    pub stmts: Arena<Stmt>,
+    pub pats: Arena<Pat>,
+    pub types: Arena<TypeExpr>,
+    pub source_map: HirSourceMap,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Private,
+    Public,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub visibility: Visibility,
+    pub docs: Vec<String>,
+    pub kind: ItemKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ItemKind {
+    Mod(ModDecl),
+    TypeAlias(TypeAliasDecl),
+    OpaqueType(OpaqueTypeDecl),
+    Const(ConstDecl),
+    Use(UseDecl),
+    ExternType(ExternTypeDecl),
+    ExternBlock(ExternBlock),
+    Fn(FnDecl),
+}
+
+#[derive(Clone, Debug)]
+pub struct ModDecl {
+    pub name: Symbol,
+    pub items: Vec<ItemId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeAliasDecl {
+    pub name: Symbol,
+    pub type_params: Vec<TypeParam>,
+    pub ty: TypeExprId,
+}
+
+#[derive(Clone, Debug)]
+pub struct OpaqueTypeDecl {
+    pub name: Symbol,
+    pub type_params: Vec<TypeParam>,
+    pub underlying: TypeExprId,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstDecl {
+    pub name: Symbol,
+    pub ty: TypeExprId,
+    pub value: ExprId,
+}
+
+#[derive(Clone, Debug)]
+pub struct UseDecl {
+    pub from: Option<String>,
+    pub bindings: Vec<ImportBinding>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportBinding {
+    pub path: Vec<Symbol>,
+    pub alias: Symbol,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternTypeDecl {
+    pub name: Symbol,
+    pub type_params: Vec<TypeParam>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternBlock {
+    pub from: String,
+    pub fns: Vec<ExternFnDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternFnDecl {
+    pub visibility: Visibility,
+    pub is_async: bool,
+    pub name: Symbol,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExprId,
+    pub effects: Vec<EffectItem>,
+    pub range: TextRange,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FnKind {
+    Normal,
+    Async,
+    Comptime,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub kind: FnKind,
+    pub name: Symbol,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub ret_ty: TypeExprId,
+    pub effects: Vec<EffectItem>,
+    pub body: ExprId,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TypeParamKind {
+    Type,
+    Row,
+    ComptimeType,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypeParam {
+    pub name: Symbol,
+    pub kind: TypeParamKind,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub is_comptime: bool,
+    pub name: Symbol,
+    pub ty: TypeExprId,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Debug)]
+pub enum EffectItem {
+    Ask(TypeExprId),
+    Throw(TypeExprId),
+    RowVar(Symbol),
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeExpr {
+    Path {
+        segments: Vec<Symbol>,
+        args: Vec<TypeArg>,
+    },
+    Unit,
+    Tuple(Vec<TypeExprId>),
+    Record {
+        fields: Vec<(Symbol, TypeExprId)>,
+        tail: Option<Symbol>,
+    },
+    Variant {
+        cases: Vec<(Symbol, Option<TypeExprId>)>,
+        tail: Option<Symbol>,
+    },
+    Fn {
+        is_async: bool,
+        params: Vec<TypeExprId>,
+        ret: TypeExprId,
+        effects: Vec<EffectItem>,
+    },
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub enum TypeArg {
+    Type(TypeExprId),
+    RowVar(Symbol),
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Let {
+        is_mut: bool,
+        pat: PatId,
+        ty: Option<TypeExprId>,
+        value: ExprId,
+    },
+    Const(ConstDecl),
+    Assign {
+        target: Symbol,
+        target_range: TextRange,
+        value: ExprId,
+    },
+    For {
+        is_comptime: bool,
+        pat: PatId,
+        iter: ExprId,
+        body: ExprId,
+    },
+    While {
+        cond: ExprId,
+        body: ExprId,
+    },
+    Detach {
+        body: ExprId,
+    },
+    Return(Option<ExprId>),
+    Throw(ExprId),
+    Break,
+    Continue,
+    Expr(ExprId),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+    Await,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Concat,
+    Eq,
+    Neq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    And,
+    Or,
+}
+
+#[derive(Clone, Debug)]
+pub enum Literal {
+    Unit,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    BigInt(String),
+    String(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Literal(Literal),
+    Path(Vec<Symbol>),
+    Variant {
+        tag: Symbol,
+        payload: Option<ExprId>,
+    },
+    Record {
+        spread: Option<ExprId>,
+        fields: Vec<(Symbol, ExprId)>,
+    },
+    Array(Vec<ExprId>),
+    Tuple(Vec<ExprId>),
+    Unary {
+        op: UnaryOp,
+        expr: ExprId,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    Field {
+        base: ExprId,
+        field: Symbol,
+    },
+    Call {
+        callee: ExprId,
+        type_args: Vec<TypeArg>,
+        args: Vec<ExprId>,
+    },
+    Block {
+        stmts: Vec<StmtId>,
+        tail: Option<ExprId>,
+    },
+    If {
+        is_comptime: bool,
+        cond: ExprId,
+        then_branch: ExprId,
+        else_branch: Option<ExprId>,
+    },
+    Match {
+        scrutinee: ExprId,
+        arms: Vec<MatchArm>,
+    },
+    Try {
+        body: ExprId,
+        catch_binder: Option<Symbol>,
+        arms: Vec<MatchArm>,
+    },
+    PerformAsk,
+    Provide {
+        env: ExprId,
+        body: ExprId,
+    },
+    Throw(ExprId),
+    Closure {
+        is_async: bool,
+        params: Vec<ClosureParam>,
+        ret_ty: Option<TypeExprId>,
+        effects: Vec<EffectItem>,
+        body: ExprId,
+    },
+    Missing,
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub pat: PatId,
+    pub guard: Option<ExprId>,
+    pub body: ExprId,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClosureParam {
+    pub name: Symbol,
+    pub ty: Option<TypeExprId>,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Debug)]
+pub enum Pat {
+    Wildcard,
+    Literal(Literal),
+    Ident(Symbol),
+    Variant {
+        tag: Symbol,
+        payload: Option<PatId>,
+    },
+    Tuple(Vec<PatId>),
+    Record {
+        fields: Vec<(Symbol, PatId)>,
+        has_rest: bool,
+    },
+    Or(Vec<PatId>),
+    Error,
+}

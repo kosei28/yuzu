@@ -1,0 +1,171 @@
+//! Typed Intermediate Representation (TIR) consumed by analysis and JS codegen.
+
+use yuzu_base::{Span, Symbol};
+use yuzu_hir::{Literal, Visibility};
+use yuzu_resolve::{DefId, LocalId, StdBuiltinFn};
+
+use crate::ty::TyId;
+
+/// Fully typed module ready for static analysis and JS lowering.
+#[derive(Clone, Debug)]
+pub struct TirModule {
+    pub items: Vec<TirItem>,
+}
+
+#[derive(Clone, Debug)]
+pub enum TirItem {
+    Mod(TirMod),
+    Fn(TirFn),
+    Const(TirConst),
+}
+
+#[derive(Clone, Debug)]
+pub struct TirMod {
+    pub def_id: DefId,
+    pub name: Symbol,
+    pub visibility: Visibility,
+    pub items: Vec<TirItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct TirConst {
+    pub def_id: DefId,
+    pub name: Symbol,
+    pub visibility: Visibility,
+    pub ty: TyId,
+    pub value: TirExpr,
+}
+
+#[derive(Clone, Debug)]
+pub struct TirFn {
+    pub def_id: DefId,
+    pub name: Symbol,
+    pub visibility: Visibility,
+    pub is_async: bool,
+    pub params: Vec<(LocalId, Symbol, TyId)>,
+    pub ret_ty: TyId,
+    pub body: TirExpr,
+}
+
+/// Typed unary operator (overload already resolved).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedUnaryOp {
+    BoolNot,
+    IntNeg,
+    FloatNeg,
+    BigIntNeg,
+}
+
+/// Typed binary operator (overload already resolved for JS emission).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedBinOp {
+    IntAdd,
+    IntSub,
+    IntMul,
+    FloatAdd,
+    FloatSub,
+    FloatMul,
+    FloatDiv,
+    BigIntAdd,
+    BigIntSub,
+    BigIntMul,
+    StrConcat,
+    ArrayConcat,
+    PrimEq,
+    PrimNeq,
+    StructEq,
+    StructNeq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    BoolAnd,
+    BoolOr,
+}
+
+#[derive(Clone, Debug)]
+pub struct TirExpr {
+    pub ty: TyId,
+    pub span: Span,
+    pub kind: TirExprKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum TirExprKind {
+    Literal(Literal),
+    Local(LocalId),
+    DefRef(DefId),
+    StdBuiltin(StdBuiltinFn),
+    Record {
+        spread: Option<Box<TirExpr>>,
+        fields: Vec<(Symbol, TirExpr)>,
+    },
+    Array(Vec<TirExpr>),
+    Tuple(Vec<TirExpr>),
+    Unary {
+        op: ResolvedUnaryOp,
+        expr: Box<TirExpr>,
+    },
+    Binary {
+        op: ResolvedBinOp,
+        lhs: Box<TirExpr>,
+        rhs: Box<TirExpr>,
+    },
+    Field {
+        base: Box<TirExpr>,
+        field: Symbol,
+    },
+    Call {
+        callee: Box<TirExpr>,
+        args: Vec<TirExpr>,
+    },
+    Block {
+        stmts: Vec<TirStmt>,
+        tail: Option<Box<TirExpr>>,
+    },
+    If {
+        cond: Box<TirExpr>,
+        then_branch: Box<TirExpr>,
+        else_branch: Option<Box<TirExpr>>,
+    },
+    Closure {
+        is_async: bool,
+        params: Vec<(LocalId, Symbol, TyId)>,
+        body: Box<TirExpr>,
+    },
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub enum TirStmt {
+    Let {
+        is_mut: bool,
+        pat: TirPat,
+        value: TirExpr,
+    },
+    Assign {
+        target: LocalId,
+        value: TirExpr,
+    },
+    For {
+        pat: TirPat,
+        iter: TirExpr,
+        body: TirExpr,
+    },
+    While {
+        cond: TirExpr,
+        body: TirExpr,
+    },
+    Return(Option<TirExpr>),
+    Break,
+    Continue,
+    Expr(TirExpr),
+}
+
+#[derive(Clone, Debug)]
+pub enum TirPat {
+    Wildcard,
+    Ident(LocalId, Symbol),
+    Tuple(Vec<TirPat>),
+    Record(Vec<(Symbol, TirPat)>),
+}
