@@ -85,6 +85,10 @@ pub fn emit_module_with_context(
     };
 
     emitter.collect_def_names(&module.items, &[]);
+    // Top-level `const` initializers emit into the shared JS module scope, so seed the
+    // module-level hygiene scope once with all top-level `def_names` and reuse it across
+    // all `TirItem::Const` items to prevent `$tmp0` / local redeclaration collisions.
+    emitter.hygiene = emitter.new_fn_hygiene();
 
     let mut stmts = Vec::new();
     emitter.emit_items(&module.items, &mut stmts, true);
@@ -407,8 +411,6 @@ impl Emitter<'_> {
                     }
                 }
                 TirItem::Const(c) => {
-                    let fresh = self.new_fn_hygiene();
-                    let prev_hygiene = std::mem::replace(&mut self.hygiene, fresh);
                     let prev_ctx = std::mem::take(&mut self.active_ctx);
                     let mut init_stmts = Vec::new();
                     let val = self.lower_expr_to_value(&c.value, &mut init_stmts);
@@ -430,7 +432,6 @@ impl Emitter<'_> {
                         });
                     }
                     self.active_ctx = prev_ctx;
-                    self.hygiene = prev_hygiene;
                 }
                 TirItem::Fn(f) => {
                     self.emit_fn(f, out, is_root);
@@ -1355,6 +1356,10 @@ impl Emitter<'_> {
                     body: js_body,
                 }
             }
+            TirExprKind::Block {
+                stmts: block_stmts,
+                tail: Some(t),
+            } if block_stmts.is_empty() => self.lower_expr_to_value(t, stmts),
             TirExprKind::Block { .. }
             | TirExprKind::If { .. }
             | TirExprKind::Match { .. }

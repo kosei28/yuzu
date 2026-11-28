@@ -3926,6 +3926,20 @@ impl Checker<'_> {
                                     kind: TirExprKind::Error,
                                 };
                             };
+                            if self
+                                .check_pure_comptime_expr(
+                                    args[1],
+                                    self.state.tys.string,
+                                    "`Type::callDecl` declaration name",
+                                )
+                                .is_none()
+                            {
+                                return TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
                             let Some(ComptimeValue::String(decl_name)) =
                                 self.eval_comptime_expr(args[1], span)
                             else {
@@ -3995,6 +4009,22 @@ impl Checker<'_> {
                             return self.finish_call_expr(callee_expr, forwarded_args, span);
                         }
                         Some(Res::StdFn(b)) if b.is_comptime_only() => {
+                            if b == StdBuiltinFn::TypeHasDecl
+                                && args.len() == 2
+                                && self
+                                    .check_pure_comptime_expr(
+                                        args[1],
+                                        self.state.tys.string,
+                                        "`Type::hasDecl` declaration name",
+                                    )
+                                    .is_none()
+                            {
+                                return TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                };
+                            }
                             let Some(val) = self.eval_comptime_expr(expr_id, span) else {
                                 return TirExpr {
                                     ty: self.state.tys.error,
@@ -4677,6 +4707,18 @@ impl Checker<'_> {
         inner
     }
 
+    fn is_shorthand_record_candidate(&self, expr_id: ExprId) -> bool {
+        self.structural_body_expr != Some(expr_id)
+            && matches!(
+                &self.hir.exprs[expr_id],
+                Expr::Block {
+                    stmts,
+                    tail: Some(t),
+                } if stmts.is_empty()
+                    && matches!(&self.hir.exprs[*t], Expr::Path(segs) if segs.len() == 1)
+            )
+    }
+
     fn synth_binary(
         &mut self,
         op: BinaryOp,
@@ -4684,8 +4726,26 @@ impl Checker<'_> {
         rhs_id: ExprId,
         span: Span,
     ) -> TirExpr {
-        let lhs = self.synth_expr(lhs_id);
-        let rhs = self.synth_expr(rhs_id);
+        let mut eq_anchor_is_rhs: Option<bool> = None;
+        let (lhs, rhs) = if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+            let lhs_cand = self.is_shorthand_record_candidate(lhs_id);
+            let rhs_cand = self.is_shorthand_record_candidate(rhs_id);
+            if lhs_cand && !rhs_cand {
+                let rhs = self.synth_expr(rhs_id);
+                let lhs = self.check_expr(lhs_id, rhs.ty);
+                eq_anchor_is_rhs = Some(true);
+                (lhs, rhs)
+            } else if !lhs_cand && rhs_cand {
+                let lhs = self.synth_expr(lhs_id);
+                let rhs = self.check_expr(rhs_id, lhs.ty);
+                eq_anchor_is_rhs = Some(false);
+                (lhs, rhs)
+            } else {
+                (self.synth_expr(lhs_id), self.synth_expr(rhs_id))
+            }
+        } else {
+            (self.synth_expr(lhs_id), self.synth_expr(rhs_id))
+        };
         let lty = self.unify.resolve(&self.state.tys, lhs.ty);
         let rty = self.unify.resolve(&self.state.tys, rhs.ty);
 
@@ -4817,8 +4877,14 @@ impl Checker<'_> {
                 (rop, self.state.tys.bool)
             }
             BinaryOp::Eq | BinaryOp::Neq => {
-                self.unify(lty, rty, span);
-                let norm = self.expand_head(lty);
+                if eq_anchor_is_rhs.is_none() {
+                    self.unify(lty, rty, span);
+                }
+                let anchor_ty = match eq_anchor_is_rhs {
+                    Some(true) => rty,
+                    Some(false) | None => lty,
+                };
+                let norm = self.expand_head(anchor_ty);
                 if matches!(self.state.tys.get(norm), TyKind::Infer(_)) {
                     self.state.diagnostics.push(
                         Diagnostic::error(
@@ -6262,6 +6328,109 @@ impl Checker<'_> {
         }
     }
 
+    /// Statically typecheck a compile-time expression against `expected` in an isolated pure
+    /// context (without eagerly invoking CTFE `comptime fn`s or polluting enclosing ambient effects).
+    /// Returns `Some(tir)` if zero new diagnostics were emitted, or `None` if static checking failed.
+    fn check_pure_comptime_expr(
+        &mut self,
+        expr_id: ExprId,
+        expected: TyId,
+        context: &str,
+    ) -> Option<TirExpr> {
+        let expr_span = self.hir.source_map.expr_span(expr_id);
+        let diag_before = self.state.diagnostics.len();
+        let prev_ambient = std::mem::replace(&mut self.ambient, AmbientEffects::new(false, false));
+        let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, true);
+        let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let prev_ret = self.current_ret_ty.take();
+        let prev_sb = self.structural_body_expr.take();
+
+        let tir = self.check_expr(expr_id, expected);
+
+        self.structural_body_expr = prev_sb;
+        self.current_ret_ty = prev_ret;
+        self.loop_depth = prev_loop;
+        self.in_comptime_fn_def = prev_in_comptime;
+        let _ = self.flush_ask_captures(true);
+        self.flush_throw_captures(true);
+        let cond_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
+        self.verify_fn_effects(&cond_ambient, &EffectRow::pure(), context, expr_span, false);
+
+        if self.state.diagnostics.len() > diag_before {
+            None
+        } else {
+            Some(tir)
+        }
+    }
+
+    /// Statically typecheck and evaluate a `comptime if` condition to a compile-time `bool`,
+    /// preserving short-circuit semantics for `&&` / `||` (e.g. `Type::isArray(T) && ...`)
+    /// while strictly enforcing opaque boundaries, type soundness, purity, and 1-field shorthand
+    /// `{ x }` record disambiguation before CTFE evaluation.
+    fn eval_typed_comptime_bool(&mut self, expr_id: ExprId, call_span: Span) -> Option<bool> {
+        let expr_span = self.hir.source_map.expr_span(expr_id);
+        match &self.hir.exprs[expr_id] {
+            Expr::Binary {
+                op: BinaryOp::And,
+                lhs,
+                rhs,
+            } => {
+                let lhs_id = *lhs;
+                let rhs_id = *rhs;
+                let lv = self.eval_typed_comptime_bool(lhs_id, call_span)?;
+                if !lv {
+                    return Some(false);
+                }
+                self.eval_typed_comptime_bool(rhs_id, call_span)
+            }
+            Expr::Binary {
+                op: BinaryOp::Or,
+                lhs,
+                rhs,
+            } => {
+                let lhs_id = *lhs;
+                let rhs_id = *rhs;
+                let lv = self.eval_typed_comptime_bool(lhs_id, call_span)?;
+                if lv {
+                    return Some(true);
+                }
+                self.eval_typed_comptime_bool(rhs_id, call_span)
+            }
+            Expr::Unary {
+                op: UnaryOp::Not,
+                expr,
+            } => {
+                let inner_id = *expr;
+                self.eval_typed_comptime_bool(inner_id, call_span)
+                    .map(|b| !b)
+            }
+            _ => {
+                let tir_cond = self.check_pure_comptime_expr(
+                    expr_id,
+                    self.state.tys.bool,
+                    "`comptime if` condition",
+                )?;
+                if let TirExprKind::Literal(Literal::Bool(b)) = tir_cond.kind {
+                    return Some(b);
+                }
+                let val = self.eval_comptime_expr(expr_id, call_span)?;
+                match val {
+                    ComptimeValue::Bool(b) => Some(b),
+                    _ => {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0503,
+                                "`comptime if` condition must evaluate to `Bool` at compile time",
+                            )
+                            .with_primary_label(expr_span, "expected compile-time `Bool`"),
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     fn check_comptime_if(
         &mut self,
         cond: ExprId,
@@ -6270,21 +6439,7 @@ impl Checker<'_> {
         expected: Option<TyId>,
         span: Span,
     ) -> TirExpr {
-        let Some(val) = self.eval_comptime_expr(cond, span) else {
-            return TirExpr {
-                ty: expected.unwrap_or(self.state.tys.error),
-                span,
-                kind: TirExprKind::Error,
-            };
-        };
-        let ComptimeValue::Bool(take_then) = val else {
-            self.state.diagnostics.push(
-                Diagnostic::error(
-                    ErrorCode::E0503,
-                    "`comptime if` condition must evaluate to `Bool` at compile time",
-                )
-                .with_primary_label(span, "expected compile-time `Bool`"),
-            );
+        let Some(take_then) = self.eval_typed_comptime_bool(cond, span) else {
             return TirExpr {
                 ty: expected.unwrap_or(self.state.tys.error),
                 span,
@@ -8003,5 +8158,104 @@ pub const C: Outer = f();
                 bad_checked.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn comptime_if_cond_enforces_static_types_opaque_boundaries_and_purity() {
+        let check_src = |src: &str| {
+            let mut interner = Interner::new();
+            let parsed = parse(FileId::new(0), src);
+            let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
+            let resolved = resolve_module(&lowered.hir, &mut interner);
+            assert!(
+                resolved.diagnostics.is_empty(),
+                "unexpected resolve diagnostics for `{src}`: {:?}",
+                resolved.diagnostics
+            );
+            check_module(&lowered.hir, &resolved, &mut interner)
+        };
+
+        // 1. Opaque boundary violation in `comptime if` condition (`Secret::VAL == 42`) -> E0320
+        let c1 = check_src(
+            r#"
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+pub const X: Int = comptime if Secret::VAL == 42 { 1 } else { 2 };
+"#,
+        );
+        assert!(
+            c1.diagnostics.iter().any(|d| d.code == ErrorCode::E0320),
+            "expected E0320 for opaque == underlying in comptime if, got: {:?}",
+            c1.diagnostics
+        );
+
+        // 2. Opaque equality outside defining module (`Secret::VAL == Secret::VAL`) -> E0341
+        let c2 = check_src(
+            r#"
+mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+}
+pub const X: Int = comptime if Secret::VAL == Secret::VAL { 1 } else { 2 };
+"#,
+        );
+        assert!(
+            c2.diagnostics.iter().any(|d| d.code == ErrorCode::E0341),
+            "expected E0341 for opaque == opaque outside defining mod, got: {:?}",
+            c2.diagnostics
+        );
+
+        // 3. Opaque String passed as `Type::hasDecl` name argument outside defining mod -> E0320
+        let c3 = check_src(
+            r#"
+from "std:type" use Type;
+mod Secret {
+  pub opaque type Name = String;
+  pub const N: Name = "parseJson";
+}
+fn f<comptime T: type>() -> Int {
+  comptime if Type::hasDecl(T, Secret::N) { 1 } else { 2 }
+}
+pub const X: Int = f<Int>();
+"#,
+        );
+        assert!(
+            c3.diagnostics.iter().any(|d| d.code == ErrorCode::E0320),
+            "expected E0320 for opaque String in Type::hasDecl, got: {:?}",
+            c3.diagnostics
+        );
+
+        // 4. Non-Bool condition (`comptime if 123`) -> E0300
+        let c4 = check_src("pub const X: Int = comptime if 123 { 1 } else { 2 };");
+        assert!(
+            c4.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
+            "expected E0300 for non-Bool comptime if condition, got: {:?}",
+            c4.diagnostics
+        );
+
+        // 5. Type mismatch in condition (`comptime if 1 == "a"`) -> E0300
+        let c5 = check_src(r#"pub const X: Int = comptime if 1 == "a" { 1 } else { 2 };"#);
+        assert!(
+            c5.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
+            "expected E0300 for mismatched equality in comptime if, got: {:?}",
+            c5.diagnostics
+        );
+
+        // 6. Impure `Ask` effect inside `comptime if` condition -> E0401 (does not pollute outer fn)
+        let c6 = check_src(
+            r#"
+pub fn bad() -> Int ! { Ask<{ flag: Bool }> } {
+  let _ = perform Ask().flag;
+  comptime if (perform Ask()).flag { 1 } else { 2 }
+}
+"#,
+        );
+        assert!(
+            c6.diagnostics.iter().any(|d| d.code == ErrorCode::E0401),
+            "expected E0401 for Ask effect in comptime if condition, got: {:?}",
+            c6.diagnostics
+        );
     }
 }

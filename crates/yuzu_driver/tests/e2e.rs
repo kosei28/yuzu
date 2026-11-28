@@ -1880,3 +1880,108 @@ pub fn main() -> {
     assert_eq!(res["negZeroIsZero"], true);
     Ok(())
 }
+
+#[test]
+fn e2e_comptime_if_cond_shorthand_short_circuit_and_inside_opaque_mod()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Tests Issue #13 fixes:
+    // 1. `comptime if { x } == { x: 42 }`, `comptime if B == { x }`, and `comptime if checkBox({ x })`
+    //    statically disambiguate 1-field shorthand `{ x }` in `cond` BEFORE CTFE evaluation.
+    // 2. Short-circuit `&&` / `||` with `std:type` reflection (`Type::isArray(T) && Type::isPrimitive(Type::inner(T))`)
+    //    still works cleanly when `T = Int` (does NOT evaluate `Type::inner(Int)`).
+    // 3. `comptime if Secret::VAL == 42` is permitted INSIDE `mod Secret` (transparent scope),
+    //    while `Compile::error` inside a `comptime fn` called from `comptime if` fires exactly once.
+    let src = r#"
+from "std:type" use Type;
+
+const x: Int = 42;
+const B: { x: Int } = { x };
+
+comptime fn checkBox(b: { x: Int }) -> Bool {
+  b.x == 42
+}
+
+pub mod Secret {
+  pub opaque type T = Int;
+  pub const VAL: T = 42;
+  pub const INSIDE_OK: Int = comptime if VAL == 42 { 7 } else { 0 };
+}
+
+pub const SHORTHAND_LHS: Int = comptime if { x } == { x: 42 } { 1 } else { 2 };
+pub const SHORTHAND_RHS: Int = comptime if B == { x } { 10 } else { 20 };
+pub const SHORTHAND_CALL: Int = comptime if checkBox({ x }) { 100 } else { 200 };
+pub const BLOCK_SCALAR: Int = comptime if { x } == 42 { 5 } else { 0 };
+pub const NON_EMPTY_CONST_A: Int = comptime if true { let v = 3; v + 1 } else { 0 };
+pub const NON_EMPTY_CONST_B: Int = comptime if true { let v = 4; v + 2 } else { 0 };
+
+fn classify<comptime T: type>() -> String {
+  comptime if Type::isArray(T) && Type::isPrimitive(Type::inner(T)) {
+    "prim-array"
+  } else comptime if !Type::isArray(T) || Type::isRecord(Type::inner(T)) {
+    "non-array-or-rec-array"
+  } else {
+    "other-array"
+  }
+}
+
+pub fn main() -> {
+  shorthandLhs: Int,
+  shorthandRhs: Int,
+  shorthandCall: Int,
+  blockScalar: Int,
+  nonEmptyA: Int,
+  nonEmptyB: Int,
+  insideOpaque: Int,
+  clsInt: String,
+  clsArrInt: String,
+  clsArrRec: String,
+  clsArrArr: String,
+} {
+  {
+    shorthandLhs: SHORTHAND_LHS,
+    shorthandRhs: SHORTHAND_RHS,
+    shorthandCall: SHORTHAND_CALL,
+    blockScalar: BLOCK_SCALAR,
+    nonEmptyA: NON_EMPTY_CONST_A,
+    nonEmptyB: NON_EMPTY_CONST_B,
+    insideOpaque: Secret::INSIDE_OK,
+    clsInt: classify<Int>(),
+    clsArrInt: classify<Array<Int>>(),
+    clsArrRec: classify<Array<{ a: Int }>>(),
+    clsArrArr: classify<Array<Array<Int>>>(),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("issue13_comptime_if_cond", src)?;
+    assert_eq!(res["shorthandLhs"], 1);
+    assert_eq!(res["shorthandRhs"], 10);
+    assert_eq!(res["shorthandCall"], 100);
+    assert_eq!(res["blockScalar"], 5);
+    assert_eq!(res["nonEmptyA"], 4);
+    assert_eq!(res["nonEmptyB"], 6);
+    assert_eq!(res["insideOpaque"], 7);
+    assert_eq!(res["clsInt"], "non-array-or-rec-array");
+    assert_eq!(res["clsArrInt"], "prim-array");
+    assert_eq!(res["clsArrRec"], "non-array-or-rec-array");
+    assert_eq!(res["clsArrArr"], "other-array");
+
+    // Verify `Compile::error` inside a `comptime fn` called in `comptime if` fires EXACTLY ONCE
+    let boom_src = r#"
+comptime fn boom() -> Bool {
+  Compile::error("only-once")
+}
+pub const X: Int = comptime if boom() { 1 } else { 2 };
+"#;
+    let boom_res = yuzu_driver::compile_source("comptime_if_boom.yuzu", boom_src, false);
+    let e0502_count = boom_res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == yuzu_diagnostics::ErrorCode::E0502)
+        .count();
+    assert_eq!(
+        e0502_count, 1,
+        "expected exactly 1 E0502 diagnostic, got: {:?}",
+        boom_res.diagnostics
+    );
+    Ok(())
+}
