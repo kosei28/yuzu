@@ -196,6 +196,7 @@ impl Checker<'_> {
                 tys: &mut self.state.tys,
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
+                shorthand_record_exprs: &self.state.shorthand_record_exprs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -331,6 +332,7 @@ impl Checker<'_> {
                 tys: &mut self.state.tys,
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
+                shorthand_record_exprs: &self.state.shorthand_record_exprs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -456,6 +458,7 @@ impl Checker<'_> {
                     tys: &mut self.state.tys,
                     interner: self.interner,
                     transparent_scopes: &self.transparent_scopes,
+                    shorthand_record_exprs: &self.state.shorthand_record_exprs,
                     diagnostics: &mut self.state.diagnostics,
                 };
                 self.comptime
@@ -1333,6 +1336,7 @@ impl Checker<'_> {
                 tys: &mut self.state.tys,
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
+                shorthand_record_exprs: &self.state.shorthand_record_exprs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -1408,6 +1412,7 @@ impl Checker<'_> {
                 tys: &mut self.state.tys,
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
+                shorthand_record_exprs: &self.state.shorthand_record_exprs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -1518,6 +1523,7 @@ impl Checker<'_> {
                     tys: &mut self.state.tys,
                     interner: self.interner,
                     transparent_scopes: &self.transparent_scopes,
+                    shorthand_record_exprs: &self.state.shorthand_record_exprs,
                     diagnostics: &mut self.state.diagnostics,
                 };
                 self.comptime

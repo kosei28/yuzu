@@ -836,7 +836,22 @@ impl Emitter<'_> {
             Literal::Unit => JsExpr::Undefined,
             Literal::Bool(b) => JsExpr::Bool(*b),
             Literal::Int(n) => JsExpr::Number(n.to_string()),
-            Literal::Float(f) => JsExpr::Number(f.to_string()),
+            Literal::Float(f) => {
+                if f.is_nan() {
+                    JsExpr::Ident("NaN".to_owned())
+                } else if *f == f64::INFINITY {
+                    JsExpr::Ident("Infinity".to_owned())
+                } else if *f == f64::NEG_INFINITY {
+                    JsExpr::Unary {
+                        op: "-",
+                        expr: Box::new(JsExpr::Ident("Infinity".to_owned())),
+                    }
+                } else if *f == 0.0 && f.is_sign_negative() {
+                    JsExpr::Number("-0".to_owned())
+                } else {
+                    JsExpr::Number(f.to_string())
+                }
+            }
             Literal::BigInt(raw) => JsExpr::BigInt(raw.clone()),
             Literal::String(s) => JsExpr::String(s.clone()),
         }

@@ -3,12 +3,16 @@
 use yuzu_base::{FxIndexMap, FxIndexSet, fx_index_map, fx_index_set};
 use yuzu_ty::LocalId;
 
-/// Return `true` if `ident` is a JavaScript reserved word or strict-mode restricted identifier.
+/// Return `true` if `ident` is a JavaScript reserved word, strict-mode restricted identifier,
+/// or non-writable global value property (`Infinity`, `NaN`, `undefined`) emitted as bare
+/// identifiers by codegen.
 #[must_use]
 pub fn is_js_reserved(ident: &str) -> bool {
     matches!(
         ident,
-        "arguments"
+        "Infinity"
+            | "NaN"
+            | "arguments"
             | "await"
             | "break"
             | "case"
@@ -51,6 +55,7 @@ pub fn is_js_reserved(ident: &str) -> bool {
             | "true"
             | "try"
             | "typeof"
+            | "undefined"
             | "var"
             | "void"
             | "while"
@@ -165,5 +170,11 @@ mod tests {
         assert_eq!(scope.bind_local(LocalId(2), "x"), "x");
         assert_eq!(scope.bind_local(LocalId(3), "x"), "x$1");
         assert_eq!(scope.bind_local(LocalId(4), "x"), "x$2");
+        assert_eq!(scope.bind_local(LocalId(5), "Infinity"), "$Infinity");
+        assert_eq!(scope.bind_local(LocalId(6), "NaN"), "$NaN");
+        assert_eq!(scope.bind_local(LocalId(7), "undefined"), "$undefined");
+        assert_eq!(sanitize_ident("Infinity"), "$Infinity");
+        assert_eq!(sanitize_ident("NaN"), "$NaN");
+        assert_eq!(sanitize_ident("undefined"), "$undefined");
     }
 }
