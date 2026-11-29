@@ -1,0 +1,19 @@
+// mode: check-fail
+
+from "std:json" use Json;
+
+pub mod M {
+  pub opaque type Good = String;
+  pub opaque type Secret = String;
+
+  pub fn parseJson(v: Json::Value) -> Good ! { Throw<[#Bad]> } {
+    match v {
+      #Str(s) => s,
+      _ => { throw #Bad; },
+    }
+  }
+
+  pub fn badDecode() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
+    Json::decode<Secret>("\"forged\"") //~ ERROR E0320
+  }
+}

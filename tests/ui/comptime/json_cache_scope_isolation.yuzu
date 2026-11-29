@@ -1,0 +1,23 @@
+// mode: check-fail
+
+from "std:json" use Json;
+
+mod M {
+  pub opaque type Secret = String;
+  pub fn parseJson(v: Json::Value) -> Secret ! { Throw<[#Bad]> } {
+    match v {
+      #Str(s) => s,
+      _ => { throw #Bad; },
+    }
+  }
+
+  pub fn inside() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
+    Json::decode<Secret>("\"ok\"")
+  }
+}
+
+pub use M::Secret;
+
+pub fn outside() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
+  Json::decode<Secret>("\"forged\"") //~ ERROR E0502
+}

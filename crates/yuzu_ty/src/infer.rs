@@ -203,7 +203,10 @@ pub fn check_project_with_comptime(
             in_comptime_fn_def: false,
             structural_body_expr: None,
             spec_depth: 0,
-            spec_completed_in_scc: Vec::new(),
+            spec_scc_stack: Vec::new(),
+            effect_barrier_depth: 0,
+            spec_barrier_depth: fx_index_map(),
+            spec_hit_unfinalized: false,
             same_file_item_by_def: fx_index_map(),
             checking_defs: fx_index_set(),
             checked_defs: fx_index_set(),
@@ -286,6 +289,28 @@ pub(crate) struct ProjectTypeState {
     pub(crate) shorthand_record_exprs: FxIndexMap<(FileId, ExprId), Symbol>,
 }
 
+type SpecSccEntry = (SpecializeKey, DefId, usize);
+type SpecSccFrame = (u32, u32, Vec<SpecSccEntry>);
+
+/// Heap-boxed saved checker state during recursive `fn<comptime T: type>` specialization
+/// to keep debug stack frames small at deep specialization depths.
+struct SpecSavedCtx<'a> {
+    hir: &'a ModuleHir,
+    rf: &'a ResolvedFile,
+    comptime_env: ComptimeEnv,
+    transparent_scopes: FxIndexSet<ScopeOwner>,
+    param_lacks: FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
+    ret_ty: Option<TyId>,
+    loop_depth: u32,
+    in_comptime_fn_def: bool,
+    hit_unfinalized: bool,
+    local_tys: FxIndexMap<LocalId, TyId>,
+    local_fn_abis: FxIndexMap<LocalId, FnRuntimeAbi>,
+    ambient: AmbientEffects,
+    structural_body_expr: Option<ExprId>,
+    synth_start: u32,
+}
+
 pub(crate) struct Checker<'a> {
     pub(crate) hirs: &'a FxIndexMap<FileId, &'a ModuleHir>,
     /// The file currently receiving emitted `TirItem`s and specialized helper functions.
@@ -317,9 +342,12 @@ pub(crate) struct Checker<'a> {
     in_comptime_fn_def: bool,
     structural_body_expr: Option<ExprId>,
     spec_depth: u32,
-    spec_completed_in_scc: Vec<(SpecializeKey, DefId, usize)>,
+    spec_scc_stack: Vec<SpecSccFrame>,
+    effect_barrier_depth: u32,
+    spec_barrier_depth: FxIndexMap<DefId, u32>,
+    spec_hit_unfinalized: bool,
     same_file_item_by_def: FxIndexMap<DefId, ItemId>,
-    checking_defs: FxIndexSet<DefId>,
+    pub(crate) checking_defs: FxIndexSet<DefId>,
     checked_defs: FxIndexSet<DefId>,
     prechecked_consts: FxIndexMap<DefId, TirConst>,
     prechecked_fns: FxIndexMap<DefId, TirFn>,
@@ -650,13 +678,27 @@ impl Checker<'_> {
                             .get(&def_id)
                             .cloned()
                             .unwrap_or_default();
-                        if type_params.iter().any(|tp| {
+                        let has_comptime_type_param = type_params.iter().any(|tp| {
                             self.resolved.type_params[tp.0 as usize].kind
                                 == TypeParamKind::ComptimeType
-                        }) {
-                            self.state
-                                .comptime_type_fns
-                                .insert(def_id, (self.hir.file, item_id));
+                        });
+                        if has_comptime_type_param {
+                            if f.kind == FnKind::Comptime {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0503,
+                                        "`comptime fn` cannot declare `comptime T: type` parameters",
+                                    )
+                                    .with_primary_label(
+                                        span,
+                                        "use `fn<comptime T: type>` for compile-time type specialization",
+                                    ),
+                                );
+                            } else {
+                                self.state
+                                    .comptime_type_fns
+                                    .insert(def_id, (self.hir.file, item_id));
+                            }
                         }
                         let mut param_lacks = fx_index_map();
                         let mut row_kinds = fx_index_map();
@@ -3833,7 +3875,6 @@ impl Checker<'_> {
                 type_args,
                 args,
             } => {
-                let mut forwarded_args: &[ExprId] = args;
                 // Intercept comptime builtins, `Json::decode`/`Json::encode`, `comptime fn`, and `fn<comptime T: type>`
                 if matches!(self.hir.exprs[*callee], Expr::Path(_)) {
                     match self.rf.expr_res.get(callee).copied() {
@@ -3843,298 +3884,8 @@ impl Checker<'_> {
                         Some(Res::StdFn(StdBuiltinFn::JsonEncode)) => {
                             return self.check_json_encode_call(type_args, args, span);
                         }
-                        Some(Res::StdFn(StdBuiltinFn::CompileError)) => {
-                            if self.in_comptime_fn_def {
-                                // Inside a `comptime fn` definition, statically typecheck the message
-                                // argument without triggering `E0502` until the function is invoked.
-                                if args.len() != 1 {
-                                    self.state.diagnostics.push(
-                                        Diagnostic::error(
-                                            ErrorCode::E0301,
-                                            format!(
-                                                "`Compile::error` expects 1 argument, found {}",
-                                                args.len()
-                                            ),
-                                        )
-                                        .with_primary_label(span, "argument count mismatch"),
-                                    );
-                                } else {
-                                    let _ = self.check_expr(args[0], self.state.tys.string);
-                                }
-                                return TirExpr {
-                                    ty: self.state.tys.never,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if args.len() != 1 {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0301,
-                                        format!(
-                                            "`Compile::error` expects 1 argument, found {}",
-                                            args.len()
-                                        ),
-                                    )
-                                    .with_primary_label(span, "argument count mismatch"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.never,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let arg0 = args[0];
-                            if self
-                                .check_pure_comptime_expr(
-                                    arg0,
-                                    self.state.tys.string,
-                                    "`Compile::error` message",
-                                )
-                                .is_none()
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.never,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let msg = match self.eval_comptime_expr(arg0, span) {
-                                Some(ComptimeValue::String(s)) => s,
-                                Some(_) => "compile error (non-string message)".to_owned(),
-                                None => {
-                                    return TirExpr {
-                                        ty: self.state.tys.never,
-                                        span,
-                                        kind: TirExprKind::Error,
-                                    };
-                                }
-                            };
-                            self.state.diagnostics.push(
-                                Diagnostic::error(ErrorCode::E0502, msg)
-                                    .with_primary_label(span, "`Compile::error` triggered here"),
-                            );
-                            return TirExpr {
-                                ty: self.state.tys.never,
-                                span,
-                                kind: TirExprKind::Error,
-                            };
-                        }
-                        Some(Res::StdFn(StdBuiltinFn::TypeCallDecl)) => {
-                            if args.len() < 2 {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0301,
-                                        "`Type::callDecl` expects at least 2 arguments: (type, declName, ...args)",
-                                    )
-                                    .with_primary_label(span, "missing arguments"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if !self.validate_comptime_type_arg(args[0], span) {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let Some(ComptimeValue::TypeVal(target_ty)) =
-                                self.eval_comptime_expr(args[0], span)
-                            else {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0510,
-                                        "`Type::callDecl` first argument must be a compile-time `type`",
-                                    )
-                                    .with_primary_label(span, "expected compile-time type"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            if self
-                                .check_pure_comptime_expr(
-                                    args[1],
-                                    self.state.tys.string,
-                                    "`Type::callDecl` declaration name",
-                                )
-                                .is_none()
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let Some(ComptimeValue::String(decl_name)) =
-                                self.eval_comptime_expr(args[1], span)
-                            else {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0511,
-                                        "`Type::callDecl` second argument must be a compile-time `String`",
-                                    )
-                                    .with_primary_label(span, "expected compile-time declaration name"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            let resolved_decl = {
-                                let mut host = ComptimeHost {
-                                    hirs: self.hirs,
-                                    resolved: self.resolved,
-                                    tys: &mut self.state.tys,
-                                    interner: self.interner,
-                                    transparent_scopes: &self.transparent_scopes,
-                                    shorthand_record_exprs: &self.state.shorthand_record_exprs,
-                                    diagnostics: &mut self.state.diagnostics,
-                                };
-                                self.comptime
-                                    .resolve_type_decl(&mut host, target_ty, &decl_name, span, true)
-                            };
-                            let Some(decl_def_id) = resolved_decl else {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            forwarded_args = &args[2..];
-                            if self.state.comptime_fns.contains(&decl_def_id) {
-                                return self.eval_comptime_fn_call(
-                                    decl_def_id,
-                                    expr_id,
-                                    &[],
-                                    forwarded_args,
-                                    span,
-                                );
-                            }
-                            if self.state.comptime_type_fns.contains_key(&decl_def_id) {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0511,
-                                        "`Type::callDecl` cannot invoke a `fn<comptime T: type>` template directly",
-                                    )
-                                    .with_primary_label(span, "comptime-type template not callable via `Type::callDecl`"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let ty = self.instantiate_fn(decl_def_id, None, span);
-                            let callee_expr = TirExpr {
-                                ty,
-                                span,
-                                kind: TirExprKind::DefRef(decl_def_id),
-                            };
-                            return self.finish_call_expr(callee_expr, forwarded_args, span);
-                        }
                         Some(Res::StdFn(b)) if b.is_comptime_only() => {
-                            let expected_arity = match b {
-                                StdBuiltinFn::TypeHasDecl => 2,
-                                StdBuiltinFn::TypeIsRecord
-                                | StdBuiltinFn::TypeFields
-                                | StdBuiltinFn::TypeIsVariant
-                                | StdBuiltinFn::TypeVariants
-                                | StdBuiltinFn::TypeIsOpaque
-                                | StdBuiltinFn::TypeIsOption
-                                | StdBuiltinFn::TypeInner
-                                | StdBuiltinFn::TypeIsArray
-                                | StdBuiltinFn::TypeIsTuple
-                                | StdBuiltinFn::TypeIsDict
-                                | StdBuiltinFn::TypeIsPrimitive => 1,
-                                _ => args.len(),
-                            };
-                            if args.len() != expected_arity {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0301,
-                                        format!(
-                                            "expected {expected_arity} argument(s), found {}",
-                                            args.len()
-                                        ),
-                                    )
-                                    .with_primary_label(span, "argument count mismatch"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if matches!(
-                                b,
-                                StdBuiltinFn::TypeInner
-                                    | StdBuiltinFn::TypeFields
-                                    | StdBuiltinFn::TypeVariants
-                            ) {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0503,
-                                        "compile-time reflection metadata or `type` builtin cannot be used as a runtime value",
-                                    )
-                                    .with_primary_label(span, "comptime-only reflection builtin"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if matches!(
-                                b,
-                                StdBuiltinFn::TypeIsRecord
-                                    | StdBuiltinFn::TypeIsVariant
-                                    | StdBuiltinFn::TypeIsOpaque
-                                    | StdBuiltinFn::TypeIsOption
-                                    | StdBuiltinFn::TypeIsArray
-                                    | StdBuiltinFn::TypeIsTuple
-                                    | StdBuiltinFn::TypeIsDict
-                                    | StdBuiltinFn::TypeIsPrimitive
-                                    | StdBuiltinFn::TypeHasDecl
-                            ) && !self.validate_comptime_type_arg(args[0], span)
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if b == StdBuiltinFn::TypeHasDecl
-                                && self
-                                    .check_pure_comptime_expr(
-                                        args[1],
-                                        self.state.tys.string,
-                                        "`Type::hasDecl` declaration name",
-                                    )
-                                    .is_none()
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let Some(val) = self.eval_comptime_expr(expr_id, span) else {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            let ty = self.comptime_value_ty(&val);
-                            return self.comptime_value_to_tir(val, ty, span);
+                            return self.synth_comptime_builtin_call(expr_id, b, args, span);
                         }
                         Some(Res::Def(DefKind::Fn, def_id))
                             if self.state.comptime_fns.contains(&def_id) =>
@@ -4182,7 +3933,7 @@ impl Checker<'_> {
                     self.synth_expr(*callee)
                 };
 
-                self.finish_call_expr(callee_expr, forwarded_args, span)
+                self.finish_call_expr(callee_expr, args, span)
             }
             Expr::Block { stmts, tail } => {
                 self.state
@@ -4378,6 +4129,8 @@ impl Checker<'_> {
         }
         let prev_ambient = std::mem::replace(&mut self.ambient, closure_init_ambient);
         let prev_sb = self.structural_body_expr.replace(body_id);
+        self.effect_barrier_depth += 1;
+        self.push_scc_frame();
         let tir_body = if let Some(r_ty) = expected_ret {
             self.current_ret_ty = Some(r_ty);
             self.check_expr(body_id, r_ty)
@@ -4396,6 +4149,8 @@ impl Checker<'_> {
             }
             tb
         };
+        self.pop_and_finalize_scc_frame(span);
+        self.effect_barrier_depth -= 1;
         self.structural_body_expr = prev_sb;
         let _ = self.flush_ask_captures(true);
         self.flush_throw_captures(has_explicit_eff);
@@ -4529,10 +4284,14 @@ impl Checker<'_> {
         }
         let prev_ambient = std::mem::replace(&mut self.ambient, inner_ambient);
         let prev_sb = self.structural_body_expr.replace(body);
+        self.effect_barrier_depth += 1;
+        self.push_scc_frame();
         let body_expr = match expected {
             Some(exp) => self.check_expr(body, exp),
             None => self.synth_expr(body),
         };
+        self.pop_and_finalize_scc_frame(span);
+        self.effect_barrier_depth -= 1;
         self.structural_body_expr = prev_sb;
         let _ = self.flush_ask_captures(true);
         self.flush_throw_captures(false);
@@ -4604,10 +4363,14 @@ impl Checker<'_> {
         try_ambient.known_ask_fields = self.ambient.known_ask_fields.clone();
         let prev_ambient = std::mem::replace(&mut self.ambient, try_ambient);
         let prev_sb = self.structural_body_expr.replace(body_id);
+        self.effect_barrier_depth += 1;
+        self.push_scc_frame();
         let tir_body = match expected {
             Some(exp) => self.check_expr(body_id, exp),
             None => self.synth_expr(body_id),
         };
+        self.pop_and_finalize_scc_frame(span);
+        self.effect_barrier_depth -= 1;
         self.structural_body_expr = prev_sb;
         let open_asks = self.flush_ask_captures(false);
         self.flush_throw_captures(false);
@@ -5322,7 +5085,11 @@ impl Checker<'_> {
                 let mut detach_ambient = AmbientEffects::new(true, outer_has_ctx);
                 detach_ambient.known_ask_fields = self.ambient.known_ask_fields.clone();
                 let prev_ambient = std::mem::replace(&mut self.ambient, detach_ambient);
+                self.effect_barrier_depth += 1;
+                self.push_scc_frame();
                 let tir_body = self.check_expr(*body, self.state.tys.unit);
+                self.pop_and_finalize_scc_frame(span);
+                self.effect_barrier_depth -= 1;
                 let open_asks = self.flush_ask_captures(false);
                 self.flush_throw_captures(true);
                 let inner = std::mem::replace(&mut self.ambient, prev_ambient);
@@ -6092,6 +5859,7 @@ impl Checker<'_> {
             interner: self.interner,
             transparent_scopes: &self.transparent_scopes,
             shorthand_record_exprs: &self.state.shorthand_record_exprs,
+            checking_defs: &self.checking_defs,
             diagnostics: &mut self.state.diagnostics,
         };
         self.comptime.eval_expr(
@@ -6887,6 +6655,7 @@ impl Checker<'_> {
                     interner: self.interner,
                     transparent_scopes: &self.transparent_scopes,
                     shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                    checking_defs: &self.checking_defs,
                     diagnostics: &mut self.state.diagnostics,
                 };
                 self.comptime.consume_fuel_step(&mut host, span)
@@ -6966,6 +6735,22 @@ impl Checker<'_> {
         args: &[ExprId],
         span: Span,
     ) -> TirExpr {
+        let has_comptime_type_param =
+            self.resolved
+                .item_type_params
+                .get(&def_id)
+                .is_some_and(|tps| {
+                    tps.iter().any(|tp| {
+                        self.resolved.type_params[tp.0 as usize].kind == TypeParamKind::ComptimeType
+                    })
+                });
+        if has_comptime_type_param {
+            return TirExpr {
+                ty: self.state.tys.error,
+                span,
+                kind: TirExprKind::Error,
+            };
+        }
         let fn_ty = self.instantiate_fn(def_id, Some((call_expr_id, type_args)), span);
         let fn_head = self.expand_head(fn_ty);
         let (param_tys, ret_ty) = match self.state.tys.get(fn_head).clone() {
@@ -7025,6 +6810,7 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -7162,13 +6948,52 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
                 .reserve_specialization(&mut host, key.clone(), span)
         };
+        let target_is_async =
+            self.state.def_tys.get(&def_id).is_some_and(|&ty| {
+                matches!(self.state.tys.get(ty), TyKind::Fn { is_async: true, .. })
+            });
         let spec_info = match reserved {
-            SpecializeReserve::Hit(hit) => hit,
+            SpecializeReserve::Hit(hit) => {
+                if hit.in_progress && !hit.has_explicit_effects {
+                    if target_is_async {
+                        return self.emit_spec_e0503(
+                            format!(
+                                "recursive `async fn<comptime T: type>` `{orig_name}` requires an explicit effect signature"
+                            ),
+                            "recursive specialized `async` call without explicit effects",
+                            Some(
+                                "annotate the function with explicit effects (`! { ... }`) so the `Task` error type is known at recursive call sites",
+                            ),
+                            span,
+                        );
+                    }
+                    let started_barrier = self
+                        .spec_barrier_depth
+                        .get(&hit.spec_def_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if self.effect_barrier_depth > started_barrier {
+                        return self.emit_spec_e0503(
+                            format!(
+                                "recursive specialization of `{orig_name}` across a closure, `detach`, `try`, or `provide` boundary requires an explicit effect signature"
+                            ),
+                            "recursive specialized call across effect boundary",
+                            Some(
+                                "annotate the function with explicit effects (`! { ... }`) or refactor the recursion outside the boundary",
+                            ),
+                            span,
+                        );
+                    }
+                    self.spec_hit_unfinalized = true;
+                }
+                hit
+            }
             SpecializeReserve::LimitExceeded => {
                 return TirExpr {
                     ty: self.state.tys.error,
@@ -7215,25 +7040,30 @@ impl Checker<'_> {
                     .interner
                     .intern(&format!("$spec_{orig_name}_{}", spec_def_id.0));
 
-                // Save checker context (including local_tys/local_fn_abis!) and switch into `def_id`'s defining module
-                let prev_hir = self.hir;
-                let prev_rf = self.rf;
-                let prev_comptime_env = std::mem::replace(
-                    &mut self.comptime_env,
-                    ComptimeEnv {
-                        locals: fx_index_map(),
-                        type_params: tp_bindings,
-                    },
-                );
+                // Heap-box saved checker context (including local_tys/local_fn_abis) and switch into `def_id`'s defining module
                 let def_scopes = self.collect_ancestor_scopes(def_id);
-                let prev_scopes = std::mem::replace(&mut self.transparent_scopes, def_scopes);
-                let prev_lacks = std::mem::take(&mut self.current_param_lacks);
-                let prev_ret = self.current_ret_ty;
-                let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
-                let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, false);
-                let prev_local_tys = std::mem::take(&mut self.local_tys);
-                let prev_local_fn_abis = std::mem::take(&mut self.local_fn_abis);
-                let synth_start = self.next_synth_local;
+                let mut saved = Box::new(SpecSavedCtx {
+                    hir: self.hir,
+                    rf: self.rf,
+                    comptime_env: std::mem::replace(
+                        &mut self.comptime_env,
+                        ComptimeEnv {
+                            locals: fx_index_map(),
+                            type_params: tp_bindings,
+                        },
+                    ),
+                    transparent_scopes: std::mem::replace(&mut self.transparent_scopes, def_scopes),
+                    param_lacks: std::mem::take(&mut self.current_param_lacks),
+                    ret_ty: self.current_ret_ty,
+                    loop_depth: std::mem::replace(&mut self.loop_depth, 0),
+                    in_comptime_fn_def: std::mem::replace(&mut self.in_comptime_fn_def, false),
+                    hit_unfinalized: std::mem::replace(&mut self.spec_hit_unfinalized, false),
+                    local_tys: std::mem::take(&mut self.local_tys),
+                    local_fn_abis: std::mem::take(&mut self.local_fn_abis),
+                    ambient: AmbientEffects::new(false, false),
+                    structural_body_expr: None,
+                    synth_start: self.next_synth_local,
+                });
 
                 self.hir = target_hir;
                 self.rf = target_rf;
@@ -7265,7 +7095,13 @@ impl Checker<'_> {
                     effects: decl_effects.clone(),
                     abi: decl_effects.abi(),
                     in_progress: true,
+                    has_explicit_effects: has_explicit_eff,
                 };
+                let started_barrier = self
+                    .spec_scc_stack
+                    .last()
+                    .map_or(self.effect_barrier_depth, |&(_, b, _)| b);
+                self.spec_barrier_depth.insert(spec_def_id, started_barrier);
                 self.comptime.record_specialization(key.clone(), stub);
 
                 let mut param_remap = fx_index_map();
@@ -7293,13 +7129,13 @@ impl Checker<'_> {
                     fn_init_ambient.known_ask_fields =
                         self.unify.normalize_record_row(ask_row).fields;
                 }
-                let prev_ambient = std::mem::replace(&mut self.ambient, fn_init_ambient);
-                let prev_sb = self.structural_body_expr.replace(f.body);
+                saved.ambient = std::mem::replace(&mut self.ambient, fn_init_ambient);
+                saved.structural_body_expr = self.structural_body_expr.replace(f.body);
                 let mut body = self.check_expr(f.body, ret_ty);
-                self.structural_body_expr = prev_sb;
+                self.structural_body_expr = saved.structural_body_expr;
                 let _ = self.flush_ask_captures(true);
                 self.flush_throw_captures(true);
-                let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
+                let fn_ambient = std::mem::replace(&mut self.ambient, saved.ambient);
 
                 let final_effects = if has_explicit_eff {
                     self.verify_fn_effects(&fn_ambient, &decl_effects, &orig_name, fn_span, false);
@@ -7312,22 +7148,22 @@ impl Checker<'_> {
                 self.normalize_tir_expr(&mut body);
 
                 // Restore checker context and retain only newly minted synthetic LocalIds
-                let mut merged_tys = prev_local_tys;
+                let mut merged_tys = saved.local_tys;
                 for (&lid, &lty) in &self.local_tys {
-                    if lid.0 >= synth_start {
+                    if lid.0 >= saved.synth_start {
                         merged_tys.insert(lid, lty);
                     }
                 }
                 self.local_tys = merged_tys;
-                self.local_fn_abis = prev_local_fn_abis;
-                self.hir = prev_hir;
-                self.rf = prev_rf;
-                self.comptime_env = prev_comptime_env;
-                self.transparent_scopes = prev_scopes;
-                self.current_param_lacks = prev_lacks;
-                self.current_ret_ty = prev_ret;
-                self.loop_depth = prev_loop;
-                self.in_comptime_fn_def = prev_in_comptime;
+                self.local_fn_abis = saved.local_fn_abis;
+                self.hir = saved.hir;
+                self.rf = saved.rf;
+                self.comptime_env = saved.comptime_env;
+                self.transparent_scopes = saved.transparent_scopes;
+                self.current_param_lacks = saved.param_lacks;
+                self.current_ret_ty = saved.ret_ty;
+                self.loop_depth = saved.loop_depth;
+                self.in_comptime_fn_def = saved.in_comptime_fn_def;
 
                 let norm_params: Vec<TyId> = param_tys
                     .into_iter()
@@ -7341,7 +7177,11 @@ impl Checker<'_> {
                     ret: norm_ret,
                     effects: final_effects,
                     abi: final_abi,
-                    in_progress: false,
+                    // Keep `in_progress: true` until `finalize_scc_group` actually runs at the
+                    // SCC frame root so mutually-recursive members cannot leak unfinalized effects
+                    // across closure/`detach`/`try`/`provide` barriers.
+                    in_progress: true,
+                    has_explicit_effects: has_explicit_eff,
                 };
                 let fn_idx = self.specialized_fns.len();
                 self.specialized_fns.push(TirFn {
@@ -7359,7 +7199,27 @@ impl Checker<'_> {
                 self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
                 self.exit_specialization();
                 self.finalize_scc_if_root(span);
-                self.comptime.get_specialization(&key).unwrap_or(info)
+                let body_hit_unfinalized = self.spec_hit_unfinalized;
+                let final_cached = self.comptime.get_specialization(&key).unwrap_or(info);
+                self.spec_hit_unfinalized =
+                    saved.hit_unfinalized || (final_cached.in_progress && body_hit_unfinalized);
+                if target_is_async
+                    && !has_explicit_eff
+                    && final_cached.in_progress
+                    && body_hit_unfinalized
+                {
+                    return self.emit_spec_e0503(
+                        format!(
+                            "mutually recursive `async fn<comptime T: type>` `{orig_name}` requires an explicit effect signature"
+                        ),
+                        "mutually recursive specialized `async` call without explicit effects",
+                        Some(
+                            "annotate the function with explicit effects (`! { ... }`) so the `Task` error type is known at call sites",
+                        ),
+                        span,
+                    );
+                }
+                final_cached
             }
         };
 
@@ -7496,23 +7356,387 @@ impl Checker<'_> {
         self.spec_depth = self.spec_depth.saturating_sub(1);
     }
 
+    #[inline(never)]
+    fn synth_comptime_builtin_call(
+        &mut self,
+        expr_id: ExprId,
+        builtin: StdBuiltinFn,
+        args: &[ExprId],
+        span: Span,
+    ) -> TirExpr {
+        match builtin {
+            StdBuiltinFn::CompileError => {
+                if self.in_comptime_fn_def {
+                    // Inside a `comptime fn` definition, statically typecheck the message
+                    // argument without triggering `E0502` until the function is invoked.
+                    if args.len() != 1 {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0301,
+                                format!(
+                                    "`Compile::error` expects 1 argument, found {}",
+                                    args.len()
+                                ),
+                            )
+                            .with_primary_label(span, "argument count mismatch"),
+                        );
+                    } else {
+                        let _ = self.check_expr(args[0], self.state.tys.string);
+                    }
+                    return TirExpr {
+                        ty: self.state.tys.never,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if args.len() != 1 {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0301,
+                            format!("`Compile::error` expects 1 argument, found {}", args.len()),
+                        )
+                        .with_primary_label(span, "argument count mismatch"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.never,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let arg0 = args[0];
+                if self
+                    .check_pure_comptime_expr(
+                        arg0,
+                        self.state.tys.string,
+                        "`Compile::error` message",
+                    )
+                    .is_none()
+                {
+                    return TirExpr {
+                        ty: self.state.tys.never,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let msg = match self.eval_comptime_expr(arg0, span) {
+                    Some(ComptimeValue::String(s)) => s,
+                    Some(_) => "compile error (non-string message)".to_owned(),
+                    None => {
+                        return TirExpr {
+                            ty: self.state.tys.never,
+                            span,
+                            kind: TirExprKind::Error,
+                        };
+                    }
+                };
+                self.state.diagnostics.push(
+                    Diagnostic::error(ErrorCode::E0502, msg)
+                        .with_primary_label(span, "`Compile::error` triggered here"),
+                );
+                TirExpr {
+                    ty: self.state.tys.never,
+                    span,
+                    kind: TirExprKind::Error,
+                }
+            }
+            StdBuiltinFn::TypeCallDecl => {
+                if args.len() < 2 {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0301,
+                            "`Type::callDecl` expects at least 2 arguments: (type, declName, ...args)",
+                        )
+                        .with_primary_label(span, "missing arguments"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if !self.validate_comptime_type_arg(args[0], span) {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let Some(ComptimeValue::TypeVal(target_ty)) =
+                    self.eval_comptime_expr(args[0], span)
+                else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "`Type::callDecl` first argument must be a compile-time `type`",
+                        )
+                        .with_primary_label(span, "expected compile-time type"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                if self
+                    .check_pure_comptime_expr(
+                        args[1],
+                        self.state.tys.string,
+                        "`Type::callDecl` declaration name",
+                    )
+                    .is_none()
+                {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let Some(ComptimeValue::String(decl_name)) = self.eval_comptime_expr(args[1], span)
+                else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0511,
+                            "`Type::callDecl` second argument must be a compile-time `String`",
+                        )
+                        .with_primary_label(span, "expected compile-time declaration name"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                let resolved_decl = {
+                    let mut host = ComptimeHost {
+                        hirs: self.hirs,
+                        resolved: self.resolved,
+                        tys: &mut self.state.tys,
+                        interner: self.interner,
+                        transparent_scopes: &self.transparent_scopes,
+                        shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                        checking_defs: &self.checking_defs,
+                        diagnostics: &mut self.state.diagnostics,
+                    };
+                    self.comptime
+                        .resolve_type_decl(&mut host, target_ty, &decl_name, span, true)
+                };
+                let Some(decl_def_id) = resolved_decl else {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                let forwarded_args = &args[2..];
+                if self.state.comptime_fns.contains(&decl_def_id) {
+                    return self.eval_comptime_fn_call(
+                        decl_def_id,
+                        expr_id,
+                        &[],
+                        forwarded_args,
+                        span,
+                    );
+                }
+                if self.state.comptime_type_fns.contains_key(&decl_def_id) {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0511,
+                            "`Type::callDecl` cannot invoke a `fn<comptime T: type>` template directly",
+                        )
+                        .with_primary_label(
+                            span,
+                            "comptime-type template not callable via `Type::callDecl`",
+                        ),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let ty = self.instantiate_fn(decl_def_id, None, span);
+                let callee_expr = TirExpr {
+                    ty,
+                    span,
+                    kind: TirExprKind::DefRef(decl_def_id),
+                };
+                self.finish_call_expr(callee_expr, forwarded_args, span)
+            }
+            b => {
+                let expected_arity = match b {
+                    StdBuiltinFn::TypeHasDecl => 2,
+                    StdBuiltinFn::TypeIsRecord
+                    | StdBuiltinFn::TypeFields
+                    | StdBuiltinFn::TypeIsVariant
+                    | StdBuiltinFn::TypeVariants
+                    | StdBuiltinFn::TypeIsOpaque
+                    | StdBuiltinFn::TypeIsOption
+                    | StdBuiltinFn::TypeInner
+                    | StdBuiltinFn::TypeIsArray
+                    | StdBuiltinFn::TypeIsTuple
+                    | StdBuiltinFn::TypeIsDict
+                    | StdBuiltinFn::TypeIsPrimitive => 1,
+                    _ => args.len(),
+                };
+                if args.len() != expected_arity {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0301,
+                            format!(
+                                "expected {expected_arity} argument(s), found {}",
+                                args.len()
+                            ),
+                        )
+                        .with_primary_label(span, "argument count mismatch"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if matches!(
+                    b,
+                    StdBuiltinFn::TypeInner | StdBuiltinFn::TypeFields | StdBuiltinFn::TypeVariants
+                ) {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0503,
+                            "compile-time reflection metadata or `type` builtin cannot be used as a runtime value",
+                        )
+                        .with_primary_label(span, "comptime-only reflection builtin"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if matches!(
+                    b,
+                    StdBuiltinFn::TypeIsRecord
+                        | StdBuiltinFn::TypeIsVariant
+                        | StdBuiltinFn::TypeIsOpaque
+                        | StdBuiltinFn::TypeIsOption
+                        | StdBuiltinFn::TypeIsArray
+                        | StdBuiltinFn::TypeIsTuple
+                        | StdBuiltinFn::TypeIsDict
+                        | StdBuiltinFn::TypeIsPrimitive
+                        | StdBuiltinFn::TypeHasDecl
+                ) && !self.validate_comptime_type_arg(args[0], span)
+                {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if b == StdBuiltinFn::TypeHasDecl
+                    && self
+                        .check_pure_comptime_expr(
+                            args[1],
+                            self.state.tys.string,
+                            "`Type::hasDecl` declaration name",
+                        )
+                        .is_none()
+                {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let Some(val) = self.eval_comptime_expr(expr_id, span) else {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                let ty = self.comptime_value_ty(&val);
+                self.comptime_value_to_tir(val, ty, span)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_spec_e0503(
+        &mut self,
+        msg: String,
+        label: &str,
+        note: Option<&str>,
+        span: Span,
+    ) -> TirExpr {
+        let mut diag = Diagnostic::error(ErrorCode::E0503, msg).with_primary_label(span, label);
+        if let Some(note) = note {
+            diag = diag.with_note(note);
+        }
+        self.state.diagnostics.push(diag);
+        TirExpr {
+            ty: self.state.tys.error,
+            span,
+            kind: TirExprKind::Error,
+        }
+    }
+
+    pub(crate) fn sorted_transparent_scopes(&self) -> Vec<ScopeOwner> {
+        let mut scopes: Vec<ScopeOwner> = self.transparent_scopes.iter().copied().collect();
+        scopes.sort();
+        scopes
+    }
+
+    pub(crate) fn push_scc_frame(&mut self) {
+        self.spec_scc_stack
+            .push((self.spec_depth, self.effect_barrier_depth, Vec::new()));
+    }
+
+    pub(crate) fn pop_and_finalize_scc_frame(&mut self, span: Span) {
+        if let Some((_, _, group)) = self.spec_scc_stack.pop()
+            && !group.is_empty()
+        {
+            self.finalize_scc_group(group, span);
+        }
+    }
+
     pub(crate) fn record_completed_in_scc(
         &mut self,
         key: SpecializeKey,
         def_id: DefId,
         fn_idx: usize,
     ) {
-        self.spec_completed_in_scc.push((key, def_id, fn_idx));
+        if self.spec_scc_stack.is_empty() {
+            self.spec_scc_stack
+                .push((0, self.effect_barrier_depth, Vec::new()));
+        }
+        if let Some((_, _, list)) = self.spec_scc_stack.last_mut() {
+            list.push((key, def_id, fn_idx));
+        }
     }
 
-    /// When a top-level specialization finishes (`spec_depth == 0`), run a monotone effect & ABI
-    /// fixpoint across all functions produced in the specialization group so recursive/mutually
-    /// recursive specializations propagate `Ask` / `Throw` effects and `WithCtx` ABI consistently.
+    /// When a specialization finishes at the current SCC frame's base depth, run a monotone effect
+    /// & ABI fixpoint across all functions produced in that group so recursive/mutually recursive
+    /// specializations propagate `Ask` / `Throw` effects and `WithCtx` ABI consistently.
     pub(crate) fn finalize_scc_if_root(&mut self, span: Span) {
-        if self.spec_depth != 0 || self.spec_completed_in_scc.is_empty() {
+        let should_run = self
+            .spec_scc_stack
+            .last()
+            .is_some_and(|(base_depth, _, list)| {
+                *base_depth == self.spec_depth && !list.is_empty()
+            });
+        if !should_run {
             return;
         }
-        let group = std::mem::take(&mut self.spec_completed_in_scc);
+        if let Some((_, _, list)) = self.spec_scc_stack.last_mut() {
+            let group = std::mem::take(list);
+            self.finalize_scc_group(group, span);
+        }
+    }
+
+    fn finalize_scc_group(&mut self, group: Vec<SpecSccEntry>, span: Span) {
+        if group.is_empty() {
+            return;
+        }
         if group.len() <= 1 && self.specialized_fns.get(group[0].2).is_none() {
             return;
         }
@@ -7538,55 +7762,148 @@ impl Checker<'_> {
             }
         }
 
-        // Monotone fixpoint loop: propagate Ask (always) & Throw (unless inside catch-all try)
+        // Monotone fixpoint loop: propagate Ask (always) & Throw (unless inside catch-all try).
+        // Specializations with explicit `! { ... }` annotations must NOT be silently widened;
+        // any undeclared Ask/Throw propagated into them is a type error (`E0401`/`E0402`).
         let mut changed = true;
+        let mut reported_mismatch: FxIndexSet<(usize, Symbol)> = fx_index_set();
+        let mut reported_undeclared_ask: FxIndexSet<(usize, Symbol)> = fx_index_set();
+        let mut reported_undeclared_throw: FxIndexSet<(usize, Symbol)> = fx_index_set();
         while changed {
             changed = false;
             for caller_pos in 0..infos.len() {
+                let caller_explicit = infos[caller_pos].3.has_explicit_effects;
+                let caller_name = self.interner.resolve(infos[caller_pos].3.name).to_owned();
                 let mut caller_eff = infos[caller_pos].3.effects.clone();
                 let mut grew = false;
                 for &(callee_pos, inside_catch_all) in &edges[caller_pos] {
                     let callee_eff = infos[callee_pos].3.effects.clone();
                     if let Some(ar) = &callee_eff.ask {
                         let rec = self.unify.normalize_record_row(ar);
-                        match &mut caller_eff.ask {
-                            Some(cur) => {
-                                for (k, v) in rec.fields {
-                                    if let Some(&prev) = cur.fields.get(&k) {
-                                        self.unify(prev, v, span);
-                                    } else {
-                                        cur.fields.insert(k, v);
-                                        grew = true;
-                                    }
+                        if caller_explicit {
+                            let decl_ask = caller_eff
+                                .ask
+                                .as_ref()
+                                .map(|r| self.unify.normalize_record_row(r));
+                            for (k, v) in rec.fields {
+                                if let Some(da) = &decl_ask
+                                    && let Some(&prev) = da.fields.get(&k)
+                                {
+                                    self.unify(prev, v, span);
+                                } else if reported_undeclared_ask.insert((caller_pos, k)) {
+                                    let fname = self.interner.resolve(k).to_owned();
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0401,
+                                            format!(
+                                                "undeclared `Ask` context field `{fname}` propagated via recursive specialization in `{caller_name}`"
+                                            ),
+                                        )
+                                        .with_primary_label(span, "undeclared `Ask` propagated"),
+                                    );
                                 }
                             }
-                            None if !rec.fields.is_empty() => {
-                                caller_eff.ask = Some(RecordRow::closed(rec.fields));
-                                grew = true;
+                        } else {
+                            match &mut caller_eff.ask {
+                                Some(cur) => {
+                                    for (k, v) in rec.fields {
+                                        if let Some(&prev) = cur.fields.get(&k) {
+                                            self.unify(prev, v, span);
+                                        } else {
+                                            cur.fields.insert(k, v);
+                                            grew = true;
+                                        }
+                                    }
+                                }
+                                None if !rec.fields.is_empty() => {
+                                    caller_eff.ask = Some(RecordRow::closed(rec.fields));
+                                    grew = true;
+                                }
+                                None => {}
                             }
-                            None => {}
                         }
                     }
                     if !inside_catch_all && let Some(vr) = &callee_eff.throw {
                         let var = self.unify.normalize_variant_row(vr);
-                        match &mut caller_eff.throw {
-                            Some(cur) => {
-                                for (tag, p) in var.cases {
-                                    if let Some(&prev) = cur.cases.get(&tag) {
-                                        if let (Some(t1), Some(t2)) = (prev, p) {
-                                            self.unify(t1, t2, span);
+                        if caller_explicit {
+                            let decl_throw = caller_eff
+                                .throw
+                                .as_ref()
+                                .map(|v| self.unify.normalize_variant_row(v));
+                            for (tag, p) in var.cases {
+                                if let Some(dt) = &decl_throw
+                                    && let Some(&prev) = dt.cases.get(&tag)
+                                {
+                                    match (prev, p) {
+                                        (Some(t1), Some(t2)) => self.unify(t1, t2, span),
+                                        (None, None) => {}
+                                        _ => {
+                                            if reported_mismatch.insert((caller_pos, tag)) {
+                                                let tname = self.interner.resolve(tag).to_owned();
+                                                self.state.diagnostics.push(
+                                                    Diagnostic::error(
+                                                        ErrorCode::E0312,
+                                                        format!(
+                                                            "variant tag `#{tname}` thrown with inconsistent payload across recursive specialization"
+                                                        ),
+                                                    )
+                                                    .with_primary_label(span, "payload mismatch"),
+                                                );
+                                            }
                                         }
-                                    } else {
-                                        cur.cases.insert(tag, p);
-                                        grew = true;
                                     }
+                                } else if reported_undeclared_throw.insert((caller_pos, tag)) {
+                                    let tname = self.interner.resolve(tag).to_owned();
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0402,
+                                            format!(
+                                                "undeclared `Throw` variant `#{tname}` propagated via recursive specialization in `{caller_name}`"
+                                            ),
+                                        )
+                                        .with_primary_label(span, "undeclared `Throw` propagated"),
+                                    );
                                 }
                             }
-                            None if !var.cases.is_empty() => {
-                                caller_eff.throw = Some(VariantRow::closed(var.cases));
-                                grew = true;
+                        } else {
+                            match &mut caller_eff.throw {
+                                Some(cur) => {
+                                    for (tag, p) in var.cases {
+                                        if let Some(&prev) = cur.cases.get(&tag) {
+                                            match (prev, p) {
+                                                (Some(t1), Some(t2)) => self.unify(t1, t2, span),
+                                                (None, None) => {}
+                                                _ => {
+                                                    if reported_mismatch.insert((caller_pos, tag)) {
+                                                        let tname =
+                                                            self.interner.resolve(tag).to_owned();
+                                                        self.state.diagnostics.push(
+                                                            Diagnostic::error(
+                                                                ErrorCode::E0312,
+                                                                format!(
+                                                                    "variant tag `#{tname}` thrown with inconsistent payload across recursive specialization"
+                                                                ),
+                                                            )
+                                                            .with_primary_label(
+                                                                span,
+                                                                "payload mismatch",
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            cur.cases.insert(tag, p);
+                                            grew = true;
+                                        }
+                                    }
+                                }
+                                None if !var.cases.is_empty() => {
+                                    caller_eff.throw = Some(VariantRow::closed(var.cases));
+                                    grew = true;
+                                }
+                                None => {}
                             }
-                            None => {}
                         }
                     }
                 }
@@ -7597,12 +7914,13 @@ impl Checker<'_> {
             }
         }
 
-        // Compute final ABIs, update cache, and patch every TirFn + Call + Provide in the group
+        // Compute final ABIs, update cache, clear barrier entries, and patch every TirFn + Call + Provide
         let mut final_abis: FxIndexMap<DefId, EffectAbi> = fx_index_map();
         for (key, def_id, fn_idx, mut info) in infos {
             let new_abi = info.effects.abi();
             info.abi = new_abi;
             info.in_progress = false;
+            self.spec_barrier_depth.shift_remove(&def_id);
             final_abis.insert(def_id, new_abi);
             self.specialized_fns[fn_idx].abi = new_abi;
             self.comptime.record_specialization(key, info);
@@ -7646,8 +7964,21 @@ impl Checker<'_> {
             if let Some(vr) = resolved.throw {
                 for (tag, p) in self.unify.normalize_variant_row(&vr).cases {
                     if let Some(&prev) = throw_cases.get(&tag) {
-                        if let (Some(t1), Some(t2)) = (prev, p) {
-                            self.unify(t1, t2, pspan);
+                        match (prev, p) {
+                            (Some(t1), Some(t2)) => self.unify(t1, t2, pspan),
+                            (None, None) => {}
+                            _ => {
+                                let tname = self.interner.resolve(tag).to_owned();
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0312,
+                                        format!(
+                                            "variant tag `#{tname}` thrown with inconsistent payload"
+                                        ),
+                                    )
+                                    .with_primary_label(pspan, "payload mismatch"),
+                                );
+                            }
                         }
                     } else {
                         throw_cases.insert(tag, p);

@@ -1,0 +1,42 @@
+// mode: check-fail
+
+type F = () -> Int ! { Throw<[#A]> };
+
+fn b<comptime T: type>(n: Int) -> F {
+  if n == 0 {
+    let _ = if false { a<T>(1) } else { 0 };
+    () => a<T>(1)
+  } else {
+    throw #Boom;
+    () => {
+      throw #A;
+      0
+    }
+  }
+}
+
+fn a<comptime T: type>(n: Int) -> Int ! { Throw<[#A]> } {
+  if n == 0 {
+    throw #A;
+    0
+  } else {
+    let _ = b<T>(1);
+    0
+  }
+}
+
+pub fn main() -> Int {
+  let f = try {
+    b<Int>(0) //~ ERROR E0402
+  } catch _ {
+    _ => () => {
+      throw #A;
+      0
+    },
+  };
+  try {
+    f()
+  } catch _ {
+    #A => 0,
+  }
+}

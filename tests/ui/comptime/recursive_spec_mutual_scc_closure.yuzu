@@ -1,0 +1,26 @@
+// mode: check-fail
+
+fn recA<comptime T: type>(n: Int) -> () -> Int {
+  if n == 0 {
+    let _ = if false { recB<T>(1) } else { 0 };
+    let f = () => recB<T>(1); //~ ERROR E0503
+    f
+  } else {
+    throw #Boom;
+    () => 0
+  }
+}
+
+fn recB<comptime T: type>(n: Int) -> Int {
+  let _ = recA<T>(n);
+  0
+}
+
+pub fn main() -> Int {
+  let f = try {
+    recA<Int>(0)
+  } catch _ {
+    _ => () => 0,
+  };
+  f()
+}

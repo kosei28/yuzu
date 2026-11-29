@@ -109,14 +109,14 @@ impl ComptimeEnv {
 pub enum SpecializeKey {
     /// User-defined `fn<comptime T: type>(...)` specialized on concrete canonical type args per file.
     UserFn(FileId, DefId, Vec<CanonTy>),
-    /// `Json::decode<T>(raw: String)` top-level entry wrapper per file.
-    JsonDecodeEntry(FileId, CanonTy),
-    /// `Json::decodeValue<T>(v: Json::Value)` recursive worker per file.
-    JsonDecodeValue(FileId, CanonTy),
-    /// `Json::encode<T>(val: T) -> String` top-level entry wrapper per file.
-    JsonEncodeEntry(FileId, CanonTy),
-    /// `Json::encodeValue<T>(val: T) -> Json::Value` recursive worker per file.
-    JsonEncodeValue(FileId, CanonTy),
+    /// `Json::decode<T>(raw: String)` top-level entry wrapper per file and active visibility scope.
+    JsonDecodeEntry(FileId, Vec<ScopeOwner>, CanonTy),
+    /// `Json::decodeValue<T>(v: Json::Value)` recursive worker per file and active visibility scope.
+    JsonDecodeValue(FileId, Vec<ScopeOwner>, CanonTy),
+    /// `Json::encode<T>(val: T) -> String` top-level entry wrapper per file and active visibility scope.
+    JsonEncodeEntry(FileId, Vec<ScopeOwner>, CanonTy),
+    /// `Json::encodeValue<T>(val: T) -> Json::Value` recursive worker per file and active visibility scope.
+    JsonEncodeValue(FileId, Vec<ScopeOwner>, CanonTy),
 }
 
 /// Cached signature and generated `DefId` of a specialized function (supports Tie-the-knot recursion).
@@ -130,6 +130,8 @@ pub struct SpecializedFnInfo {
     pub abi: EffectAbi,
     /// `true` while the body is still being specialized (Tie-the-knot cycle guard).
     pub in_progress: bool,
+    /// `true` if the template declared an explicit `! { ... }` effect clause (stub effects are exact).
+    pub has_explicit_effects: bool,
 }
 
 /// Host compiler context passed from `yuzu_ty::Checker` into [`ComptimeEngine`] methods.
@@ -141,6 +143,8 @@ pub struct ComptimeHost<'a> {
     pub transparent_scopes: &'a FxIndexSet<ScopeOwner>,
     /// 1-field shorthand record expressions (`{ ident }`) disambiguated by type checking.
     pub shorthand_record_exprs: &'a FxIndexMap<(FileId, ExprId), Symbol>,
+    /// Same-file `DefId`s currently being type-checked (prevents dead-branch `const_cache` poisoning).
+    pub checking_defs: &'a FxIndexSet<DefId>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
 }
 

@@ -1,0 +1,42 @@
+// mode: check-fail
+
+from "std:json" use Json;
+
+pub mod BadInvalidJson {
+  pub opaque type T = String;
+  pub fn parseJson(v: Json::Value) -> T ! { Throw<[#InvalidJson(String)]> } {
+    match v {
+      #Str(s) => s,
+      _ => { throw #InvalidJson("nope"); },
+    }
+  }
+}
+
+pub mod BadTypeMismatch {
+  pub opaque type T = String;
+  pub fn parseJson(v: Json::Value) -> T ! { Throw<[#TypeMismatch]> } {
+    match v {
+      #Str(s) => s,
+      _ => { throw #TypeMismatch; },
+    }
+  }
+}
+
+pub mod OpenPoly {
+  pub opaque type T = String;
+  pub fn parseJson<..E>(v: Json::Value) -> T ! { ..E } {
+    "x"
+  }
+}
+
+pub fn testInvalidJson() -> BadInvalidJson::T ! { Throw<[#InvalidJson(String)]> } {
+  Json::decode<BadInvalidJson::T>("\"a\"") //~ ERROR E0312
+}
+
+pub fn testTypeMismatch() -> { a: BadTypeMismatch::T, b: Int } ! { Throw<[#InvalidJson | #TypeMismatch]> } {
+  Json::decode<{ a: BadTypeMismatch::T, b: Int }>("{}") //~ ERROR E0312
+}
+
+pub fn testOpenPoly() -> OpenPoly::T ! { Throw<[#InvalidJson]> } {
+  Json::decode<OpenPoly::T>("\"a\"") //~ ERROR E0502
+}

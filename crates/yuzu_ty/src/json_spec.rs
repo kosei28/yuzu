@@ -188,7 +188,11 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<SpecializedFnInfo> {
         let canon = self.require_exact_canon_ty(target_ty, span)?;
-        let key = SpecializeKey::JsonDecodeEntry(self.output_file, canon);
+        let key = SpecializeKey::JsonDecodeEntry(
+            self.output_file,
+            self.sorted_transparent_scopes(),
+            canon,
+        );
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -197,6 +201,7 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -208,12 +213,15 @@ impl Checker<'_> {
             SpecializeReserve::Reserved => {}
         }
 
+        self.push_scc_frame();
         if !self.enter_specialization(span) {
+            self.pop_and_finalize_scc_frame(span);
             return None;
         }
         let worker = self.specialize_json_decode_value(target_ty, span);
         let Some(worker) = worker else {
             self.exit_specialization();
+            self.pop_and_finalize_scc_frame(span);
             return None;
         };
         let spec_def_id = self.alloc_spec_def_id();
@@ -280,7 +288,19 @@ impl Checker<'_> {
         let invalid_json_sym = self.interner.intern("InvalidJson");
         match &mut effects.throw {
             Some(vrow) => {
-                vrow.cases.entry(invalid_json_sym).or_insert(None);
+                if let Some(&prev) = vrow.cases.get(&invalid_json_sym) {
+                    if prev.is_some() {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0312,
+                                "`#InvalidJson` cannot carry a payload in `Json::decode` (`parseJson` conflicts with built-in `#InvalidJson`)",
+                            )
+                            .with_primary_label(span, "conflicting `#InvalidJson` payload"),
+                        );
+                    }
+                } else {
+                    vrow.cases.insert(invalid_json_sym, None);
+                }
             }
             None => {
                 let mut cases = fx_index_map();
@@ -297,6 +317,7 @@ impl Checker<'_> {
             effects,
             abi,
             in_progress: false,
+            has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
@@ -313,7 +334,7 @@ impl Checker<'_> {
             .record_specialization(key.clone(), info.clone());
         self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
         self.exit_specialization();
-        self.finalize_scc_if_root(span);
+        self.pop_and_finalize_scc_frame(span);
         Some(self.comptime.get_specialization(&key).unwrap_or(info))
     }
 
@@ -324,7 +345,11 @@ impl Checker<'_> {
     ) -> Option<SpecializedFnInfo> {
         let target_ty = self.unify.normalize(&mut self.state.tys, target_ty);
         let canon = self.require_exact_canon_ty(target_ty, span)?;
-        let key = SpecializeKey::JsonDecodeValue(self.output_file, canon);
+        let key = SpecializeKey::JsonDecodeValue(
+            self.output_file,
+            self.sorted_transparent_scopes(),
+            canon,
+        );
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -333,6 +358,7 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -369,6 +395,7 @@ impl Checker<'_> {
             },
             abi: EffectAbi::Pure,
             in_progress: true,
+            has_explicit_effects: false,
         };
         self.comptime.record_specialization(key.clone(), stub);
 
@@ -393,6 +420,7 @@ impl Checker<'_> {
             effects: acc_effects,
             abi,
             in_progress: false,
+            has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
@@ -459,6 +487,7 @@ impl Checker<'_> {
                     interner: self.interner,
                     transparent_scopes: &self.transparent_scopes,
                     shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                    checking_defs: &self.checking_defs,
                     diagnostics: &mut self.state.diagnostics,
                 };
                 self.comptime
@@ -506,14 +535,36 @@ impl Checker<'_> {
                     ret,
                     effects,
                 } if params.len() == 1 => {
+                    // Enforce nominal opaque identity: `parseJson` must return `target_ty`
+                    // itself, never a distinct opaque sharing the same underlying representation.
+                    let saved_scopes = std::mem::take(&mut self.transparent_scopes);
                     self.unify(params[0], json_val_ty, span);
                     self.unify(target_ty, ret, span);
+                    self.transparent_scopes = saved_scopes;
+                    let norm_eff = self.unify.normalize_effect_row(&effects);
+                    let has_open_tail = norm_eff.tail != EffectTail::Closed
+                        || norm_eff.ask.as_ref().is_some_and(|r| {
+                            self.unify.normalize_record_row(r).tail != RowTail::Closed
+                        })
+                        || norm_eff.throw.as_ref().is_some_and(|v| {
+                            self.unify.normalize_variant_row(v).tail != RowTail::Closed
+                        });
+                    if has_open_tail {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0502,
+                                "`parseJson` cannot declare open polymorphic effect or row tails",
+                            )
+                            .with_primary_label(span, "open effect/row tail on `parseJson`"),
+                        );
+                        return None;
+                    }
                     let abi = self
                         .state
                         .fn_schemes
                         .get(&parse_def_id)
-                        .map_or_else(|| effects.abi(), |s| s.runtime_abi.abi);
-                    (abi, effects)
+                        .map_or_else(|| norm_eff.abi(), |s| s.runtime_abi.abi);
+                    (abi, norm_eff)
                 }
                 _ => {
                     self.state.diagnostics.push(
@@ -614,7 +665,7 @@ impl Checker<'_> {
         // 5. Primitives & Structural containers
         match self.state.tys.get(target_ty).clone() {
             TyKind::Bool => {
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let b_lid = self.alloc_synth_local(self.state.tys.bool);
                 let b_sym = self.interner.intern("b");
                 let tag = self.interner.intern("Bool");
@@ -634,7 +685,7 @@ impl Checker<'_> {
                 ))
             }
             TyKind::Float => {
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let n_lid = self.alloc_synth_local(self.state.tys.float);
                 let n_sym = self.interner.intern("n");
                 let tag = self.interner.intern("Num");
@@ -654,7 +705,7 @@ impl Checker<'_> {
                 ))
             }
             TyKind::Int => {
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let n_lid = self.alloc_synth_local(self.state.tys.float);
                 let n_sym = self.interner.intern("n");
                 let tag = self.interner.intern("Num");
@@ -684,7 +735,7 @@ impl Checker<'_> {
                 ))
             }
             TyKind::String => {
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let s_lid = self.alloc_synth_local(self.state.tys.string);
                 let s_sym = self.interner.intern("s");
                 let tag = self.interner.intern("Str");
@@ -704,7 +755,7 @@ impl Checker<'_> {
                 ))
             }
             TyKind::Array(elem_ty) => {
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let elem_worker = self.specialize_json_decode_value(elem_ty, span)?;
                 self.merge_into_effect_row(acc_effects, &elem_worker.effects, span);
 
@@ -788,7 +839,7 @@ impl Checker<'_> {
                 ))
             }
             TyKind::Tuple(elems) => {
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let arr_json_ty = self.state.tys.alloc(TyKind::Array(json_val_ty));
                 let xs_lid = self.alloc_synth_local(arr_json_ty);
                 let xs_sym = self.interner.intern("xs");
@@ -915,7 +966,7 @@ impl Checker<'_> {
                     );
                     return None;
                 }
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let vw = self.specialize_json_decode_value(val_ty, span)?;
                 self.merge_into_effect_row(acc_effects, &vw.effects, span);
 
@@ -1027,7 +1078,7 @@ impl Checker<'_> {
                     );
                     return None;
                 }
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let obj_map_ty = self
                     .state
                     .tys
@@ -1163,7 +1214,7 @@ impl Checker<'_> {
                     );
                     return None;
                 }
-                self.add_type_mismatch_throw(acc_effects);
+                self.add_type_mismatch_throw(acc_effects, span);
                 let obj_map_ty = self
                     .state
                     .tys
@@ -1328,7 +1379,11 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<SpecializedFnInfo> {
         let canon = self.require_exact_canon_ty(target_ty, span)?;
-        let key = SpecializeKey::JsonEncodeEntry(self.output_file, canon);
+        let key = SpecializeKey::JsonEncodeEntry(
+            self.output_file,
+            self.sorted_transparent_scopes(),
+            canon,
+        );
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -1337,6 +1392,7 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -1348,11 +1404,14 @@ impl Checker<'_> {
             SpecializeReserve::Reserved => {}
         }
 
+        self.push_scc_frame();
         if !self.enter_specialization(span) {
+            self.pop_and_finalize_scc_frame(span);
             return None;
         }
         let Some(worker) = self.specialize_json_encode_value(target_ty, span) else {
             self.exit_specialization();
+            self.pop_and_finalize_scc_frame(span);
             return None;
         };
         let spec_def_id = self.alloc_spec_def_id();
@@ -1377,6 +1436,7 @@ impl Checker<'_> {
             effects: worker.effects.clone(),
             abi: worker.abi,
             in_progress: false,
+            has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
@@ -1393,7 +1453,7 @@ impl Checker<'_> {
             .record_specialization(key.clone(), info.clone());
         self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
         self.exit_specialization();
-        self.finalize_scc_if_root(span);
+        self.pop_and_finalize_scc_frame(span);
         Some(self.comptime.get_specialization(&key).unwrap_or(info))
     }
 
@@ -1404,7 +1464,11 @@ impl Checker<'_> {
     ) -> Option<SpecializedFnInfo> {
         let target_ty = self.unify.normalize(&mut self.state.tys, target_ty);
         let canon = self.require_exact_canon_ty(target_ty, span)?;
-        let key = SpecializeKey::JsonEncodeValue(self.output_file, canon);
+        let key = SpecializeKey::JsonEncodeValue(
+            self.output_file,
+            self.sorted_transparent_scopes(),
+            canon,
+        );
         let reserved = {
             let mut host = ComptimeHost {
                 hirs: self.hirs,
@@ -1413,6 +1477,7 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -1441,6 +1506,7 @@ impl Checker<'_> {
             effects: EffectRow::pure(),
             abi: EffectAbi::Pure,
             in_progress: true,
+            has_explicit_effects: false,
         };
         self.comptime.record_specialization(key.clone(), stub);
 
@@ -1464,6 +1530,7 @@ impl Checker<'_> {
             effects: acc_effects,
             abi,
             in_progress: false,
+            has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
         self.specialized_fns.push(TirFn {
@@ -1524,6 +1591,7 @@ impl Checker<'_> {
                     interner: self.interner,
                     transparent_scopes: &self.transparent_scopes,
                     shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                    checking_defs: &self.checking_defs,
                     diagnostics: &mut self.state.diagnostics,
                 };
                 self.comptime
@@ -1571,14 +1639,36 @@ impl Checker<'_> {
                     ret,
                     effects,
                 } if params.len() == 1 => {
+                    // Enforce nominal opaque identity: `toJson` must accept `target_ty`
+                    // itself, never a distinct opaque sharing the same underlying representation.
+                    let saved_scopes = std::mem::take(&mut self.transparent_scopes);
                     self.unify(params[0], target_ty, span);
                     self.unify(json_val_ty, ret, span);
+                    self.transparent_scopes = saved_scopes;
+                    let norm_eff = self.unify.normalize_effect_row(&effects);
+                    let has_open_tail = norm_eff.tail != EffectTail::Closed
+                        || norm_eff.ask.as_ref().is_some_and(|r| {
+                            self.unify.normalize_record_row(r).tail != RowTail::Closed
+                        })
+                        || norm_eff.throw.as_ref().is_some_and(|v| {
+                            self.unify.normalize_variant_row(v).tail != RowTail::Closed
+                        });
+                    if has_open_tail {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0502,
+                                "`toJson` cannot declare open polymorphic effect or row tails",
+                            )
+                            .with_primary_label(span, "open effect/row tail on `toJson`"),
+                        );
+                        return None;
+                    }
                     let abi = self
                         .state
                         .fn_schemes
                         .get(&to_json_id)
-                        .map_or_else(|| effects.abi(), |s| s.runtime_abi.abi);
-                    (abi, effects)
+                        .map_or_else(|| norm_eff.abi(), |s| s.runtime_abi.abi);
+                    (abi, norm_eff)
                 }
                 _ => {
                     self.state.diagnostics.push(
@@ -2195,12 +2285,27 @@ impl Checker<'_> {
         false
     }
 
-    fn add_type_mismatch_throw(&mut self, eff: &mut EffectRow) {
+    fn add_type_mismatch_throw(&mut self, eff: &mut EffectRow, span: Span) {
         let tm_sym = self.interner.intern("TypeMismatch");
         let str_ty = self.state.tys.string;
         match &mut eff.throw {
             Some(vrow) => {
-                vrow.cases.entry(tm_sym).or_insert(Some(str_ty));
+                if let Some(&prev) = vrow.cases.get(&tm_sym) {
+                    match prev {
+                        Some(prev_ty) => self.unify(prev_ty, str_ty, span),
+                        None => {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0312,
+                                    "`#TypeMismatch` must carry a `String` payload in `Json::decode`",
+                                )
+                                .with_primary_label(span, "conflicting `#TypeMismatch` payload"),
+                            );
+                        }
+                    }
+                } else {
+                    vrow.cases.insert(tm_sym, Some(str_ty));
+                }
             }
             None => {
                 let mut cases = fx_index_map();
@@ -2233,8 +2338,21 @@ impl Checker<'_> {
                 Some(cur) => {
                     for (tag, p) in var.cases {
                         if let Some(&prev) = cur.cases.get(&tag) {
-                            if let (Some(t1), Some(t2)) = (prev, p) {
-                                self.unify(t1, t2, span);
+                            match (prev, p) {
+                                (Some(t1), Some(t2)) => self.unify(t1, t2, span),
+                                (None, None) => {}
+                                _ => {
+                                    let tname = self.interner.resolve(tag).to_owned();
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0312,
+                                            format!(
+                                                "variant tag `#{tname}` has inconsistent payload in `Json` specialization"
+                                            ),
+                                        )
+                                        .with_primary_label(span, "payload mismatch"),
+                                    );
+                                }
                             }
                         } else {
                             cur.cases.insert(tag, p);
