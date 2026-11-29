@@ -1,0 +1,14 @@
+// mode: check-fail
+
+pub mod Secret {
+  pub opaque type Vault = { pin: Int };
+  pub fn make() -> Vault { { pin: 1234 } }
+}
+
+comptime fn crack<comptime _T: type>(v: Secret::Vault) -> Int { //~ ERROR E0503
+  v.pin //~ ERROR E0300
+}
+
+pub fn main() -> Int {
+  crack<Int>(Secret::make())
+}

@@ -203,7 +203,9 @@ pub fn check_project_with_comptime(
             in_comptime_fn_def: false,
             structural_body_expr: None,
             spec_depth: 0,
-            spec_completed_in_scc: Vec::new(),
+            spec_scc_stack: Vec::new(),
+            effect_barrier_depth: 0,
+            spec_barrier_depth: fx_index_map(),
             same_file_item_by_def: fx_index_map(),
             checking_defs: fx_index_set(),
             checked_defs: fx_index_set(),
@@ -286,6 +288,9 @@ pub(crate) struct ProjectTypeState {
     pub(crate) shorthand_record_exprs: FxIndexMap<(FileId, ExprId), Symbol>,
 }
 
+type SpecSccEntry = (SpecializeKey, DefId, usize);
+type SpecSccFrame = (u32, Vec<SpecSccEntry>);
+
 pub(crate) struct Checker<'a> {
     pub(crate) hirs: &'a FxIndexMap<FileId, &'a ModuleHir>,
     /// The file currently receiving emitted `TirItem`s and specialized helper functions.
@@ -317,9 +322,11 @@ pub(crate) struct Checker<'a> {
     in_comptime_fn_def: bool,
     structural_body_expr: Option<ExprId>,
     spec_depth: u32,
-    spec_completed_in_scc: Vec<(SpecializeKey, DefId, usize)>,
+    spec_scc_stack: Vec<SpecSccFrame>,
+    effect_barrier_depth: u32,
+    spec_barrier_depth: FxIndexMap<DefId, u32>,
     same_file_item_by_def: FxIndexMap<DefId, ItemId>,
-    checking_defs: FxIndexSet<DefId>,
+    pub(crate) checking_defs: FxIndexSet<DefId>,
     checked_defs: FxIndexSet<DefId>,
     prechecked_consts: FxIndexMap<DefId, TirConst>,
     prechecked_fns: FxIndexMap<DefId, TirFn>,
@@ -650,13 +657,27 @@ impl Checker<'_> {
                             .get(&def_id)
                             .cloned()
                             .unwrap_or_default();
-                        if type_params.iter().any(|tp| {
+                        let has_comptime_type_param = type_params.iter().any(|tp| {
                             self.resolved.type_params[tp.0 as usize].kind
                                 == TypeParamKind::ComptimeType
-                        }) {
-                            self.state
-                                .comptime_type_fns
-                                .insert(def_id, (self.hir.file, item_id));
+                        });
+                        if has_comptime_type_param {
+                            if f.kind == FnKind::Comptime {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0503,
+                                        "`comptime fn` cannot declare `comptime T: type` parameters",
+                                    )
+                                    .with_primary_label(
+                                        span,
+                                        "use `fn<comptime T: type>` for compile-time type specialization",
+                                    ),
+                                );
+                            } else {
+                                self.state
+                                    .comptime_type_fns
+                                    .insert(def_id, (self.hir.file, item_id));
+                            }
                         }
                         let mut param_lacks = fx_index_map();
                         let mut row_kinds = fx_index_map();
@@ -3996,6 +4017,7 @@ impl Checker<'_> {
                                     interner: self.interner,
                                     transparent_scopes: &self.transparent_scopes,
                                     shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                                    checking_defs: &self.checking_defs,
                                     diagnostics: &mut self.state.diagnostics,
                                 };
                                 self.comptime
@@ -4378,6 +4400,8 @@ impl Checker<'_> {
         }
         let prev_ambient = std::mem::replace(&mut self.ambient, closure_init_ambient);
         let prev_sb = self.structural_body_expr.replace(body_id);
+        self.effect_barrier_depth += 1;
+        self.push_scc_frame();
         let tir_body = if let Some(r_ty) = expected_ret {
             self.current_ret_ty = Some(r_ty);
             self.check_expr(body_id, r_ty)
@@ -4396,6 +4420,8 @@ impl Checker<'_> {
             }
             tb
         };
+        self.pop_and_finalize_scc_frame(span);
+        self.effect_barrier_depth -= 1;
         self.structural_body_expr = prev_sb;
         let _ = self.flush_ask_captures(true);
         self.flush_throw_captures(has_explicit_eff);
@@ -4529,10 +4555,14 @@ impl Checker<'_> {
         }
         let prev_ambient = std::mem::replace(&mut self.ambient, inner_ambient);
         let prev_sb = self.structural_body_expr.replace(body);
+        self.effect_barrier_depth += 1;
+        self.push_scc_frame();
         let body_expr = match expected {
             Some(exp) => self.check_expr(body, exp),
             None => self.synth_expr(body),
         };
+        self.pop_and_finalize_scc_frame(span);
+        self.effect_barrier_depth -= 1;
         self.structural_body_expr = prev_sb;
         let _ = self.flush_ask_captures(true);
         self.flush_throw_captures(false);
@@ -4604,10 +4634,14 @@ impl Checker<'_> {
         try_ambient.known_ask_fields = self.ambient.known_ask_fields.clone();
         let prev_ambient = std::mem::replace(&mut self.ambient, try_ambient);
         let prev_sb = self.structural_body_expr.replace(body_id);
+        self.effect_barrier_depth += 1;
+        self.push_scc_frame();
         let tir_body = match expected {
             Some(exp) => self.check_expr(body_id, exp),
             None => self.synth_expr(body_id),
         };
+        self.pop_and_finalize_scc_frame(span);
+        self.effect_barrier_depth -= 1;
         self.structural_body_expr = prev_sb;
         let open_asks = self.flush_ask_captures(false);
         self.flush_throw_captures(false);
@@ -5322,7 +5356,11 @@ impl Checker<'_> {
                 let mut detach_ambient = AmbientEffects::new(true, outer_has_ctx);
                 detach_ambient.known_ask_fields = self.ambient.known_ask_fields.clone();
                 let prev_ambient = std::mem::replace(&mut self.ambient, detach_ambient);
+                self.effect_barrier_depth += 1;
+                self.push_scc_frame();
                 let tir_body = self.check_expr(*body, self.state.tys.unit);
+                self.pop_and_finalize_scc_frame(span);
+                self.effect_barrier_depth -= 1;
                 let open_asks = self.flush_ask_captures(false);
                 self.flush_throw_captures(true);
                 let inner = std::mem::replace(&mut self.ambient, prev_ambient);
@@ -6092,6 +6130,7 @@ impl Checker<'_> {
             interner: self.interner,
             transparent_scopes: &self.transparent_scopes,
             shorthand_record_exprs: &self.state.shorthand_record_exprs,
+            checking_defs: &self.checking_defs,
             diagnostics: &mut self.state.diagnostics,
         };
         self.comptime.eval_expr(
@@ -6887,6 +6926,7 @@ impl Checker<'_> {
                     interner: self.interner,
                     transparent_scopes: &self.transparent_scopes,
                     shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                    checking_defs: &self.checking_defs,
                     diagnostics: &mut self.state.diagnostics,
                 };
                 self.comptime.consume_fuel_step(&mut host, span)
@@ -6966,6 +7006,22 @@ impl Checker<'_> {
         args: &[ExprId],
         span: Span,
     ) -> TirExpr {
+        let has_comptime_type_param =
+            self.resolved
+                .item_type_params
+                .get(&def_id)
+                .is_some_and(|tps| {
+                    tps.iter().any(|tp| {
+                        self.resolved.type_params[tp.0 as usize].kind == TypeParamKind::ComptimeType
+                    })
+                });
+        if has_comptime_type_param {
+            return TirExpr {
+                ty: self.state.tys.error,
+                span,
+                kind: TirExprKind::Error,
+            };
+        }
         let fn_ty = self.instantiate_fn(def_id, Some((call_expr_id, type_args)), span);
         let fn_head = self.expand_head(fn_ty);
         let (param_tys, ret_ty) = match self.state.tys.get(fn_head).clone() {
@@ -7025,6 +7081,7 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
@@ -7162,13 +7219,45 @@ impl Checker<'_> {
                 interner: self.interner,
                 transparent_scopes: &self.transparent_scopes,
                 shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                checking_defs: &self.checking_defs,
                 diagnostics: &mut self.state.diagnostics,
             };
             self.comptime
                 .reserve_specialization(&mut host, key.clone(), span)
         };
         let spec_info = match reserved {
-            SpecializeReserve::Hit(hit) => hit,
+            SpecializeReserve::Hit(hit) => {
+                if hit.in_progress && !hit.has_explicit_effects {
+                    let started_barrier = self
+                        .spec_barrier_depth
+                        .get(&hit.spec_def_id)
+                        .copied()
+                        .unwrap_or(0);
+                    if self.effect_barrier_depth > started_barrier {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0503,
+                                format!(
+                                    "recursive specialization of `{orig_name}` across a closure, `detach`, `try`, or `provide` boundary requires an explicit effect signature"
+                                ),
+                            )
+                            .with_primary_label(
+                                span,
+                                "recursive specialized call across effect boundary",
+                            )
+                            .with_note(
+                                "annotate the function with explicit effects (`! { ... }`) or refactor the recursion outside the boundary",
+                            ),
+                        );
+                        return TirExpr {
+                            ty: self.state.tys.error,
+                            span,
+                            kind: TirExprKind::Error,
+                        };
+                    }
+                }
+                hit
+            }
             SpecializeReserve::LimitExceeded => {
                 return TirExpr {
                     ty: self.state.tys.error,
@@ -7265,7 +7354,10 @@ impl Checker<'_> {
                     effects: decl_effects.clone(),
                     abi: decl_effects.abi(),
                     in_progress: true,
+                    has_explicit_effects: has_explicit_eff,
                 };
+                self.spec_barrier_depth
+                    .insert(spec_def_id, self.effect_barrier_depth);
                 self.comptime.record_specialization(key.clone(), stub);
 
                 let mut param_remap = fx_index_map();
@@ -7342,7 +7434,9 @@ impl Checker<'_> {
                     effects: final_effects,
                     abi: final_abi,
                     in_progress: false,
+                    has_explicit_effects: has_explicit_eff,
                 };
+                self.spec_barrier_depth.shift_remove(&spec_def_id);
                 let fn_idx = self.specialized_fns.len();
                 self.specialized_fns.push(TirFn {
                     def_id: spec_def_id,
@@ -7496,23 +7590,59 @@ impl Checker<'_> {
         self.spec_depth = self.spec_depth.saturating_sub(1);
     }
 
+    pub(crate) fn sorted_transparent_scopes(&self) -> Vec<ScopeOwner> {
+        let mut scopes: Vec<ScopeOwner> = self.transparent_scopes.iter().copied().collect();
+        scopes.sort();
+        scopes
+    }
+
+    pub(crate) fn push_scc_frame(&mut self) {
+        self.spec_scc_stack.push((self.spec_depth, Vec::new()));
+    }
+
+    pub(crate) fn pop_and_finalize_scc_frame(&mut self, span: Span) {
+        if let Some((_, group)) = self.spec_scc_stack.pop()
+            && !group.is_empty()
+        {
+            self.finalize_scc_group(group, span);
+        }
+    }
+
     pub(crate) fn record_completed_in_scc(
         &mut self,
         key: SpecializeKey,
         def_id: DefId,
         fn_idx: usize,
     ) {
-        self.spec_completed_in_scc.push((key, def_id, fn_idx));
+        if self.spec_scc_stack.is_empty() {
+            self.spec_scc_stack.push((0, Vec::new()));
+        }
+        if let Some((_, list)) = self.spec_scc_stack.last_mut() {
+            list.push((key, def_id, fn_idx));
+        }
     }
 
-    /// When a top-level specialization finishes (`spec_depth == 0`), run a monotone effect & ABI
-    /// fixpoint across all functions produced in the specialization group so recursive/mutually
-    /// recursive specializations propagate `Ask` / `Throw` effects and `WithCtx` ABI consistently.
+    /// When a specialization finishes at the current SCC frame's base depth, run a monotone effect
+    /// & ABI fixpoint across all functions produced in that group so recursive/mutually recursive
+    /// specializations propagate `Ask` / `Throw` effects and `WithCtx` ABI consistently.
     pub(crate) fn finalize_scc_if_root(&mut self, span: Span) {
-        if self.spec_depth != 0 || self.spec_completed_in_scc.is_empty() {
+        let should_run = self
+            .spec_scc_stack
+            .last()
+            .is_some_and(|(base_depth, list)| *base_depth == self.spec_depth && !list.is_empty());
+        if !should_run {
             return;
         }
-        let group = std::mem::take(&mut self.spec_completed_in_scc);
+        if let Some((_, list)) = self.spec_scc_stack.last_mut() {
+            let group = std::mem::take(list);
+            self.finalize_scc_group(group, span);
+        }
+    }
+
+    fn finalize_scc_group(&mut self, group: Vec<SpecSccEntry>, span: Span) {
+        if group.is_empty() {
+            return;
+        }
         if group.len() <= 1 && self.specialized_fns.get(group[0].2).is_none() {
             return;
         }
@@ -7540,6 +7670,7 @@ impl Checker<'_> {
 
         // Monotone fixpoint loop: propagate Ask (always) & Throw (unless inside catch-all try)
         let mut changed = true;
+        let mut reported_mismatch: FxIndexSet<(usize, Symbol)> = fx_index_set();
         while changed {
             changed = false;
             for caller_pos in 0..infos.len() {
@@ -7573,8 +7704,27 @@ impl Checker<'_> {
                             Some(cur) => {
                                 for (tag, p) in var.cases {
                                     if let Some(&prev) = cur.cases.get(&tag) {
-                                        if let (Some(t1), Some(t2)) = (prev, p) {
-                                            self.unify(t1, t2, span);
+                                        match (prev, p) {
+                                            (Some(t1), Some(t2)) => self.unify(t1, t2, span),
+                                            (None, None) => {}
+                                            _ => {
+                                                if reported_mismatch.insert((caller_pos, tag)) {
+                                                    let tname =
+                                                        self.interner.resolve(tag).to_owned();
+                                                    self.state.diagnostics.push(
+                                                        Diagnostic::error(
+                                                            ErrorCode::E0312,
+                                                            format!(
+                                                                "variant tag `#{tname}` thrown with inconsistent payload across recursive specialization"
+                                                            ),
+                                                        )
+                                                        .with_primary_label(
+                                                            span,
+                                                            "payload mismatch",
+                                                        ),
+                                                    );
+                                                }
+                                            }
                                         }
                                     } else {
                                         cur.cases.insert(tag, p);
@@ -7646,8 +7796,21 @@ impl Checker<'_> {
             if let Some(vr) = resolved.throw {
                 for (tag, p) in self.unify.normalize_variant_row(&vr).cases {
                     if let Some(&prev) = throw_cases.get(&tag) {
-                        if let (Some(t1), Some(t2)) = (prev, p) {
-                            self.unify(t1, t2, pspan);
+                        match (prev, p) {
+                            (Some(t1), Some(t2)) => self.unify(t1, t2, pspan),
+                            (None, None) => {}
+                            _ => {
+                                let tname = self.interner.resolve(tag).to_owned();
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0312,
+                                        format!(
+                                            "variant tag `#{tname}` thrown with inconsistent payload"
+                                        ),
+                                    )
+                                    .with_primary_label(pspan, "payload mismatch"),
+                                );
+                            }
                         }
                     } else {
                         throw_cases.insert(tag, p);

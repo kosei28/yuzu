@@ -1,0 +1,17 @@
+// mode: check-fail
+
+comptime fn blowup() -> BigInt {
+  let mut x: BigInt = 2n;
+  let mut i: Int = 0;
+  while i < 20 {
+    x = x * x; //~ ERROR E0501
+    i = i + 1;
+  }
+  x
+}
+
+const HUGE: BigInt = blowup();
+
+pub fn main() -> BigInt {
+  HUGE
+}

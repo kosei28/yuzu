@@ -365,7 +365,9 @@ impl DefaultComptimeEngine {
                         if let Some(v) = self.const_cache.get(&def_id) {
                             return EvalFlow::Value(v.clone());
                         }
-                        if self.eval_in_progress_consts.contains(&def_id) {
+                        if self.eval_in_progress_consts.contains(&def_id)
+                            || host.checking_defs.contains(&def_id)
+                        {
                             host.diagnostics.push(
                                 Diagnostic::error(
                                     ErrorCode::E0501,
@@ -594,6 +596,13 @@ impl DefaultComptimeEngine {
                     }
                     (UnaryOp::Neg, ComptimeValue::BigInt(raw)) => {
                         let Ok(bi) = BigInt::from_str(&raw) else {
+                            host.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0503,
+                                    "invalid `BigInt` value in compile-time negation",
+                                )
+                                .with_primary_label(span, "invalid `BigInt`"),
+                            );
                             return EvalFlow::Error;
                         };
                         EvalFlow::Value(ComptimeValue::BigInt((-bi).to_string()))
@@ -1318,13 +1327,13 @@ impl DefaultComptimeEngine {
                 EvalFlow::Value(ComptimeValue::Float(a / b))
             }
             (BinaryOp::Add, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
-                bigint_binop(a, b, |x, y| x + y)
+                bigint_binop(host, a, b, false, |x, y| x + y, span)
             }
             (BinaryOp::Sub, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
-                bigint_binop(a, b, |x, y| x - y)
+                bigint_binop(host, a, b, false, |x, y| x - y, span)
             }
             (BinaryOp::Mul, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
-                bigint_binop(a, b, |x, y| x * y)
+                bigint_binop(host, a, b, true, |x, y| x * y, span)
             }
             (BinaryOp::Concat, ComptimeValue::String(a), ComptimeValue::String(b)) => {
                 if a.len().saturating_add(b.len()) > 1_048_576 {
@@ -1392,16 +1401,16 @@ impl DefaultComptimeEngine {
                 EvalFlow::Value(ComptimeValue::Bool(a >= b))
             }
             (BinaryOp::Lt, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
-                bigint_cmp(a, b, |x, y| x < y)
+                bigint_cmp(host, a, b, |x, y| x < y, span)
             }
             (BinaryOp::LtEq, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
-                bigint_cmp(a, b, |x, y| x <= y)
+                bigint_cmp(host, a, b, |x, y| x <= y, span)
             }
             (BinaryOp::Gt, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
-                bigint_cmp(a, b, |x, y| x > y)
+                bigint_cmp(host, a, b, |x, y| x > y, span)
             }
             (BinaryOp::GtEq, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
-                bigint_cmp(a, b, |x, y| x >= y)
+                bigint_cmp(host, a, b, |x, y| x >= y, span)
             }
             _ => {
                 host.diagnostics.push(
@@ -1531,15 +1540,69 @@ fn checked_int_result(host: &mut ComptimeHost<'_>, v: i128, span: Span) -> EvalF
     EvalFlow::Value(ComptimeValue::Int(v as i64))
 }
 
-fn bigint_binop(a: String, b: String, f: impl FnOnce(BigInt, BigInt) -> BigInt) -> EvalFlow {
+const MAX_COMPTIME_BIGINT_BITS: u64 = 65_536;
+
+fn bigint_binop(
+    host: &mut ComptimeHost<'_>,
+    a: String,
+    b: String,
+    is_mul: bool,
+    f: impl FnOnce(BigInt, BigInt) -> BigInt,
+    span: Span,
+) -> EvalFlow {
     let (Ok(x), Ok(y)) = (BigInt::from_str(&a), BigInt::from_str(&b)) else {
+        host.diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0503,
+                "invalid `BigInt` operand in compile-time arithmetic",
+            )
+            .with_primary_label(span, "invalid `BigInt`"),
+        );
         return EvalFlow::Error;
     };
-    EvalFlow::Value(ComptimeValue::BigInt(f(x, y).to_string()))
+    if is_mul && x.bits().saturating_add(y.bits()) > MAX_COMPTIME_BIGINT_BITS {
+        host.diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0501,
+                format!(
+                    "comptime `BigInt` exceeded maximum compile-time bit length ({MAX_COMPTIME_BIGINT_BITS} bits)"
+                ),
+            )
+            .with_primary_label(span, "comptime memory limit exceeded"),
+        );
+        return EvalFlow::Error;
+    }
+    let out = f(x, y);
+    if out.bits() > MAX_COMPTIME_BIGINT_BITS {
+        host.diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0501,
+                format!(
+                    "comptime `BigInt` exceeded maximum compile-time bit length ({MAX_COMPTIME_BIGINT_BITS} bits)"
+                ),
+            )
+            .with_primary_label(span, "comptime memory limit exceeded"),
+        );
+        return EvalFlow::Error;
+    }
+    EvalFlow::Value(ComptimeValue::BigInt(out.to_string()))
 }
 
-fn bigint_cmp(a: String, b: String, f: impl FnOnce(BigInt, BigInt) -> bool) -> EvalFlow {
+fn bigint_cmp(
+    host: &mut ComptimeHost<'_>,
+    a: String,
+    b: String,
+    f: impl FnOnce(BigInt, BigInt) -> bool,
+    span: Span,
+) -> EvalFlow {
     let (Ok(x), Ok(y)) = (BigInt::from_str(&a), BigInt::from_str(&b)) else {
+        host.diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0503,
+                "invalid `BigInt` operand in compile-time comparison",
+            )
+            .with_primary_label(span, "invalid `BigInt`"),
+        );
         return EvalFlow::Error;
     };
     EvalFlow::Value(ComptimeValue::Bool(f(x, y)))

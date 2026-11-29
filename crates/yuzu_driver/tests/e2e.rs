@@ -2101,3 +2101,99 @@ pub fn main() -> {
     assert_eq!(res["closureAlwaysRet"], 123);
     Ok(())
 }
+
+#[test]
+fn e2e_slice1_bigint_canonical_and_nested_json_scc_soundness()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:json" use Json;
+
+const HEX_PLUS: BigInt = 0x10n + 1n;
+const OCT_EQ: Bool = 01n == 1n;
+const ZERO_PAD: BigInt = 0007n;
+const HEX_UPPER: BigInt = 0X100n;
+const NEG_HEX: BigInt = -0x10n;
+
+pub mod CtxOpaque {
+  pub opaque type T = Int;
+
+  pub fn parseJson(v: Json::Value) -> T ! { Ask<{ offset: Int }>, Throw<[#Bad]> } {
+    let { offset } = perform Ask();
+    match v {
+      #Num(_) => offset + 1,
+      _ => { throw #Bad; },
+    }
+  }
+
+  pub fn get(t: T) -> Int {
+    t
+  }
+}
+
+type Node = { val: CtxOpaque::T, next: Option<Node> };
+
+fn decodeNested<comptime Dummy: type>(raw: String) -> Int ! { Ask<{ offset: Int }>, Throw<[#InvalidJson | #TypeMismatch(String) | #Bad]> } {
+  let first = Json::decode<Node>(raw);
+  let later = (s: String) => Json::decode<Option<Node>>(s);
+  let second = later("null");
+  let bonus = match second {
+    #Some(n) => CtxOpaque::get(n.val),
+    #None    => 0,
+  };
+  CtxOpaque::get(first.val) + bonus
+}
+
+fn explicitRecInClosure<comptime T: type>(n: Int) -> Int ! { Ask<{ offset: Int }> } {
+  if n == 0 {
+    let f = () => explicitRecInClosure<T>(1);
+    f()
+  } else {
+    let { offset } = perform Ask();
+    offset
+  }
+}
+
+pub fn main() -> {
+  hexOk: Bool,
+  octEq: Bool,
+  zeroPadOk: Bool,
+  hexUpperOk: Bool,
+  negHexOk: Bool,
+  runtimeOctOk: Bool,
+  nestedJsonVal: Int,
+  explicitRecVal: Int,
+} {
+  let rt = 01n + 0x0fn;
+  let nestedJsonVal = provide { offset: 41 } {
+    try {
+      decodeNested<Int>("{\"val\": 1, \"next\": null}")
+    } catch _ {
+      _ => -1,
+    }
+  };
+  let explicitRecVal = provide { offset: 99 } {
+    explicitRecInClosure<Int>(0)
+  };
+  {
+    hexOk: HEX_PLUS == 17n,
+    octEq: OCT_EQ,
+    zeroPadOk: ZERO_PAD == 7n,
+    hexUpperOk: HEX_UPPER == 256n,
+    negHexOk: NEG_HEX == -16n,
+    runtimeOctOk: rt == 16n,
+    nestedJsonVal,
+    explicitRecVal,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice1_bigint_json_scc", src)?;
+    assert_eq!(res["hexOk"], true);
+    assert_eq!(res["octEq"], true);
+    assert_eq!(res["zeroPadOk"], true);
+    assert_eq!(res["hexUpperOk"], true);
+    assert_eq!(res["negHexOk"], true);
+    assert_eq!(res["runtimeOctOk"], true);
+    assert_eq!(res["nestedJsonVal"], 42);
+    assert_eq!(res["explicitRecVal"], 99);
+    Ok(())
+}

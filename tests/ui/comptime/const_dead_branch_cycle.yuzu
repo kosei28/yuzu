@@ -1,0 +1,17 @@
+// mode: check-fail
+
+comptime fn poison() -> { x: Int } {
+  B //~ ERROR E0501
+}
+
+const B: { x: Int } = {
+  let x = 1;
+  if false {
+    let _ = poison();
+  }
+  { x }
+};
+
+pub fn main() -> Int {
+  B.x
+}

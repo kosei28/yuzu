@@ -1143,8 +1143,16 @@ impl LowerCtx<'_> {
                 .chars()
                 .filter(|&c| c != '_')
                 .collect();
-            let s = if negated { format!("-{raw}") } else { raw };
-            return Literal::BigInt(s);
+            match canonicalize_bigint_literal(&raw, negated) {
+                Ok(canonical) => return Literal::BigInt(canonical),
+                Err(()) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0106, "invalid `BigInt` literal")
+                            .with_primary_label(Span::new(self.file, range), "invalid `BigInt`"),
+                    );
+                    return Literal::BigInt("0".to_owned());
+                }
+            }
         }
         if let Some(tok) = ast::first_token(node, SyntaxKind::STRING_LIT) {
             let decoded = self.decode_string_lit(tok.text(), ast::token_range(&tok));
@@ -1282,6 +1290,71 @@ fn is_pat_node(kind: SyntaxKind) -> bool {
     )
 }
 
+/// Convert a stripped `BigInt` literal (`0x...`, `0b...`, `0o...`, or decimal with optional
+/// leading zeros) into a canonical base-10 string (`"0"`, `"16"`, `"-16"`, etc.).
+fn canonicalize_bigint_literal(raw: &str, negated: bool) -> Result<String, ()> {
+    let (radix, digits) = if let Some(h) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))
+    {
+        (16u32, h)
+    } else if let Some(b) = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B")) {
+        (2u32, b)
+    } else if let Some(o) = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O")) {
+        (8u32, o)
+    } else {
+        (10u32, raw)
+    };
+    if digits.is_empty() {
+        return Err(());
+    }
+    if radix == 10 {
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Ok("0".to_owned());
+        }
+        return Ok(if negated {
+            format!("-{trimmed}")
+        } else {
+            trimmed.to_owned()
+        });
+    }
+
+    // Convert arbitrary-precision radix-2/8/16 integer to base-10^9 limbs
+    const BASE: u64 = 1_000_000_000;
+    let mut limbs: Vec<u32> = Vec::new();
+    for ch in digits.chars() {
+        let d = ch.to_digit(radix).ok_or(())?;
+        let mut carry = u64::from(d);
+        for limb in &mut limbs {
+            let cur = u64::from(*limb) * u64::from(radix) + carry;
+            *limb = (cur % BASE) as u32;
+            carry = cur / BASE;
+        }
+        while carry > 0 {
+            limbs.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+    }
+    while limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+    let Some(&top) = limbs.last() else {
+        return Ok("0".to_owned());
+    };
+    let mut out = String::new();
+    if negated {
+        out.push('-');
+    }
+    out.push_str(&top.to_string());
+    for &limb in limbs[..limbs.len() - 1].iter().rev() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{limb:09}");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use yuzu_syntax::parse;
@@ -1322,5 +1395,37 @@ pub fn f(x: Int) -> Int {
             lowered.hir.source_map.exprs.get(*tail),
             Some(ExprOrigin::DesugaredPipe { .. })
         ));
+    }
+
+    #[test]
+    fn canonicalizes_bigint_literals_across_bases_and_signs() {
+        assert_eq!(canonicalize_bigint_literal("0", false), Ok("0".to_owned()));
+        assert_eq!(canonicalize_bigint_literal("0", true), Ok("0".to_owned()));
+        assert_eq!(canonicalize_bigint_literal("000", true), Ok("0".to_owned()));
+        assert_eq!(canonicalize_bigint_literal("01", false), Ok("1".to_owned()));
+        assert_eq!(
+            canonicalize_bigint_literal("0x10", false),
+            Ok("16".to_owned())
+        );
+        assert_eq!(
+            canonicalize_bigint_literal("0Xff", true),
+            Ok("-255".to_owned())
+        );
+        assert_eq!(
+            canonicalize_bigint_literal("0b1010", false),
+            Ok("10".to_owned())
+        );
+        assert_eq!(
+            canonicalize_bigint_literal("0o77", false),
+            Ok("63".to_owned())
+        );
+        // 2^128 = 340282366920938463463374607431768211456
+        assert_eq!(
+            canonicalize_bigint_literal("0x100000000000000000000000000000000", false),
+            Ok("340282366920938463463374607431768211456".to_owned())
+        );
+        assert!(canonicalize_bigint_literal("0x", false).is_err());
+        assert!(canonicalize_bigint_literal("0b2", false).is_err());
+        assert!(canonicalize_bigint_literal("0o8", false).is_err());
     }
 }
