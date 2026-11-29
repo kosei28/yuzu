@@ -5,8 +5,8 @@ use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index
 use yuzu_hir::{Literal, Visibility};
 use yuzu_ty::{
     DefId, EffectAbi, FnParamAdapt, FnReturnAdapt, ResolvedBinOp, ResolvedUnaryOp, ScopeOwner,
-    StdRuntimeFile, TirExpr, TirExprKind, TirExternBlock, TirFn, TirItem, TirMatchArm, TirModule,
-    TirPat, TirStmt,
+    StdRuntimeFile, TirConst, TirExpr, TirExprKind, TirExternBlock, TirFn, TirItem, TirMatchArm,
+    TirMod, TirModule, TirPat, TirStmt, analyze_module_consts,
 };
 
 use crate::ast::*;
@@ -84,14 +84,20 @@ pub fn emit_module_with_context(
         active_ctx: Vec::new(),
     };
 
-    emitter.collect_def_names(&module.items, &[]);
+    emitter.collect_all_def_names(&module.items);
     // Top-level `const` initializers emit into the shared JS module scope, so seed the
     // module-level hygiene scope once with all top-level `def_names` and reuse it across
     // all `TirItem::Const` items to prevent `$tmp0` / local redeclaration collisions.
     emitter.hygiene = emitter.new_fn_hygiene();
 
     let mut stmts = Vec::new();
-    emitter.emit_items(&module.items, &mut stmts, true);
+    // 3-phase module emission:
+    // 1. All hoisted `function` declarations & `extern` wrappers (ready for any `const` init).
+    // 2. All `const` declarations topologically sorted by eager initializer dependencies (no TDZ).
+    // 3. Inline `mod` namespace objects bottom-up (referencing already-initialized fns & consts).
+    emitter.emit_fns_and_externs(&module.items, &mut stmts, true);
+    emitter.emit_consts_topologically(&module.items, &mut stmts);
+    emitter.emit_mod_objects(&module.items, &mut stmts, true);
 
     // Emit file-root `pub use` and `pub from "..." use ...` re-exports
     for reexp in &module.reexports {
@@ -286,161 +292,219 @@ impl Emitter<'_> {
         JsExpr::Ident(self.def_name(did))
     }
 
-    fn collect_def_names(&mut self, items: &[TirItem], prefix: &[String]) {
+    fn alloc_unique_def_name(used: &mut FxIndexSet<String>, base: String) -> String {
+        if used.insert(base.clone()) {
+            return base;
+        }
+        let mut idx = 1u32;
+        loop {
+            let candidate = format!("{base}${idx}");
+            if used.insert(candidate.clone()) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    /// Assign unique JS identifiers for every definition in the module:
+    /// Pass 1 reserves clean names for root-level declarations so public exports stay stable;
+    /// Pass 2 mangles nested inline `mod` items (`A__b`) and disambiguates any collision (`A__b$1`).
+    fn collect_all_def_names(&mut self, root_items: &[TirItem]) {
+        let mut used = fx_index_set();
+        // Pass 1: root-level items
+        for item in root_items {
+            match item {
+                TirItem::Mod(m) => {
+                    let seg = sanitize_ident(self.interner.resolve(m.name));
+                    let name = Self::alloc_unique_def_name(&mut used, seg);
+                    self.def_names.insert(m.def_id, name);
+                }
+                TirItem::Fn(f) => {
+                    let seg = sanitize_ident(self.interner.resolve(f.name));
+                    let name = Self::alloc_unique_def_name(&mut used, seg);
+                    self.def_names.insert(f.def_id, name);
+                }
+                TirItem::Const(c) => {
+                    let seg = sanitize_ident(self.interner.resolve(c.name));
+                    let name = Self::alloc_unique_def_name(&mut used, seg);
+                    self.def_names.insert(c.def_id, name);
+                }
+                TirItem::ExternBlock(eb) => {
+                    for ef in &eb.fns {
+                        let seg = sanitize_ident(self.interner.resolve(ef.name));
+                        let name = Self::alloc_unique_def_name(&mut used, seg);
+                        self.def_names.insert(ef.def_id, name);
+                    }
+                }
+            }
+        }
+        // Pass 2: nested inline `mod` items
+        for item in root_items {
+            if let TirItem::Mod(m) = item {
+                let seg = self.interner.resolve(m.name).to_owned();
+                self.collect_nested_def_names(&m.items, &[seg], &mut used);
+            }
+        }
+    }
+
+    fn collect_nested_def_names(
+        &mut self,
+        items: &[TirItem],
+        prefix: &[String],
+        used: &mut FxIndexSet<String>,
+    ) {
         for item in items {
             match item {
                 TirItem::Mod(m) => {
                     let seg = self.interner.resolve(m.name).to_owned();
-                    let full = if prefix.is_empty() {
-                        sanitize_ident(&seg)
-                    } else {
-                        format!("{}__{seg}", prefix.join("__"))
-                    };
-                    self.def_names.insert(m.def_id, full);
+                    let base = sanitize_ident(&format!("{}__{seg}", prefix.join("__")));
+                    let name = Self::alloc_unique_def_name(used, base);
+                    self.def_names.insert(m.def_id, name);
                     let mut next_prefix = prefix.to_vec();
                     next_prefix.push(seg);
-                    self.collect_def_names(&m.items, &next_prefix);
+                    self.collect_nested_def_names(&m.items, &next_prefix, used);
                 }
                 TirItem::Fn(f) => {
                     let seg = self.interner.resolve(f.name).to_owned();
-                    let full = if prefix.is_empty() {
-                        sanitize_ident(&seg)
-                    } else {
-                        format!("{}__{seg}", prefix.join("__"))
-                    };
-                    self.def_names.insert(f.def_id, full);
+                    let base = sanitize_ident(&format!("{}__{seg}", prefix.join("__")));
+                    let name = Self::alloc_unique_def_name(used, base);
+                    self.def_names.insert(f.def_id, name);
                 }
                 TirItem::Const(c) => {
                     let seg = self.interner.resolve(c.name).to_owned();
-                    let full = if prefix.is_empty() {
-                        sanitize_ident(&seg)
-                    } else {
-                        format!("{}__{seg}", prefix.join("__"))
-                    };
-                    self.def_names.insert(c.def_id, full);
+                    let base = sanitize_ident(&format!("{}__{seg}", prefix.join("__")));
+                    let name = Self::alloc_unique_def_name(used, base);
+                    self.def_names.insert(c.def_id, name);
                 }
                 TirItem::ExternBlock(eb) => {
                     for ef in &eb.fns {
                         let seg = self.interner.resolve(ef.name).to_owned();
-                        let full = if prefix.is_empty() {
-                            sanitize_ident(&seg)
-                        } else {
-                            format!("{}__{seg}", prefix.join("__"))
-                        };
-                        self.def_names.insert(ef.def_id, full);
+                        let base = sanitize_ident(&format!("{}__{seg}", prefix.join("__")));
+                        let name = Self::alloc_unique_def_name(used, base);
+                        self.def_names.insert(ef.def_id, name);
                     }
                 }
             }
         }
     }
 
-    fn emit_items(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>, is_root: bool) {
+    fn emit_fns_and_externs(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>, is_root: bool) {
         for item in items {
             match item {
-                TirItem::Mod(m) => {
-                    self.emit_items(&m.items, out, false);
-                    let mut props = Vec::new();
-                    for sub in &m.items {
-                        match sub {
-                            TirItem::Fn(f) if f.visibility == Visibility::Public => {
-                                let pub_name = self.interner.resolve(f.name).to_owned();
-                                let js_name = self.def_name(f.def_id);
-                                props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
-                            }
-                            TirItem::Const(c) if c.visibility == Visibility::Public => {
-                                let pub_name = self.interner.resolve(c.name).to_owned();
-                                let js_name = self.def_name(c.def_id);
-                                props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
-                            }
-                            TirItem::Mod(sub_m) if sub_m.visibility == Visibility::Public => {
-                                let pub_name = self.interner.resolve(sub_m.name).to_owned();
-                                let js_name = self.def_name(sub_m.def_id);
-                                props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
-                            }
-                            TirItem::ExternBlock(eb) => {
-                                for ef in &eb.fns {
-                                    if ef.visibility == Visibility::Public {
-                                        let pub_name = self.interner.resolve(ef.name).to_owned();
-                                        let js_name = self.def_name(ef.def_id);
-                                        props.push(JsObjProp::KeyValue(
-                                            pub_name,
-                                            JsExpr::Ident(js_name),
-                                        ));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    // Include `pub use` re-exports inside this inline `mod`
-                    let inline_reexps: Vec<_> = self
-                        .module
-                        .reexports
-                        .iter()
-                        .filter(|r| r.owner == ScopeOwner::InlineMod(m.def_id))
-                        .copied()
-                        .collect();
-                    for reexp in inline_reexps {
-                        let pub_name = self.interner.resolve(reexp.alias).to_owned();
-                        let val_expr = if reexp.is_namespace
-                            && let Some(tf) = reexp.from_file
-                            && let Some(spec) = self.ctx.file_import_paths.get(&tf).cloned()
-                        {
-                            JsExpr::Ident(self.ensure_ns_import(&spec))
-                        } else {
-                            self.lower_def_ref_expr(reexp.target)
-                        };
-                        props.push(JsObjProp::KeyValue(pub_name, val_expr));
-                    }
+                TirItem::Mod(m) => self.emit_fns_and_externs(&m.items, out, false),
+                TirItem::Fn(f) => self.emit_fn(f, out, is_root),
+                TirItem::ExternBlock(eb) => self.emit_extern_block(eb, out, is_root),
+                TirItem::Const(_) => {}
+            }
+        }
+    }
 
-                    let raw_name = self.interner.resolve(m.name).to_owned();
-                    let mod_name = self.def_name(m.def_id);
-                    let direct_export =
-                        is_root && m.visibility == Visibility::Public && raw_name == mod_name;
-                    out.push(JsStmt::VarDecl {
-                        is_export: direct_export,
-                        is_const: true,
-                        pat: JsPat::Ident(mod_name.clone()),
-                        init: Some(JsExpr::Object(props)),
-                    });
-                    if is_root && m.visibility == Visibility::Public && raw_name != mod_name {
-                        out.push(JsStmt::ExportAlias {
-                            local: mod_name,
-                            exported: raw_name,
-                        });
-                    }
+    fn emit_consts_topologically(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>) {
+        let order = analyze_module_consts(items);
+        for (c, is_root) in order.ordered {
+            self.emit_const(c, out, is_root);
+        }
+    }
+
+    fn emit_const(&mut self, c: &TirConst, out: &mut Vec<JsStmt>, is_root: bool) {
+        let prev_ctx = std::mem::take(&mut self.active_ctx);
+        let mut init_stmts = Vec::new();
+        let val = self.lower_expr_to_value(&c.value, &mut init_stmts);
+        out.extend(init_stmts);
+        let raw_name = self.interner.resolve(c.name).to_owned();
+        let name = self.def_name(c.def_id);
+        let direct_export = is_root && c.visibility == Visibility::Public && raw_name == name;
+        out.push(JsStmt::VarDecl {
+            is_export: direct_export,
+            is_const: true,
+            pat: JsPat::Ident(name.clone()),
+            init: Some(val),
+        });
+        if is_root && c.visibility == Visibility::Public && raw_name != name {
+            out.push(JsStmt::ExportAlias {
+                local: name,
+                exported: raw_name,
+            });
+        }
+        self.active_ctx = prev_ctx;
+        self.hygiene.restore_locals(fx_index_map());
+    }
+
+    fn emit_mod_objects(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>, is_root: bool) {
+        for item in items {
+            if let TirItem::Mod(m) = item {
+                self.emit_mod_objects(&m.items, out, false);
+                self.emit_single_mod_object(m, out, is_root);
+            }
+        }
+    }
+
+    fn emit_single_mod_object(&mut self, m: &TirMod, out: &mut Vec<JsStmt>, is_root: bool) {
+        let mut props = Vec::new();
+        for sub in &m.items {
+            match sub {
+                TirItem::Fn(f) if f.visibility == Visibility::Public => {
+                    let pub_name = self.interner.resolve(f.name).to_owned();
+                    let js_name = self.def_name(f.def_id);
+                    props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
                 }
-                TirItem::Const(c) => {
-                    let prev_ctx = std::mem::take(&mut self.active_ctx);
-                    let mut init_stmts = Vec::new();
-                    let val = self.lower_expr_to_value(&c.value, &mut init_stmts);
-                    out.extend(init_stmts);
-                    let raw_name = self.interner.resolve(c.name).to_owned();
-                    let name = self.def_name(c.def_id);
-                    let direct_export =
-                        is_root && c.visibility == Visibility::Public && raw_name == name;
-                    out.push(JsStmt::VarDecl {
-                        is_export: direct_export,
-                        is_const: true,
-                        pat: JsPat::Ident(name.clone()),
-                        init: Some(val),
-                    });
-                    if is_root && c.visibility == Visibility::Public && raw_name != name {
-                        out.push(JsStmt::ExportAlias {
-                            local: name,
-                            exported: raw_name,
-                        });
-                    }
-                    self.active_ctx = prev_ctx;
-                    self.hygiene.restore_locals(fx_index_map());
+                TirItem::Const(c) if c.visibility == Visibility::Public => {
+                    let pub_name = self.interner.resolve(c.name).to_owned();
+                    let js_name = self.def_name(c.def_id);
+                    props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
                 }
-                TirItem::Fn(f) => {
-                    self.emit_fn(f, out, is_root);
+                TirItem::Mod(sub_m) if sub_m.visibility == Visibility::Public => {
+                    let pub_name = self.interner.resolve(sub_m.name).to_owned();
+                    let js_name = self.def_name(sub_m.def_id);
+                    props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
                 }
                 TirItem::ExternBlock(eb) => {
-                    self.emit_extern_block(eb, out, is_root);
+                    for ef in &eb.fns {
+                        if ef.visibility == Visibility::Public {
+                            let pub_name = self.interner.resolve(ef.name).to_owned();
+                            let js_name = self.def_name(ef.def_id);
+                            props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
+                        }
+                    }
                 }
+                _ => {}
             }
+        }
+        // Include `pub use` re-exports inside this inline `mod`
+        let inline_reexps: Vec<_> = self
+            .module
+            .reexports
+            .iter()
+            .filter(|r| r.owner == ScopeOwner::InlineMod(m.def_id))
+            .copied()
+            .collect();
+        for reexp in inline_reexps {
+            let pub_name = self.interner.resolve(reexp.alias).to_owned();
+            let val_expr = if reexp.is_namespace
+                && let Some(tf) = reexp.from_file
+                && let Some(spec) = self.ctx.file_import_paths.get(&tf).cloned()
+            {
+                JsExpr::Ident(self.ensure_ns_import(&spec))
+            } else {
+                self.lower_def_ref_expr(reexp.target)
+            };
+            props.push(JsObjProp::KeyValue(pub_name, val_expr));
+        }
+
+        let raw_name = self.interner.resolve(m.name).to_owned();
+        let mod_name = self.def_name(m.def_id);
+        let direct_export = is_root && m.visibility == Visibility::Public && raw_name == mod_name;
+        out.push(JsStmt::VarDecl {
+            is_export: direct_export,
+            is_const: true,
+            pat: JsPat::Ident(mod_name.clone()),
+            init: Some(JsExpr::Object(props)),
+        });
+        if is_root && m.visibility == Visibility::Public && raw_name != mod_name {
+            out.push(JsStmt::ExportAlias {
+                local: mod_name,
+                exported: raw_name,
+            });
         }
     }
 

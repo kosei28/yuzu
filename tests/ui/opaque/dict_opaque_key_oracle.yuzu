@@ -1,0 +1,34 @@
+// mode: check-fail
+
+pub mod Secret {
+  pub opaque type Token = String;
+
+  pub fn make(s: String) -> Token {
+    s
+  }
+
+  // Inside its defining module, `Token` is transparent (`String`) and valid as a `Dict` key.
+  pub fn internalOk(t: Token) -> Option<Int> {
+    let d: Dict<Token, Int> = Dict::empty();
+    let d2 = Dict::set(d, t, 1);
+    Dict::get(d2, t)
+  }
+}
+
+pub fn leakViaDirectCalls(a: Secret::Token, b: Secret::Token) -> Bool {
+  let d = Dict::set(Dict::empty(), a, true); //~ ERROR E0341
+  match Dict::get(d, b) { //~ ERROR E0341
+    #Some(_) => true,
+    #None => false,
+  }
+}
+
+pub fn leakViaEmptyAnnotation() -> Dict<Secret::Token, Bool> {
+  Dict::empty() //~ ERROR E0341
+}
+
+pub fn leakViaFirstClass(a: Secret::Token) -> Dict<Secret::Token, Int> {
+  let put = Dict::set; //~ ERROR E0341
+  let d: Dict<Secret::Token, Int> = Dict::empty(); //~ ERROR E0341
+  put(d, a, 1)
+}

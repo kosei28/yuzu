@@ -19,7 +19,7 @@ export function $yuzu_String_contains(haystack, needle) {
 }
 
 export function $yuzu_Array_get(xs, index) {
-  if (index < 0 || index >= xs.length) return { type: "None" };
+  if (!Number.isSafeInteger(index) || index < 0 || index >= xs.length) return { type: "None" };
   return { type: "Some", value: xs[index] };
 }
 

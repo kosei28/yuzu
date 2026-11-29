@@ -1,0 +1,14 @@
+// mode: check-fail
+
+const SELF: Int = SELF; //~ ERROR E0501
+
+const A: Int = B + 1; //~ ERROR E0501
+const B: Int = A + 1; //~ ERROR E0501
+
+pub mod M1 {
+  pub const X: Int = M2::Y + 1; //~ ERROR E0501
+}
+
+pub mod M2 {
+  pub const Y: Int = M1::X + 1; //~ ERROR E0501
+}

@@ -257,7 +257,7 @@ impl Printer {
             }
             JsStmt::Expr(expr) => {
                 self.write_indent();
-                let needs_parens = matches!(expr, JsExpr::Object(_));
+                let needs_parens = expr_starts_with_brace(expr);
                 if needs_parens {
                     self.out.push('(');
                 }
@@ -353,7 +353,12 @@ impl Printer {
                             self.print_expr(e);
                         }
                         JsObjProp::KeyValue(k, v) => {
-                            let _ = write!(self.out, "{k}: ");
+                            if k == "__proto__" {
+                                // Computed key defines an own data property instead of invoking [[SetPrototypeOf]]
+                                self.out.push_str("[\"__proto__\"]: ");
+                            } else {
+                                let _ = write!(self.out, "{k}: ");
+                            }
                             self.print_expr(v);
                         }
                     }
@@ -472,7 +477,7 @@ impl Printer {
                 if body.len() == 1
                     && let JsStmt::Return(Some(ret_expr)) = &body[0]
                 {
-                    let wrap = matches!(ret_expr, JsExpr::Object(_));
+                    let wrap = expr_starts_with_brace(ret_expr);
                     if wrap {
                         self.out.push('(');
                     }
@@ -492,6 +497,17 @@ impl Printer {
                 self.out.push('}');
             }
         }
+    }
+}
+
+fn expr_starts_with_brace(expr: &JsExpr) -> bool {
+    match expr {
+        JsExpr::Object(_) => true,
+        JsExpr::Member { object, .. } | JsExpr::Index { object, .. } => {
+            expr_starts_with_brace(object)
+        }
+        JsExpr::Call { callee, .. } => expr_starts_with_brace(callee),
+        _ => false,
     }
 }
 

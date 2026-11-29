@@ -1,0 +1,23 @@
+// mode: check-fail
+
+pub fn badTupleKey() -> Dict<(Int, Int), String> {
+  let d = Dict::empty(); //~ ERROR E0341
+  Dict::set(d, (1, 2), "x") //~ ERROR E0341
+}
+
+pub fn badRecordKey() -> Option<Int> {
+  let d = Dict::set(Dict::empty(), { a: 1 }, 10); //~ ERROR E0341
+  Dict::get(d, { a: 1 }) //~ ERROR E0341
+}
+
+pub fn badArrayKey() -> Dict<Array<Int>, Int> {
+  Dict::set(Dict::empty(), [1, 2], 3) //~ ERROR E0341
+}
+
+pub fn badGenericKey<K, V>(d: Dict<K, V>, k: K, v: V) -> Dict<K, V> {
+  Dict::set(d, k, v) //~ ERROR E0341
+}
+
+pub fn badDictEq(a: Dict<(Int, Int), Int>, b: Dict<(Int, Int), Int>) -> Bool {
+  a == b //~ ERROR E0341
+}
