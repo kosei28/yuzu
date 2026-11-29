@@ -15,6 +15,7 @@ use crate::comptime_api::{
     ComptimeEngine, ComptimeEnv, ComptimeHost, ComptimeValue, NoopComptimeEngine, SpecializeKey,
     SpecializeReserve, SpecializedFnInfo,
 };
+use crate::const_order::analyze_module_consts;
 use crate::tir::*;
 use crate::ty::{
     AliasDefInfo, CanonTy, EffectAbi, EffectRow, EffectTail, GenericArg, OpaqueDefInfo, RecordRow,
@@ -215,6 +216,7 @@ pub fn check_project_with_comptime(
             checked_defs: fx_index_set(),
             prechecked_consts: fx_index_map(),
             prechecked_fns: fx_index_map(),
+            pending_dict_key_checks: Vec::new(),
         };
         checker.transparent_scopes.insert(ScopeOwner::File(file_id));
 
@@ -230,6 +232,7 @@ pub fn check_project_with_comptime(
             checker.normalize_tir_expr(&mut sf.body);
             tir_items.push(TirItem::Fn(sf));
         }
+        checker.check_module_const_cycles(&tir_items);
 
         let mut norm_locals = fx_index_map();
         for (&lid, &lty) in &checker.local_tys {
@@ -321,6 +324,7 @@ struct SpecSavedCtx<'a> {
     ambient: AmbientEffects,
     structural_body_expr: Option<ExprId>,
     synth_start: u32,
+    pending_dict_key_checks: Vec<(TyId, Span)>,
 }
 
 pub(crate) struct Checker<'a> {
@@ -363,6 +367,9 @@ pub(crate) struct Checker<'a> {
     checked_defs: FxIndexSet<DefId>,
     prechecked_consts: FxIndexMap<DefId, TirConst>,
     prechecked_fns: FxIndexMap<DefId, TirFn>,
+    /// Deferred `Dict<K, V>` key validity checks flushed at the end of each checked body while
+    /// its `transparent_scopes` are still active.
+    pending_dict_key_checks: Vec<(TyId, Span)>,
 }
 
 impl Checker<'_> {
@@ -2001,6 +2008,7 @@ impl Checker<'_> {
         let prev_comptime_env = std::mem::replace(&mut self.comptime_env, ComptimeEnv::new());
         let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, false);
         let prev_struct_body = self.structural_body_expr.take();
+        let prev_dict_checks = std::mem::take(&mut self.pending_dict_key_checks);
 
         self.hir = out_hir;
         self.rf = out_rf;
@@ -2044,6 +2052,7 @@ impl Checker<'_> {
         self.comptime_env = prev_comptime_env;
         self.in_comptime_fn_def = prev_in_comptime;
         self.structural_body_expr = prev_struct_body;
+        self.pending_dict_key_checks = prev_dict_checks;
         self.transparent_scopes = prev_scopes;
         self.hir = prev_hir;
         self.rf = prev_rf;
@@ -2069,11 +2078,14 @@ impl Checker<'_> {
         let prev_ambient = std::mem::replace(&mut self.ambient, AmbientEffects::new(false, false));
         let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, false);
         let prev_struct_body = self.structural_body_expr.take();
+        let prev_dict_checks = std::mem::take(&mut self.pending_dict_key_checks);
         let mut value = self.check_expr(c.value, ty);
         self.structural_body_expr = prev_struct_body;
         self.in_comptime_fn_def = prev_in_comptime;
         let _ = self.flush_ask_captures(true);
         self.flush_throw_captures(true);
+        self.flush_dict_key_checks();
+        self.pending_dict_key_checks = prev_dict_checks;
         let const_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
         let cname = self.interner.resolve(c.name).to_owned();
         self.verify_fn_effects(
@@ -2149,10 +2161,13 @@ impl Checker<'_> {
         }
         let prev_ambient = std::mem::replace(&mut self.ambient, fn_init_ambient);
         let prev_struct_body = self.structural_body_expr.replace(f.body);
+        let prev_dict_checks = std::mem::take(&mut self.pending_dict_key_checks);
         let mut body = self.check_expr(f.body, ret_ty);
         self.structural_body_expr = prev_struct_body;
         let _ = self.flush_ask_captures(true);
         self.flush_throw_captures(true);
+        self.flush_dict_key_checks();
+        self.pending_dict_key_checks = prev_dict_checks;
         let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
         self.in_comptime_fn_def = prev_in_comptime;
         let fn_name = self.interner.resolve(f.name).to_owned();
@@ -3572,6 +3587,12 @@ impl Checker<'_> {
                     }
                     Res::StdFn(builtin) => {
                         let ty = self.std_builtin_ty(builtin);
+                        if matches!(
+                            builtin,
+                            StdBuiltinFn::DictEmpty | StdBuiltinFn::DictGet | StdBuiltinFn::DictSet
+                        ) {
+                            self.record_dict_key_check_from_builtin(builtin, ty, span);
+                        }
                         TirExpr {
                             ty,
                             span,
@@ -5397,8 +5418,7 @@ impl Checker<'_> {
                 .all(|e| self.is_eq_type_inner(e, seen, depth + 1)),
             TyKind::Array(elem) => self.is_eq_type_inner(elem, seen, depth + 1),
             TyKind::Dict(k, v) => {
-                self.is_eq_type_inner(k, seen, depth + 1)
-                    && self.is_eq_type_inner(v, seen, depth + 1)
+                self.is_dict_key_type(k) && self.is_eq_type_inner(v, seen, depth + 1)
             }
             TyKind::Record(row) => {
                 let flat = self.unify.normalize_record_row(&row);
@@ -5450,6 +5470,126 @@ impl Checker<'_> {
         };
         seen.shift_remove(&key);
         res
+    }
+
+    fn is_dict_key_type(&mut self, id: TyId) -> bool {
+        self.is_dict_key_type_inner(id, 0)
+    }
+
+    fn is_dict_key_type_inner(&mut self, id: TyId, depth: u32) -> bool {
+        if depth >= 64 {
+            return false;
+        }
+        let id = self.unify.resolve(&self.state.tys, id);
+        match self.state.tys.get(id).clone() {
+            TyKind::Unit
+            | TyKind::Never
+            | TyKind::Bool
+            | TyKind::Int
+            | TyKind::Float
+            | TyKind::BigInt
+            | TyKind::String
+            | TyKind::Error => true,
+            TyKind::Alias { def_id, args } => {
+                if let Some(info) = self.state.tys.alias_defs.get(&def_id).cloned() {
+                    let expanded = self
+                        .state
+                        .tys
+                        .substitute(info.target, &info.type_params, &args);
+                    self.is_dict_key_type_inner(expanded, depth + 1)
+                } else {
+                    false
+                }
+            }
+            TyKind::Opaque { def_id, args } => {
+                if let Some(info) = self.state.tys.opaque_defs.get(&def_id).cloned()
+                    && self.transparent_scopes.contains(&info.owner)
+                {
+                    let expanded =
+                        self.state
+                            .tys
+                            .substitute(info.underlying, &info.type_params, &args);
+                    self.is_dict_key_type_inner(expanded, depth + 1)
+                } else {
+                    false
+                }
+            }
+            TyKind::Tuple(_)
+            | TyKind::Array(_)
+            | TyKind::Dict(_, _)
+            | TyKind::Record(_)
+            | TyKind::Variant(_)
+            | TyKind::Fn { .. }
+            | TyKind::Task { .. }
+            | TyKind::Extern { .. }
+            | TyKind::Unknown
+            | TyKind::Param(_)
+            | TyKind::Infer(_) => false,
+        }
+    }
+
+    fn record_dict_key_check_from_builtin(
+        &mut self,
+        builtin: StdBuiltinFn,
+        fn_ty: TyId,
+        span: Span,
+    ) {
+        let key_ty = match (builtin, self.state.tys.get(fn_ty)) {
+            (StdBuiltinFn::DictEmpty, TyKind::Fn { ret, .. }) => match self.state.tys.get(*ret) {
+                TyKind::Dict(k, _) => Some(*k),
+                _ => None,
+            },
+            (StdBuiltinFn::DictGet | StdBuiltinFn::DictSet, TyKind::Fn { params, .. }) => {
+                params.get(1).copied()
+            }
+            _ => None,
+        };
+        if let Some(k) = key_ty {
+            self.pending_dict_key_checks.push((k, span));
+        }
+    }
+
+    fn flush_dict_key_checks(&mut self) {
+        let checks = std::mem::take(&mut self.pending_dict_key_checks);
+        for (key_ty, span) in checks {
+            let resolved = self.unify.resolve(&self.state.tys, key_ty);
+            if matches!(self.state.tys.get(resolved), TyKind::Infer(_)) {
+                continue;
+            }
+            if !self.is_dict_key_type(resolved) {
+                let norm = self.unify.normalize(&mut self.state.tys, resolved);
+                let found = self.state.tys.display(norm, self.interner);
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0341,
+                        format!("type `{found}` cannot be used as a `Dict` key"),
+                    )
+                    .with_primary_label(
+                        span,
+                        "Dict keys must be primitive value types (`Bool`, `Int`, `Float`, `BigInt`, `String`, or `Unit`)",
+                    ),
+                );
+            }
+        }
+    }
+
+    fn check_module_const_cycles(&mut self, items: &[TirItem]) {
+        let order = analyze_module_consts(items);
+        for c in order.cyclic_consts {
+            let name = self.interner.resolve(c.name).to_owned();
+            let span = self
+                .resolved
+                .defs
+                .get(c.def_id.0 as usize)
+                .map_or(c.value.span, |d| d.span);
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0501,
+                    format!("cyclic `const` initializer detected involving `{name}`"),
+                )
+                .with_primary_label(span, "cyclic `const` initialization"),
+            );
+        }
     }
 
     fn check_stmt(&mut self, stmt_id: StmtId) -> TirStmt {
@@ -7618,6 +7758,7 @@ impl Checker<'_> {
                     ambient: AmbientEffects::new(false, false),
                     structural_body_expr: None,
                     synth_start: self.next_synth_local,
+                    pending_dict_key_checks: std::mem::take(&mut self.pending_dict_key_checks),
                 });
 
                 self.hir = target_hir;
@@ -7690,6 +7831,7 @@ impl Checker<'_> {
                 self.structural_body_expr = saved.structural_body_expr;
                 let _ = self.flush_ask_captures(true);
                 self.flush_throw_captures(true);
+                self.flush_dict_key_checks();
                 let fn_ambient = std::mem::replace(&mut self.ambient, saved.ambient);
 
                 let final_effects = if has_explicit_eff {
@@ -7719,6 +7861,7 @@ impl Checker<'_> {
                 self.current_ret_ty = saved.ret_ty;
                 self.loop_depth = saved.loop_depth;
                 self.in_comptime_fn_def = saved.in_comptime_fn_def;
+                self.pending_dict_key_checks = saved.pending_dict_key_checks;
 
                 let norm_params: Vec<TyId> = param_tys
                     .into_iter()

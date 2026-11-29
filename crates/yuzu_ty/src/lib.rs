@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod comptime_api;
+pub mod const_order;
 pub mod infer;
 mod json_spec;
 pub mod tir;
@@ -21,6 +22,7 @@ pub use comptime_api::{
     ComptimeEngine, ComptimeEnv, ComptimeHost, ComptimeValue, FuelBudget, NoopComptimeEngine,
     SpecializeKey, SpecializeReserve, SpecializedFnInfo,
 };
+pub use const_order::{ModuleConstOrder, analyze_module_consts};
 pub use infer::{
     CheckOutput, check_module, check_module_with_comptime, check_project,
     check_project_with_comptime,

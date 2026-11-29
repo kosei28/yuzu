@@ -2334,3 +2334,251 @@ pub fn main() -> {
     assert_eq!(res["polyHofBox"], 42);
     Ok(())
 }
+
+#[test]
+fn e2e_slice3_runtime_proto_printer_const_order_and_mod_mangling()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_slice3_soundness", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let out_dir = tmp.join("dist");
+    let pkg_dir = out_dir.join("node_modules/mock-nums");
+    fs::create_dir_all(&pkg_dir)?;
+
+    fs::write(
+        pkg_dir.join("package.json"),
+        r#"{ "name": "mock-nums", "type": "module", "exports": "./index.mjs" }"#,
+    )?;
+    fs::write(
+        pkg_dir.join("index.mjs"),
+        r#"
+export function badNaN() { return NaN; }
+export function badInf() { return Infinity; }
+export function badNegInf() { return -Infinity; }
+export function badFloat() { return 1.5; }
+"#,
+    )?;
+
+    let src = r#"
+from "std:json" use Json;
+
+from "npm:mock-nums" extern {
+  fn badNaN() -> Int;
+  fn badInf() -> Int;
+  fn badNegInf() -> Int;
+  fn badFloat() -> Int;
+}
+
+const FORWARD_A: Int = FORWARD_B + 1;
+const FORWARD_B: Int = 41;
+
+const VIA_FN_A: Int = readViaFnB() + 2;
+fn readViaFnB() -> Int {
+  VIA_FN_B
+}
+const VIA_FN_B: Int = 40;
+
+fn applyThunk(f: () -> Int) -> Int {
+  f()
+}
+const HOF_FORWARD_A: Int = applyThunk(() => HOF_FORWARD_B);
+const HOF_FORWARD_B: Int = 77;
+
+const FACT: (Int) -> Int = (n: Int) -> Int => if n == 0 { 1 } else { n * FACT(n - 1) };
+const FACT_5: Int = FACT(5);
+
+pub mod M1 {
+  pub const X: Int = M2::Y + 1;
+}
+
+pub mod M2 {
+  pub const Y: Int = 9;
+}
+
+pub mod A {
+  pub fn b() -> Int { 10 }
+  pub const c: Int = 20;
+
+  pub mod B {
+    pub fn d() -> Int { 50 }
+  }
+
+  pub fn B__d() -> Int { 60 }
+}
+
+pub fn A__b() -> Int { 30 }
+pub const A__c: Int = 40;
+
+pub mod KeyMod {
+  pub opaque type Key = String;
+
+  pub fn lookup(raw: String) -> Int {
+    let k: Key = raw;
+    let d: Dict<Key, Int> = Dict::set(Dict::empty(), k, 99);
+    match Dict::get(d, k) {
+      #Some(v) => v,
+      #None => -1,
+    }
+  }
+}
+
+pub type ProtoRec = { __proto__: String, a: Int };
+
+pub fn main() -> {
+  arrNanNone: Bool,
+  arrInfNone: Bool,
+  arrNegInfNone: Bool,
+  arrFloatNone: Bool,
+  arrOobNone: Bool,
+  arrValid: Int,
+  protoRec: ProtoRec,
+  protoField: String,
+  protoDestruct: String,
+  protoEqSame: Bool,
+  protoEqDiff: Bool,
+  protoSpreadKeep: String,
+  protoSpreadOverride: String,
+  protoJsonRoundTrip: Bool,
+  stmtAndArrowObj: Int,
+  dictPrimOk: Bool,
+  dictOpaqueInternal: Int,
+  forwardA: Int,
+  viaFnA: Int,
+  hofForwardA: Int,
+  fact5: Int,
+  crossModConst: Int,
+  modMangleAll: Array<Int>,
+} {
+  let xs = [10, 20];
+  let arrNanNone = match Array::get(xs, badNaN()) { #None => true, #Some(_) => false };
+  let arrInfNone = match Array::get(xs, badInf()) { #None => true, #Some(_) => false };
+  let arrNegInfNone = match Array::get(xs, badNegInf()) { #None => true, #Some(_) => false };
+  let arrFloatNone = match Array::get(xs, badFloat()) { #None => true, #Some(_) => false };
+  let arrOobNone = match Array::get(xs, -1) { #None => true, #Some(_) => false }
+    && match Array::get(xs, 2) { #None => true, #Some(_) => false };
+  let arrValid = match Array::get(xs, 1) { #Some(v) => v, #None => -1 };
+
+  let protoRec: ProtoRec = { __proto__: "hello", a: 1 };
+  let protoField = protoRec.__proto__;
+  let { __proto__: protoDestruct, a: _ } = protoRec;
+  let protoEqSame = protoRec == { __proto__: "hello", a: 1 };
+  let protoEqDiff = protoRec != { __proto__: "world", a: 1 };
+  let protoSpreadKeep = { ...protoRec, a: 2 }.__proto__;
+  let protoSpreadOverride = { ...protoRec, __proto__: "next" }.__proto__;
+  let encoded = Json::encode(protoRec);
+  let protoJsonRoundTrip = try {
+    let decoded = Json::decode<ProtoRec>(encoded);
+    decoded == protoRec && decoded.__proto__ == "hello"
+  } catch _ {
+    _ => false,
+  };
+
+  // Statement-position and concise-arrow expressions starting with `{`
+  { a: 1 }.a;
+  { f: (x: Int) => x + 1 }.f(5);
+  let arrowField = () => { a: 11 }.a;
+  let arrowObj = () => { a: 31 };
+  let stmtAndArrowObj = arrowField() + arrowObj().a;
+
+  let dInt = Dict::set(Dict::empty(), 7, "seven");
+  let dBig = Dict::set(Dict::empty(), 9n, true);
+  let dictPrimOk = match Dict::get(dInt, 7) { #Some(s) => s == "seven", #None => false }
+    && match Dict::get(dBig, 9n) { #Some(b) => b, #None => false };
+  let dictOpaqueInternal = KeyMod::lookup("ok");
+
+  {
+    arrNanNone,
+    arrInfNone,
+    arrNegInfNone,
+    arrFloatNone,
+    arrOobNone,
+    arrValid,
+    protoRec,
+    protoField,
+    protoDestruct,
+    protoEqSame,
+    protoEqDiff,
+    protoSpreadKeep,
+    protoSpreadOverride,
+    protoJsonRoundTrip,
+    stmtAndArrowObj,
+    dictPrimOk,
+    dictOpaqueInternal,
+    forwardA: FORWARD_A,
+    viaFnA: VIA_FN_A,
+    hofForwardA: HOF_FORWARD_A,
+    fact5: FACT_5,
+    crossModConst: M1::X,
+    modMangleAll: [A::b(), A::c, A__b(), A__c, A::B::d(), A::B__d()],
+  }
+}
+"#;
+    let src_path = tmp.join("main.yuzu");
+    fs::write(&src_path, src)?;
+
+    let (result, mjs_path) = build_file(&src_path, &out_dir)?;
+    assert!(
+        !result.has_errors(),
+        "unexpected errors in slice 3 soundness test: {:?}",
+        result.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing emitted .mjs")?;
+
+    let runner = format!(
+        r#"
+import * as m from {};
+const res = m.main();
+const protoIntact = Object.getPrototypeOf(res.protoRec) === Object.prototype;
+const protoOwn = Object.prototype.hasOwnProperty.call(res.protoRec, "__proto__");
+console.log(JSON.stringify({{ ...res, protoIntact, protoOwn }}));
+"#,
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for slice 3 soundness:\nstdout: {}\nstderr: {}\njs:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(&mjs_path).unwrap_or_default()
+    );
+    let val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(val["arrNanNone"], true);
+    assert_eq!(val["arrInfNone"], true);
+    assert_eq!(val["arrNegInfNone"], true);
+    assert_eq!(val["arrFloatNone"], true);
+    assert_eq!(val["arrOobNone"], true);
+    assert_eq!(val["arrValid"], 20);
+    assert_eq!(val["protoIntact"], true);
+    assert_eq!(val["protoOwn"], true);
+    assert_eq!(val["protoField"], "hello");
+    assert_eq!(val["protoDestruct"], "hello");
+    assert_eq!(val["protoEqSame"], true);
+    assert_eq!(val["protoEqDiff"], true);
+    assert_eq!(val["protoSpreadKeep"], "hello");
+    assert_eq!(val["protoSpreadOverride"], "next");
+    assert_eq!(val["protoJsonRoundTrip"], true);
+    assert_eq!(val["stmtAndArrowObj"], 42);
+    assert_eq!(val["dictPrimOk"], true);
+    assert_eq!(val["dictOpaqueInternal"], 99);
+    assert_eq!(val["forwardA"], 42);
+    assert_eq!(val["viaFnA"], 42);
+    assert_eq!(val["hofForwardA"], 77);
+    assert_eq!(val["fact5"], 120);
+    assert_eq!(val["crossModConst"], 10);
+    assert_eq!(
+        val["modMangleAll"],
+        serde_json::json!([10, 20, 30, 40, 50, 60])
+    );
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

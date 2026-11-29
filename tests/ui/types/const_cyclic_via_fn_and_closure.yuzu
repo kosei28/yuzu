@@ -1,0 +1,17 @@
+// mode: check-fail
+
+fn readViaFn() -> Int {
+  VIA_FN
+}
+const VIA_FN: Int = readViaFn() + 1; //~ ERROR E0501
+
+const CLOSURE_F: () -> Int = () => VIA_CLOSURE;
+const VIA_CLOSURE: Int = CLOSURE_F(); //~ ERROR E0501
+
+const IIFE_SELF: Int = (() => IIFE_SELF)(); //~ ERROR E0501
+
+fn applyThunk(f: () -> Int) -> Int {
+  f()
+}
+const HOF_A: Int = applyThunk(() => HOF_B); //~ ERROR E0501
+const HOF_B: Int = HOF_A + 1; //~ ERROR E0501
