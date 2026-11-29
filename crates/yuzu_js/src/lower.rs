@@ -454,8 +454,8 @@ impl Emitter<'_> {
     /// parent `pub use A;`, and mutually cyclic `pub use` between inline `mod`s never hit
     /// a JavaScript TDZ `ReferenceError`:
     /// 3a. Declare empty shell objects (`export const A = {};`) for every inline `mod`.
-    /// 3b. Populate each module's properties via `Object.assign` (and `Object.defineProperty`
-    ///     for `"__proto__"` to avoid mutating prototypes).
+    /// 3b. Populate each module's properties via direct member assignment (`JsStmt::AssignProp`),
+    ///     using `$yuzuDefine` for `"__proto__"` to avoid prototype mutation and `Object` shadowing.
     fn emit_mod_objects(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>, is_root: bool) {
         self.emit_mod_shells(items, out, is_root);
         self.emit_mod_bodies(items, out);

@@ -2320,8 +2320,7 @@ impl Checker<'_> {
                                             let eff_open = matches!(norm.tail, EffectTail::Param(_));
                                             if let Some(v) = &norm.throw {
                                                 let flat = self.unify.normalize_variant_row(v);
-                                                let wraps = flat.cases.contains_key(&js_err_sym)
-                                                    || matches!(flat.tail, RowTail::Param(_));
+                                                let wraps = flat.cases.contains_key(&js_err_sym);
                                                 let pass = if eff_open
                                                     || flat.tail != RowTail::Closed
                                                 {

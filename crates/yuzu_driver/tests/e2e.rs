@@ -3334,6 +3334,15 @@ export function throwUndeclaredYuzu() {
 export function invokeCb(cb) {
   return cb();
 }
+export function invokePolyWithJsErr(cb) {
+  return cb();
+}
+export function throwRawJsError(_cb) {
+  throw new TypeError("unexpected JS bug");
+}
+export function throwRawWithJsErr(_cb) {
+  throw new TypeError("unexpected JS bug");
+}
 "#,
     )?;
     fs::write(
@@ -3346,6 +3355,17 @@ from "./c.yuzu" use { ReA as ReA2 };
 from "./ffi_helper.mjs" extern {
   fn throwUndeclaredYuzu() -> Int ! { Throw<[#JsError(Unknown)]> };
   fn invokeCb(cb: () -> Int ! { Throw<[#Allowed]> }) -> Int ! { Throw<[#JsError(Unknown) | #Allowed]> };
+  fn throwRawJsError<..V>(cb: () -> Int ! { Throw<[..V]> }) -> Int ! { Throw<[..V]> };
+  fn invokePolyWithJsErr<..V>(cb: () -> Int ! { Throw<[..V]> }) -> Int ! { Throw<[#JsError(Unknown) | ..V]> };
+  fn throwRawWithJsErr<..V>(cb: () -> Int ! { Throw<[..V]> }) -> Int ! { Throw<[#JsError(Unknown) | ..V]> };
+}
+
+pub fn callPolyNoJsErr() -> Int {
+  try {
+    throwRawJsError(() => { throw #MyErr; 0 })
+  } catch _ {
+    #MyErr => 42,
+  }
 }
 
 pub fn main() -> {
@@ -3353,6 +3373,8 @@ pub fn main() -> {
   cycSum: Int,
   undeclaredCaughtAsJsErr: Int,
   declaredPassedThrough: Int,
+  polyWithJsErrCatchesJs: Int,
+  polyWithJsErrPassesYuzu: Int,
 } {
   let reexpSum = ReA::hi() + Wrap::A::hi() + ReA2::hi();
   let cycSum = ReA::CycX::x() + Wrap::A::CycY::CycX::CycY::y();
@@ -3367,11 +3389,25 @@ pub fn main() -> {
     #Allowed => 202,
     #JsError(_) => -1,
   };
+  let polyWithJsErrCatchesJs = try {
+    throwRawWithJsErr(() => { throw #MyErr; 0 })
+  } catch _ {
+    #JsError(_) => 303,
+    #MyErr => -1,
+  };
+  let polyWithJsErrPassesYuzu = try {
+    invokePolyWithJsErr(() => { throw #MyErr; 0 })
+  } catch _ {
+    #MyErr => 404,
+    #JsError(_) => -1,
+  };
   {
     reexpSum,
     cycSum,
     undeclaredCaughtAsJsErr,
     declaredPassedThrough,
+    polyWithJsErrCatchesJs,
+    polyWithJsErrPassesYuzu,
   }
 }
 "#,
@@ -3385,7 +3421,7 @@ pub fn main() -> {
     let mjs_path = mjs_path.ok_or("missing main.mjs")?;
     let b_mjs_path = out_dir.join("b.mjs");
     let runner = format!(
-        "import {{ main }} from {}; import {{ ReA, Wrap }} from {}; console.log(JSON.stringify({{ main: main(), directReA: ReA.hi(), directWrapA: Wrap.A.hi() }}));",
+        "import {{ main, callPolyNoJsErr }} from {}; import {{ ReA, Wrap }} from {}; let rawErrName = null; try {{ callPolyNoJsErr(); }} catch (e) {{ rawErrName = e instanceof TypeError && e.$yuzuThrow !== true ? e.name : String(e); }} console.log(JSON.stringify({{ main: main(), directReA: ReA.hi(), directWrapA: Wrap.A.hi(), rawErrName }}));",
         serde_json::to_string(&mjs_path.display().to_string())?,
         serde_json::to_string(&b_mjs_path.display().to_string())?,
     );
@@ -3409,6 +3445,9 @@ pub fn main() -> {
     assert_eq!(multi_val["main"]["cycSum"], 30);
     assert_eq!(multi_val["main"]["undeclaredCaughtAsJsErr"], 101);
     assert_eq!(multi_val["main"]["declaredPassedThrough"], 202);
+    assert_eq!(multi_val["main"]["polyWithJsErrCatchesJs"], 303);
+    assert_eq!(multi_val["main"]["polyWithJsErrPassesYuzu"], 404);
+    assert_eq!(multi_val["rawErrName"], "TypeError");
     assert_eq!(multi_val["directReA"], 7);
     assert_eq!(multi_val["directWrapA"], 7);
     let _ = fs::remove_dir_all(&tmp);
