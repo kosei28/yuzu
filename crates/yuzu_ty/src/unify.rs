@@ -6,8 +6,8 @@ use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_resolve::{ScopeOwner, TypeParamId};
 
 use crate::ty::{
-    CanonArg, CanonTy, EffVarId, EffectRow, EffectTail, GenericArg, RecordRow, RowKind, RowTail,
-    RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
+    CanonArg, CanonTy, EffVarId, EffectAbi, EffectRow, EffectTail, GenericArg, RecordRow, RowKind,
+    RowTail, RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
 };
 
 const MAX_UNFOLD_DEPTH: u32 = 64;
@@ -38,7 +38,7 @@ enum RowVarState {
 
 #[derive(Clone, Debug)]
 enum EffVarState {
-    Unbound,
+    Unbound { pinned_with_ctx: bool },
     Linked(EffectRow),
 }
 
@@ -48,12 +48,15 @@ pub struct UnifyTable {
     ty_vars: Vec<TyVarState>,
     row_vars: Vec<RowVarState>,
     eff_vars: Vec<EffVarState>,
-    /// Coinductive assumption set keyed by canonical structural keys (handles generic recursive aliases).
+    /// Coinductive assumption set keyed by exact canonical structural keys (handles generic recursive aliases).
     active_pairs: FxIndexSet<(CanonTy, CanonTy)>,
     unfold_depth: u32,
     /// Non-zero when unifying inside an existing compound container (Record/Tuple/Array/Variant/etc.),
     /// where `Pure` vs `WithCtx` function ABI coercion cannot insert an adapter.
     container_depth: u32,
+    /// Nesting depth of `TyKind::Fn` currently being unified (`0` = top-level fn, `1` = direct
+    /// param/return fn adaptable via `FnRuntimeAbi`, `>= 2` = deeply nested fn not adaptable).
+    fn_depth: u32,
 }
 
 impl UnifyTable {
@@ -76,14 +79,89 @@ impl UnifyTable {
 
     pub fn fresh_eff_var(&mut self) -> EffVarId {
         let id = EffVarId(u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX));
-        self.eff_vars.push(EffVarState::Unbound);
+        self.eff_vars.push(EffVarState::Unbound {
+            pinned_with_ctx: false,
+        });
         id
     }
 
+    pub fn enter_fn_depth(&mut self) {
+        self.fn_depth += 1;
+    }
+
+    pub fn exit_fn_depth(&mut self) {
+        self.fn_depth = self.fn_depth.saturating_sub(1);
+    }
+
+    /// Allocate a fresh effect inference variable pinned to `WithCtx` runtime ABI.
+    /// Used when a polymorphic `..E` parameter appears inside a compound container or
+    /// deeply nested function type (`fn_depth >= 2`), where the generic callee always
+    /// uses `WithCtx` ABI and cannot adapt elements in place.
+    pub fn fresh_eff_var_pinned_with_ctx(&mut self) -> EffVarId {
+        let id = EffVarId(u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX));
+        self.eff_vars.push(EffVarState::Unbound {
+            pinned_with_ctx: true,
+        });
+        id
+    }
+
+    #[must_use]
+    pub fn is_eff_var_pinned_with_ctx(&self, ev: EffVarId) -> bool {
+        matches!(
+            self.eff_vars.get(ev.0 as usize),
+            Some(EffVarState::Unbound {
+                pinned_with_ctx: true
+            })
+        )
+    }
+
+    /// Compute the runtime Effect ABI for an [`EffectRow`], taking pinned `WithCtx` inference
+    /// variables into account while leaving unpinned inference variables `Pure` until linked.
+    #[must_use]
+    pub fn effect_row_abi(&self, row: &EffectRow) -> EffectAbi {
+        let norm = self.normalize_effect_row(row);
+        if norm.ask.is_some() || matches!(norm.tail, EffectTail::Param(_)) {
+            return EffectAbi::WithCtx;
+        }
+        if let EffectTail::Infer(ev) = norm.tail
+            && self.is_eff_var_pinned_with_ctx(ev)
+        {
+            return EffectAbi::WithCtx;
+        }
+        EffectAbi::Pure
+    }
+
+    fn is_effect_row_abi_committed(&self, norm: &EffectRow) -> bool {
+        match norm.tail {
+            EffectTail::Error => false,
+            EffectTail::Closed | EffectTail::Param(_) => true,
+            EffectTail::Infer(ev) => norm.ask.is_some() || self.is_eff_var_pinned_with_ctx(ev),
+        }
+    }
+
     /// Link an unbound effect row variable `ev` to `row`.
+    /// If `ev` is pinned to `WithCtx`, preserve `WithCtx` ABI by either pinning the target
+    /// inference variable or attaching an empty `Ask<{}>` row.
     pub fn link_eff_var(&mut self, ev: EffVarId, row: EffectRow) {
+        let pinned = self.is_eff_var_pinned_with_ctx(ev);
+        let mut linked = self.normalize_effect_row(&row);
+        if pinned && linked.ask.is_none() {
+            match linked.tail {
+                EffectTail::Closed => {
+                    linked.ask = Some(RecordRow::closed(fx_index_map()));
+                }
+                EffectTail::Infer(other_ev) if other_ev != ev => {
+                    if let Some(EffVarState::Unbound { pinned_with_ctx }) =
+                        self.eff_vars.get_mut(other_ev.0 as usize)
+                    {
+                        *pinned_with_ctx = true;
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(slot) = self.eff_vars.get_mut(ev.0 as usize) {
-            *slot = EffVarState::Linked(row);
+            *slot = EffVarState::Linked(linked);
         }
     }
 
@@ -852,126 +930,58 @@ impl UnifyTable {
             return;
         }
 
-        // Unfold `TyKind::Alias` lazily (1 step) with canonical coinductive guard + depth cap
-        if let TyKind::Alias { def_id, args } = tys.get(a).clone() {
-            if let Some(info) = tys.alias_defs.get(&def_id).cloned() {
-                let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
-                if self.active_pairs.contains(&pair)
-                    || self
-                        .active_pairs
-                        .contains(&(pair.1.clone(), pair.0.clone()))
-                {
-                    return;
-                }
-                if self.unfold_depth >= MAX_UNFOLD_DEPTH {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0330,
-                            "recursive type expansion exceeded maximum depth",
-                        )
-                        .with_primary_label(span, "non-regular or overly deep recursive type"),
-                    );
-                    return;
-                }
-                self.active_pairs.insert(pair.clone());
+        // Unfold `TyKind::Alias` lazily (1 step) with exact canonical coinductive guard + depth cap
+        if let TyKind::Alias { def_id, args } = tys.get(a).clone()
+            && let Some(info) = tys.alias_defs.get(&def_id).cloned()
+        {
+            if let Some(pair) = self.try_enter_coinductive_pair(tys, a, b, span, diagnostics) {
                 self.unfold_depth += 1;
                 let expanded = tys.substitute(info.target, &info.type_params, &args);
                 self.unify(tys, ctx, expanded, b, span, diagnostics);
                 self.unfold_depth -= 1;
-                self.active_pairs.shift_remove(&pair);
-                return;
+                self.active_pairs.shift_remove(&*pair);
             }
+            return;
         }
-        if let TyKind::Alias { def_id, args } = tys.get(b).clone() {
-            if let Some(info) = tys.alias_defs.get(&def_id).cloned() {
-                let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
-                if self.active_pairs.contains(&pair)
-                    || self
-                        .active_pairs
-                        .contains(&(pair.1.clone(), pair.0.clone()))
-                {
-                    return;
-                }
-                if self.unfold_depth >= MAX_UNFOLD_DEPTH {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0330,
-                            "recursive type expansion exceeded maximum depth",
-                        )
-                        .with_primary_label(span, "non-regular or overly deep recursive type"),
-                    );
-                    return;
-                }
-                self.active_pairs.insert(pair.clone());
+        if let TyKind::Alias { def_id, args } = tys.get(b).clone()
+            && let Some(info) = tys.alias_defs.get(&def_id).cloned()
+        {
+            if let Some(pair) = self.try_enter_coinductive_pair(tys, a, b, span, diagnostics) {
                 self.unfold_depth += 1;
                 let expanded = tys.substitute(info.target, &info.type_params, &args);
                 self.unify(tys, ctx, a, expanded, span, diagnostics);
                 self.unfold_depth -= 1;
-                self.active_pairs.shift_remove(&pair);
-                return;
+                self.active_pairs.shift_remove(&*pair);
             }
+            return;
         }
 
         // Transparent opaque expansion inside defining module or descendant inline `mod`
-        // (with coinductive pair guard + depth cap for recursive opaque types!)
+        // (with exact coinductive pair guard + depth cap for recursive opaque types)
         if let TyKind::Opaque { def_id, args } = tys.get(a).clone()
             && let Some(info) = tys.opaque_defs.get(&def_id).cloned()
             && ctx.transparent_scopes.contains(&info.owner)
         {
-            let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
-            if self.active_pairs.contains(&pair)
-                || self
-                    .active_pairs
-                    .contains(&(pair.1.clone(), pair.0.clone()))
-            {
-                return;
+            if let Some(pair) = self.try_enter_coinductive_pair(tys, a, b, span, diagnostics) {
+                self.unfold_depth += 1;
+                let expanded = tys.substitute(info.underlying, &info.type_params, &args);
+                self.unify(tys, ctx, expanded, b, span, diagnostics);
+                self.unfold_depth -= 1;
+                self.active_pairs.shift_remove(&*pair);
             }
-            if self.unfold_depth >= MAX_UNFOLD_DEPTH {
-                diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0330,
-                        "recursive opaque type expansion exceeded maximum depth",
-                    )
-                    .with_primary_label(span, "non-regular or overly deep recursive type"),
-                );
-                return;
-            }
-            self.active_pairs.insert(pair.clone());
-            self.unfold_depth += 1;
-            let expanded = tys.substitute(info.underlying, &info.type_params, &args);
-            self.unify(tys, ctx, expanded, b, span, diagnostics);
-            self.unfold_depth -= 1;
-            self.active_pairs.shift_remove(&pair);
             return;
         }
         if let TyKind::Opaque { def_id, args } = tys.get(b).clone()
             && let Some(info) = tys.opaque_defs.get(&def_id).cloned()
             && ctx.transparent_scopes.contains(&info.owner)
         {
-            let pair = (self.canonical_ty(tys, a, 8), self.canonical_ty(tys, b, 8));
-            if self.active_pairs.contains(&pair)
-                || self
-                    .active_pairs
-                    .contains(&(pair.1.clone(), pair.0.clone()))
-            {
-                return;
+            if let Some(pair) = self.try_enter_coinductive_pair(tys, a, b, span, diagnostics) {
+                self.unfold_depth += 1;
+                let expanded = tys.substitute(info.underlying, &info.type_params, &args);
+                self.unify(tys, ctx, a, expanded, span, diagnostics);
+                self.unfold_depth -= 1;
+                self.active_pairs.shift_remove(&*pair);
             }
-            if self.unfold_depth >= MAX_UNFOLD_DEPTH {
-                diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0330,
-                        "recursive opaque type expansion exceeded maximum depth",
-                    )
-                    .with_primary_label(span, "non-regular or overly deep recursive type"),
-                );
-                return;
-            }
-            self.active_pairs.insert(pair.clone());
-            self.unfold_depth += 1;
-            let expanded = tys.substitute(info.underlying, &info.type_params, &args);
-            self.unify(tys, ctx, a, expanded, span, diagnostics);
-            self.unfold_depth -= 1;
-            self.active_pairs.shift_remove(&pair);
             return;
         }
 
@@ -1124,31 +1134,34 @@ impl UnifyTable {
                     effects: e2,
                 },
             ) if a1 == a2 && p1.len() == p2.len() => {
+                // Inside an existing compound container (Record/Tuple/Array/Variant/etc.) or
+                // deeply nested function (`fn_depth >= 2`), `Pure` vs `WithCtx` function ABI
+                // cannot be silently adapted in place.
+                if self.container_depth > 0 || self.fn_depth >= 2 {
+                    let e1_norm = self.normalize_effect_row(&e1);
+                    let e2_norm = self.normalize_effect_row(&e2);
+                    if self.is_effect_row_abi_committed(&e1_norm)
+                        && self.is_effect_row_abi_committed(&e2_norm)
+                        && self.effect_row_abi(&e1_norm) != self.effect_row_abi(&e2_norm)
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0401,
+                                "cannot coerce function Effect ABI (`Pure` vs `Ask`/`..E`) inside an existing compound or deeply nested function value",
+                            )
+                            .with_primary_label(span, "incompatible function ABI")
+                            .with_note("construct the container/closure inline or wrap the function in a closure"),
+                        );
+                    }
+                }
+                self.fn_depth += 1;
                 // Contravariant parameters (`expected_param <: actual_param`)
                 for (x1, x2) in p1.into_iter().zip(p2) {
                     self.unify(tys, ctx, x2, x1, span, diagnostics);
                 }
                 // Covariant return type
                 self.unify(tys, ctx, r1, r2, span, diagnostics);
-                // Inside an existing compound container (Record/Tuple/Array/Variant/etc.),
-                // `Pure` vs `WithCtx` function ABI cannot be silently adapted in place.
-                if self.container_depth > 0 {
-                    let e1_norm = self.normalize_effect_row(&e1);
-                    let e2_norm = self.normalize_effect_row(&e2);
-                    if !matches!(e1_norm.tail, EffectTail::Infer(_) | EffectTail::Error)
-                        && !matches!(e2_norm.tail, EffectTail::Infer(_) | EffectTail::Error)
-                        && e1_norm.abi() != e2_norm.abi()
-                    {
-                        diagnostics.push(
-                            Diagnostic::error(
-                                ErrorCode::E0401,
-                                "cannot coerce function Effect ABI (`Pure` vs `Ask`/`..E`) inside an existing compound value",
-                            )
-                            .with_primary_label(span, "incompatible function ABI inside container")
-                            .with_note("construct the record/tuple/array inline or wrap the function in a closure"),
-                        );
-                    }
-                }
+                self.fn_depth -= 1;
                 // Covariant effect row (`actual ⊆ expected`)
                 self.unify_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
             }
@@ -1156,6 +1169,50 @@ impl UnifyTable {
                 self.emit_mismatch(tys, interner, a, b, span, diagnostics);
             }
         }
+    }
+
+    fn try_enter_coinductive_pair(
+        &mut self,
+        tys: &TyInterner,
+        a: TyId,
+        b: TyId,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Box<(CanonTy, CanonTy)>> {
+        const COINDUCTIVE_EXACT_DEPTH: u32 = 64;
+        if self.unfold_depth >= MAX_UNFOLD_DEPTH {
+            diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0330,
+                    "recursive type expansion exceeded maximum depth",
+                )
+                .with_primary_label(span, "non-regular or overly deep recursive type"),
+            );
+            return None;
+        }
+        let (Some(ca), Some(cb)) = (
+            self.canonical_ty_exact(tys, a, COINDUCTIVE_EXACT_DEPTH),
+            self.canonical_ty_exact(tys, b, COINDUCTIVE_EXACT_DEPTH),
+        ) else {
+            diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0330,
+                    "recursive type exceeded maximum structural depth during unification",
+                )
+                .with_primary_label(span, "type too deeply nested for coinductive unification"),
+            );
+            return None;
+        };
+        let pair = (ca, cb);
+        if self.active_pairs.contains(&pair)
+            || self
+                .active_pairs
+                .contains(&(pair.1.clone(), pair.0.clone()))
+        {
+            return None;
+        }
+        self.active_pairs.insert(pair.clone());
+        Some(Box::new(pair))
     }
 
     /// Check/unify effect rows (`actual ⊆ expected` upper-bound check, plus `..?e` linking).

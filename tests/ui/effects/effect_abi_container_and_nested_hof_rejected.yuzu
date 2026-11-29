@@ -1,0 +1,34 @@
+// mode: check-fail
+
+fn pureId(x: Int) -> Int {
+  x
+}
+
+fn strLen(s: String) -> Int {
+  String::len(s)
+}
+
+fn runBox<..E>(b: { f: (Int) -> Int ! { ..E } }) -> Int ! { ..E } {
+  b.f(42)
+}
+
+fn wrap<..E>(f: (String) -> Int ! { ..E }) -> Array<(String) -> Int ! { ..E }> {
+  [f]
+}
+
+fn makeTwoLevel() -> () -> () -> (Int) -> Int {
+  () => () => pureId
+}
+
+pub fn badExistingBox() -> Int {
+  let b = { f: pureId };
+  runBox(b) //~ ERROR E0401
+}
+
+pub fn badWrapAsPure() -> Array<(String) -> Int> {
+  wrap(strLen) //~ ERROR E0401
+}
+
+pub fn badTwoLevelCoerce() -> () -> () -> (Int) -> Int ! { Ask<{ x: Int }> } {
+  makeTwoLevel() //~ ERROR E0401
+}

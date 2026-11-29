@@ -2197,3 +2197,117 @@ pub fn main() -> {
     assert_eq!(res["explicitRecVal"], 99);
     Ok(())
 }
+
+#[test]
+fn e2e_slice2_pinned_container_abi_and_row_polymorphism_soundness()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+fn pureId(x: Int) -> Int {
+  x + 1
+}
+
+fn strLen(s: String) -> Int {
+  String::len(s)
+}
+
+fn runBox<..E>(b: { f: (Int) -> Int ! { ..E } }) -> Int ! { ..E } {
+  b.f(41)
+}
+
+fn wrap<..E>(f: (String) -> Int ! { ..E }) -> Array<(String) -> Int ! { ..E }> {
+  [f]
+}
+
+fn addX<..R>(f: () -> Int ! { Ask<{ x: Int, ..R }> }) -> Int ! { Ask<{ ..R }> } {
+  provide { x: 10 } {
+    f()
+  }
+}
+
+fn catchAllPoly<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  try {
+    f()
+  } catch _ {
+    _ => 77,
+  }
+}
+
+fn catchAllMultiTail<..R1, ..R2>(
+  f: () -> Int ! { Throw<[..R1]> },
+  g: () -> Int ! { Throw<[..R2]> },
+) -> Int {
+  try {
+    f() + g()
+  } catch _ {
+    _ => 88,
+  }
+}
+
+fn callPureCb(cb: ((Int) -> Int) -> Int ! { Ask<{ k: Int }> }) -> Int ! { Ask<{ k: Int }> } {
+  cb(pureId)
+}
+
+pub fn main() -> {
+  inlineBoxFn: Int,
+  inlineBoxClosure: Int,
+  wrappedLen: Int,
+  providedLacks: Int,
+  caughtPoly: Int,
+  caughtMulti: Int,
+  contravariantCb: Int,
+} {
+  let inlineBoxFn = runBox({ f: pureId });
+  let inlineBoxClosure = runBox({ f: (n) => n * 2 });
+  let arr = wrap(strLen);
+  let wrappedLen = match Array::get(arr, 0) {
+    #Some(g) => g("hello"),
+    #None => -1,
+  };
+  let providedLacks = provide { y: 5 } {
+    addX(() => {
+      let { x, y } = perform Ask();
+      x + y
+    })
+  };
+  let caughtPoly = try {
+    catchAllPoly(() => {
+      throw #Boom;
+      0
+    })
+  } catch _ {
+    _ => -1,
+  };
+  let caughtMulti = catchAllMultiTail(
+    () => {
+      throw #A;
+      1
+    },
+    () => {
+      throw #B;
+      2
+    },
+  );
+  let contravariantCb = provide { k: 100 } {
+    callPureCb((f: (Int) -> Int ! { Ask<{ k: Int }> }) => f(9))
+  };
+  {
+    inlineBoxFn,
+    inlineBoxClosure,
+    wrappedLen,
+    providedLacks,
+    caughtPoly,
+    caughtMulti,
+    contravariantCb,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice2_pinned_abi_and_rows", src)?;
+    assert_eq!(res["inlineBoxFn"], 42);
+    assert_eq!(res["inlineBoxClosure"], 82);
+    assert_eq!(res["wrappedLen"], 5);
+    assert_eq!(res["providedLacks"], 15);
+    assert_eq!(res["caughtPoly"], 77);
+    assert_eq!(res["caughtMulti"], 88);
+    assert_eq!(res["contravariantCb"], 10);
+    Ok(())
+}

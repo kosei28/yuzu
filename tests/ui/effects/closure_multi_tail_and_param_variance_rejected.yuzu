@@ -1,0 +1,31 @@
+// mode: check-fail
+
+fn multiAskClosure<..R1, ..R2>(
+  f: () -> Int ! { Ask<{ ..R1 }> },
+  g: () -> Int ! { Ask<{ ..R2 }> },
+) -> Int ! { Ask<{ ..R1 }>, Ask<{ ..R2 }> } { //~ ERROR E0300
+  let c = () => f() + g(); //~ ERROR E0401
+  c()
+}
+
+fn invokeWithAsk(cb: ((Int) -> Int ! { Ask<{ x: Int }> }) -> Int) -> Int {
+  cb((n) => {
+    let { x } = perform Ask();
+    n + x
+  })
+}
+
+fn invokeWithThrow(cb: ((Int) -> Int ! { Throw<[#Boom]> }) -> Int) -> Int {
+  cb((n) => {
+    throw #Boom;
+    n
+  })
+}
+
+pub fn badVarianceAsk() -> Int {
+  invokeWithAsk((f: (Int) -> Int) => f(1)) //~ ERROR E0401
+}
+
+pub fn badVarianceThrow() -> Int {
+  invokeWithThrow((f: (Int) -> Int) => f(1)) //~ ERROR E0402
+}
