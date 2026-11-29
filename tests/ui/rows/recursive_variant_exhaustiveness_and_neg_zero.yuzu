@@ -1,0 +1,39 @@
+// mode: check-fail
+// expect-error: E0410
+
+type Nat = [#Succ(Nat) | #Zero];
+
+pub fn missingNat(n: Nat) -> Int {
+  match n { //~ ERROR E0410
+    #Succ(#Succ(_)) => 2,
+    #Zero => 0,
+  }
+}
+
+pub fn negZeroUnreachable(x: Float) -> Int {
+  match x {
+    0.0 => 1,
+    -0.0 => 2, //~ WARNING W0410
+    _ => 3,
+  }
+}
+
+pub fn posZeroAfterNegZeroUnreachable(x: Float) -> Int {
+  match x {
+    -0.0 => 1,
+    0.0 => 2, //~ WARNING W0410
+    _ => 3,
+  }
+}
+
+type R9 = { x: { x: { x: { x: { x: { x: { x: { x: { x: Int } } } } } } } } } };
+
+pub fn r9ValidMatch(r: R9) -> Int {
+  match r {
+    _ => 1,
+  }
+}
+
+pub fn r9EmptyMatchUnsound(r: R9) -> Int {
+  match r {} //~ ERROR E0410
+}

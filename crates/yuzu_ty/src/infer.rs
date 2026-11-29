@@ -179,7 +179,15 @@ pub fn check_project_with_comptime(
             continue;
         };
 
-        let next_synth_local = u32::try_from(rf.locals.len()).unwrap_or(u32::MAX / 2);
+        // Reserve synthetic LocalIds strictly above EVERY file's original LocalIds so cross-file
+        // comptime specialization never collides `fresh_lid` with `target_rf`'s `orig_lid`s.
+        let max_file_locals = resolved
+            .files
+            .values()
+            .map(|f| f.locals.len())
+            .max()
+            .unwrap_or(0);
+        let next_synth_local = u32::try_from(max_file_locals).unwrap_or(u32::MAX / 2);
         let mut checker = Checker {
             hirs,
             output_file: file_id,
@@ -2078,6 +2086,7 @@ impl Checker<'_> {
                             params,
                             ret_ty,
                             body,
+                            transparent_scopes: Vec::new(),
                         },
                     );
                 }
@@ -2284,6 +2293,7 @@ impl Checker<'_> {
                                 params,
                                 ret_ty,
                                 body,
+                                transparent_scopes: Vec::new(),
                             }));
                         }
                     }
@@ -6224,12 +6234,26 @@ impl Checker<'_> {
             }
             Pat::Record { fields, has_rest } => {
                 let mut req_fields = fx_index_map();
-                for &(name, _) in fields {
-                    let fty = self.unify.fresh_var(&mut self.state.tys);
-                    req_fields.insert(name, fty);
+                for &(name, sub_pat) in fields {
+                    if req_fields.contains_key(&name) {
+                        let sub_span = self.hir.source_map.pat_span(sub_pat);
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0311,
+                                format!(
+                                    "duplicate field `{}` in record pattern",
+                                    self.interner.resolve(name)
+                                ),
+                            )
+                            .with_primary_label(sub_span, "duplicate record pattern field"),
+                        );
+                    } else {
+                        let fty = self.unify.fresh_var(&mut self.state.tys);
+                        req_fields.insert(name, fty);
+                    }
                 }
                 let tail = if *has_rest {
-                    let lacks: FxIndexSet<Symbol> = fields.iter().map(|&(k, _)| k).collect();
+                    let lacks: FxIndexSet<Symbol> = req_fields.keys().copied().collect();
                     let rv = self.unify.fresh_row_var(RowKind::Record, lacks);
                     RowTail::Infer(rv)
                 } else {
@@ -8194,6 +8218,8 @@ impl Checker<'_> {
                 self.hir = saved.hir;
                 self.rf = saved.rf;
                 self.comptime_env = saved.comptime_env;
+                let spec_transparent_scopes: Vec<ScopeOwner> =
+                    self.transparent_scopes.iter().copied().collect();
                 self.transparent_scopes = saved.transparent_scopes;
                 self.current_param_lacks = saved.param_lacks;
                 self.current_ret_ty = saved.ret_ty;
@@ -8229,6 +8255,7 @@ impl Checker<'_> {
                     params: fresh_params,
                     ret_ty: norm_ret,
                     body,
+                    transparent_scopes: spec_transparent_scopes,
                 });
                 self.comptime
                     .record_specialization(key.clone(), info.clone());

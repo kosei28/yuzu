@@ -89,6 +89,10 @@ pub struct TirFn {
     pub params: Vec<(LocalId, Symbol, TyId)>,
     pub ret_ty: TyId,
     pub body: TirExpr,
+    /// Defining/call-site transparent scopes for opaque-type unwrapping during analysis.
+    /// Empty for lexically placed functions (which inherit scopes from enclosing `TirItem::Mod`),
+    /// and populated for comptime-specialized functions emitted at file root.
+    pub transparent_scopes: Vec<ScopeOwner>,
 }
 
 /// Typed unary operator (overload already resolved).

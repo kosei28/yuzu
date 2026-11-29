@@ -2756,3 +2756,240 @@ pub async fn main() -> {
     assert_eq!(res["invokeRunThunkPure"], 99);
     Ok(())
 }
+
+#[test]
+fn e2e_slice_b_analysis_exhaustiveness_neg_zero_and_comptime_opaque()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Tests Issue #24 (Slice B) fixes:
+    // 1. Recursive variants (`Nat` with `#Succ` before `#Zero` and `List = Option<(Int, List)>`
+    //    with built-in `#Some` before `#None`) do not stack-overflow in `find_witness`.
+    // 2. `-0.0` vs `+0.0` float pattern matching canonicalizes `-0.0` to `+0.0` so decision trees
+    //    match consistently with JS `===`.
+    // 3. `fn<comptime U: type>` matching its own module's `opaque type` (both inline `mod` and
+    //    cross-file!) does not emit a false `E0410`.
+    // 4. Positive `Task` Must-Use flows (tuple/record carry preservation and valid inner `try`)
+    //    compile and run with zero false positives.
+    let src = r#"
+type Nat = [#Succ(Nat) | #Zero];
+type IntList = Option<(Int, IntList)>;
+
+fn natToInt(n: Nat) -> Int {
+  match n {
+    #Zero => 0,
+    #Succ(prev) => 1 + natToInt(prev),
+  }
+}
+
+fn sumList(xs: IntList) -> Int {
+  match xs {
+    #None => 0,
+    #Some((head, tail)) => head + sumList(tail),
+  }
+}
+
+fn matchNegZeroTuple(pair: (Float, Int)) -> Int {
+  match pair {
+    (-0.0, 2) => 1,
+    (0.0, 1) => 2,
+    _ => 3,
+  }
+}
+
+fn matchNegZeroBool(pair: (Float, Bool)) -> Int {
+  match pair {
+    (0.0, true) => 1,
+    (-0.0, false) => 2,
+    _ => 3,
+  }
+}
+
+mod SecretBox {
+  pub opaque type Secret = [#A(Int) | #B(Int)];
+
+  pub fn mkA(n: Int) -> Secret {
+    #A(n)
+  }
+
+  pub fn mkB(n: Int) -> Secret {
+    #B(n)
+  }
+
+  pub fn inspect<comptime U: type>(s: Secret, _u: U) -> Int {
+    match s {
+      #A(n) => n + 10,
+      #B(n) => n + 20,
+    }
+  }
+}
+
+async fn work(n: Int) -> Int {
+  n
+}
+
+async fn shortCircuitDivergeOk(flag: Bool) -> Int ! { Throw<[#Boom]> } {
+  let mut t = work(1);
+  let _ = await t;
+  let _ = flag && {
+    t = work(2);
+    throw #Boom;
+    true
+  };
+  0
+}
+
+async fn mustUsePositiveFlows() -> Int {
+  let t1 = work(10);
+  let pair = (() => t1, 99);
+  let (f1, _) = pair;
+  let a = await f1();
+
+  let t2 = work(20);
+  let r = { f: () => t2, x: 1 };
+  let r2 = { ...r, x: 2 };
+  let b = await r2.f();
+
+  let c = try {
+    let t3 = work(12);
+    let inner = try {
+      throw #InnerErr;
+      0
+    } catch _ {
+      #InnerErr => 5,
+    };
+    let val = (await t3) + inner;
+    if false {
+      throw #OuterErr;
+    }
+    val
+  } catch _ {
+    #OuterErr => -1,
+  };
+
+  // Positive: nested closure returning closure properly consumed
+  let t4 = work(3);
+  let make = () => () => t4;
+  let f4 = make();
+  let d = await f4();
+
+  // Positive: stale carry cleared on consume before branch merge (Reviewer #6)
+  let t5 = work(4);
+  let t6 = work(6);
+  let mut p = (() => t5, () => work(0));
+  let (f5, _) = p;
+  let e1 = await f5();
+  if true {
+    p = (() => work(0), () => t6);
+  } else {
+    let _ = await t6;
+  }
+  let (_, f6) = p;
+  let e2 = await f6();
+
+  // Positive: short-circuit `&&` with diverging RHS does not pollute post-state (Reviewer #7)
+  let e3 = try {
+    await shortCircuitDivergeOk(false)
+  } catch _ {
+    #Boom => -1,
+  };
+
+  a + b + c + d + e1 + e2 + e3
+}
+
+pub async fn main() -> {
+  nat3: Int,
+  listSum: Int,
+  negZero1: Int,
+  negZero2: Int,
+  negZero3: Int,
+  opaqueComptimeA: Int,
+  opaqueComptimeB: Int,
+  mustUseSum: Int,
+} {
+  let n3: Nat = #Succ(#Succ(#Succ(#Zero)));
+  let xs: IntList = #Some((10, #Some((20, #Some((12, #None))))));
+  {
+    nat3: natToInt(n3),
+    listSum: sumList(xs),
+    negZero1: matchNegZeroTuple((0.0, 1)),
+    negZero2: matchNegZeroTuple((-0.0, 1)),
+    negZero3: matchNegZeroBool((-0.0, false)),
+    opaqueComptimeA: SecretBox::inspect<String>(SecretBox::mkA(5), "ok"),
+    opaqueComptimeB: SecretBox::inspect<Bool>(SecretBox::mkB(7), true),
+    mustUseSum: await mustUsePositiveFlows(),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice_b_analysis_soundness", src)?;
+    assert_eq!(res["nat3"], 3);
+    assert_eq!(res["listSum"], 42);
+    assert_eq!(res["negZero1"], 2);
+    assert_eq!(res["negZero2"], 2);
+    assert_eq!(res["negZero3"], 2);
+    assert_eq!(res["opaqueComptimeA"], 15);
+    assert_eq!(res["opaqueComptimeB"], 27);
+    assert_eq!(res["mustUseSum"], 60);
+
+    // Also test cross-file `fn<comptime U: type>` matching its own file's `opaque type`!
+    let tmp = std::env::temp_dir().join(format!(
+        "yuzu_slice_b_crossfile_opaque_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "slice_b_opaque", "version": "0.1.0" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/secret.yuzu"),
+        r#"
+pub opaque type Token = [#Valid(Int) | #Expired];
+
+pub fn makeValid(n: Int) -> Token {
+  #Valid(n)
+}
+
+pub fn unwrapWith<comptime T: type>(tok: Token, _extra: T) -> Int {
+  match tok {
+    #Valid(n) => n,
+    #Expired => -1,
+  }
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "./secret.yuzu" use { makeValid, unwrapWith };
+
+pub fn main() -> Int {
+  unwrapWith<String>(makeValid(88), "tag")
+}
+"#,
+    )?;
+    let out_dir = tmp.join("dist");
+    let (proj_res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !proj_res.has_errors(),
+        "unexpected errors in cross-file comptime opaque match: {:?}",
+        proj_res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing main.mjs")?;
+    let output = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(format!(
+            "import {{ main }} from {}; console.log(JSON.stringify(main()));",
+            serde_json::to_string(&mjs_path.display().to_string())?
+        ))
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(val, 88);
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

@@ -450,12 +450,21 @@ fn specialize_row_variant(
     }
 }
 
+fn float_pat_bits(f: f64) -> u64 {
+    // JS `===` treats `-0.0 === 0.0` as `true`; canonicalize `-0.0` to `+0.0`
+    if f == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        f.to_bits()
+    }
+}
+
 fn lit_eq(a: &Literal, b: &Literal) -> bool {
     match (a, b) {
         (Literal::Unit, Literal::Unit) => true,
         (Literal::Bool(x), Literal::Bool(y)) => x == y,
         (Literal::Int(x), Literal::Int(y)) => x == y,
-        (Literal::Float(x), Literal::Float(y)) => x.to_bits() == y.to_bits(),
+        (Literal::Float(x), Literal::Float(y)) => float_pat_bits(*x) == float_pat_bits(*y),
         (Literal::BigInt(x), Literal::BigInt(y)) => x == y,
         (Literal::String(x), Literal::String(y)) => x == y,
         _ => false,
