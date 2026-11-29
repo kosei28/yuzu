@@ -2388,6 +2388,19 @@ const HOF_FORWARD_B: Int = 77;
 const FACT: (Int) -> Int = (n: Int) -> Int => if n == 0 { 1 } else { n * FACT(n - 1) };
 const FACT_5: Int = FACT(5);
 
+// Forward references through record-wrapped & curried closures
+const BOX_THUNK: { f: () -> Int } = { f: () => BOX_TARGET };
+const BOX_CALL: Int = BOX_THUNK.f();
+const BOX_TARGET: Int = 55;
+
+const CURRIED_THUNK: () -> () -> Int = () => () => CURRIED_TARGET;
+const CURRIED_CALL: Int = CURRIED_THUNK()();
+const CURRIED_TARGET: Int = 66;
+
+const CONST_APPLY: (() -> Int) -> Int = (f: () -> Int) => f();
+const CONST_APPLY_CALL: Int = CONST_APPLY(() => CONST_APPLY_TARGET);
+const CONST_APPLY_TARGET: Int = 88;
+
 pub mod M1 {
   pub const X: Int = M2::Y + 1;
 }
@@ -2424,6 +2437,7 @@ pub mod KeyMod {
 }
 
 pub type ProtoRec = { __proto__: String, a: Int };
+pub type ProtoObjRec = { __proto__: { tag: String }, a: Int };
 
 pub fn main() -> {
   arrNanNone: Bool,
@@ -2433,6 +2447,7 @@ pub fn main() -> {
   arrOobNone: Bool,
   arrValid: Int,
   protoRec: ProtoRec,
+  protoObjRec: ProtoObjRec,
   protoField: String,
   protoDestruct: String,
   protoEqSame: Bool,
@@ -2447,6 +2462,9 @@ pub fn main() -> {
   viaFnA: Int,
   hofForwardA: Int,
   fact5: Int,
+  boxCall: Int,
+  curriedCall: Int,
+  constApplyCall: Int,
   crossModConst: Int,
   modMangleAll: Array<Int>,
 } {
@@ -2460,6 +2478,7 @@ pub fn main() -> {
   let arrValid = match Array::get(xs, 1) { #Some(v) => v, #None => -1 };
 
   let protoRec: ProtoRec = { __proto__: "hello", a: 1 };
+  let protoObjRec: ProtoObjRec = { __proto__: { tag: "nested" }, a: 1 };
   let protoField = protoRec.__proto__;
   let { __proto__: protoDestruct, a: _ } = protoRec;
   let protoEqSame = protoRec == { __proto__: "hello", a: 1 };
@@ -2495,6 +2514,7 @@ pub fn main() -> {
     arrOobNone,
     arrValid,
     protoRec,
+    protoObjRec,
     protoField,
     protoDestruct,
     protoEqSame,
@@ -2509,6 +2529,9 @@ pub fn main() -> {
     viaFnA: VIA_FN_A,
     hofForwardA: HOF_FORWARD_A,
     fact5: FACT_5,
+    boxCall: BOX_CALL,
+    curriedCall: CURRIED_CALL,
+    constApplyCall: CONST_APPLY_CALL,
     crossModConst: M1::X,
     modMangleAll: [A::b(), A::c, A__b(), A__c, A::B::d(), A::B__d()],
   }
@@ -2531,7 +2554,10 @@ import * as m from {};
 const res = m.main();
 const protoIntact = Object.getPrototypeOf(res.protoRec) === Object.prototype;
 const protoOwn = Object.prototype.hasOwnProperty.call(res.protoRec, "__proto__");
-console.log(JSON.stringify({{ ...res, protoIntact, protoOwn }}));
+const protoObjIntact = Object.getPrototypeOf(res.protoObjRec) === Object.prototype;
+const protoObjOwn = Object.prototype.hasOwnProperty.call(res.protoObjRec, "__proto__");
+const protoObjNoLeak = res.protoObjRec.tag === undefined && res.protoObjRec.__proto__.tag === "nested";
+console.log(JSON.stringify({{ ...res, protoIntact, protoOwn, protoObjIntact, protoObjOwn, protoObjNoLeak }}));
 "#,
         serde_json::to_string(&mjs_path.display().to_string())?
     );
@@ -2560,6 +2586,9 @@ console.log(JSON.stringify({{ ...res, protoIntact, protoOwn }}));
     assert_eq!(val["arrValid"], 20);
     assert_eq!(val["protoIntact"], true);
     assert_eq!(val["protoOwn"], true);
+    assert_eq!(val["protoObjIntact"], true);
+    assert_eq!(val["protoObjOwn"], true);
+    assert_eq!(val["protoObjNoLeak"], true);
     assert_eq!(val["protoField"], "hello");
     assert_eq!(val["protoDestruct"], "hello");
     assert_eq!(val["protoEqSame"], true);
@@ -2574,6 +2603,9 @@ console.log(JSON.stringify({{ ...res, protoIntact, protoOwn }}));
     assert_eq!(val["viaFnA"], 42);
     assert_eq!(val["hofForwardA"], 77);
     assert_eq!(val["fact5"], 120);
+    assert_eq!(val["boxCall"], 55);
+    assert_eq!(val["curriedCall"], 66);
+    assert_eq!(val["constApplyCall"], 88);
     assert_eq!(val["crossModConst"], 10);
     assert_eq!(
         val["modMangleAll"],

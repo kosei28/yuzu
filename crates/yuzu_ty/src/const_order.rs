@@ -1,5 +1,5 @@
-//! Eager module-level `const` dependency analysis for cycle detection (`E0501`) and
-//! TDZ-free topological emission in `yuzu_js`.
+//! Sound conservative eager module-level `const` dependency analysis for cycle detection
+//! (`E0501`) and TDZ-free topological emission in `yuzu_js`.
 
 use yuzu_base::{FxIndexMap, FxIndexSet, fx_index_map, fx_index_set};
 use yuzu_resolve::{DefId, LocalId};
@@ -41,11 +41,10 @@ pub fn analyze_module_consts(items: &[TirItem]) -> ModuleConstOrder<'_> {
             consts: &consts,
             const_index: &const_index,
             fns_by_def: &fns_by_def,
-            active_fns: fx_index_set(),
-            active_called_consts: fx_index_set(),
-            active_locals: fx_index_set(),
+            visited_deep_fns: fx_index_set(),
+            visited_deep_consts: fx_index_set(),
+            visited_deep_locals: fx_index_set(),
             local_inits: fx_index_map(),
-            steps: 0,
             out: fx_index_set(),
         };
         walker.walk_expr(&c.value, false);
@@ -123,90 +122,100 @@ fn topo_visit(idx: usize, deps: &[FxIndexSet<usize>], state: &mut [u8], ordered:
     ordered.push(idx);
 }
 
-const MAX_WALK_STEPS: u32 = 4096;
+fn collect_pat_locals(pat: &TirPat, out: &mut Vec<LocalId>) {
+    match pat {
+        TirPat::Ident(lid, _) => out.push(*lid),
+        TirPat::Variant {
+            payload: Some(p), ..
+        } => collect_pat_locals(p, out),
+        TirPat::Tuple(elems) | TirPat::Or(elems) => {
+            for e in elems {
+                collect_pat_locals(e, out);
+            }
+        }
+        TirPat::Record { fields, .. } => {
+            for (_, p) in fields {
+                collect_pat_locals(p, out);
+            }
+        }
+        TirPat::Wildcard | TirPat::Literal(_) | TirPat::Variant { payload: None, .. } => {}
+    }
+}
 
+/// Linear-time conservative reachability walker for module-level `const` initializers.
+///
+/// Operates in two modes:
+/// - `deep = false`: top-level value construction before any call. `Closure` bodies and plain
+///   function references are not entered, allowing recursive `const` closures (`const F = (n) => ... F(n - 1)`)
+///   and lazy closure containers (`const BOX = { f: () => Y }`).
+/// - `deep = true` (sticky): entered on any `TirExprKind::Call` and never reset to `false`.
+///   Walks callee, all arguments, reachable closures, containers, bound pattern locals, functions,
+///   and referenced `const` initializers with permanent memoization sets (linear time, complete).
 struct ConstDepWalker<'a> {
     consts: &'a [(&'a TirConst, bool)],
     const_index: &'a FxIndexMap<DefId, usize>,
     fns_by_def: &'a FxIndexMap<DefId, &'a TirFn>,
-    active_fns: FxIndexSet<DefId>,
-    active_called_consts: FxIndexSet<DefId>,
-    active_locals: FxIndexSet<LocalId>,
+    visited_deep_fns: FxIndexSet<DefId>,
+    visited_deep_consts: FxIndexSet<DefId>,
+    visited_deep_locals: FxIndexSet<LocalId>,
     local_inits: FxIndexMap<LocalId, Vec<&'a TirExpr>>,
-    steps: u32,
     out: FxIndexSet<usize>,
 }
 
 impl<'a> ConstDepWalker<'a> {
-    fn walk_expr(&mut self, expr: &'a TirExpr, invoked: bool) {
-        if self.steps >= MAX_WALK_STEPS {
-            return;
+    fn bind_pat(&mut self, pat: &TirPat, init: &'a TirExpr) {
+        let mut lids = Vec::new();
+        collect_pat_locals(pat, &mut lids);
+        for lid in lids {
+            self.local_inits.entry(lid).or_default().push(init);
         }
-        self.steps += 1;
+    }
 
+    fn walk_expr(&mut self, expr: &'a TirExpr, deep: bool) {
         match &expr.kind {
             TirExprKind::DefRef(did) => {
                 if let Some(&cidx) = self.const_index.get(did) {
                     self.out.insert(cidx);
-                    if invoked && self.active_called_consts.insert(*did) {
+                    if deep && self.visited_deep_consts.insert(*did) {
                         self.walk_expr(&self.consts[cidx].0.value, true);
-                        self.active_called_consts.shift_remove(did);
                     }
-                } else if invoked
+                } else if deep
                     && let Some(&f) = self.fns_by_def.get(did)
-                    && self.active_fns.insert(*did)
+                    && self.visited_deep_fns.insert(*did)
                 {
-                    self.walk_expr(&f.body, false);
-                    self.active_fns.shift_remove(did);
+                    self.walk_expr(&f.body, true);
                 }
             }
             TirExprKind::Local(lid) => {
-                if invoked
+                if deep
+                    && self.visited_deep_locals.insert(*lid)
                     && let Some(inits) = self.local_inits.get(lid).cloned()
-                    && self.active_locals.insert(*lid)
                 {
                     for init_expr in inits {
                         self.walk_expr(init_expr, true);
                     }
-                    self.active_locals.shift_remove(lid);
                 }
             }
             TirExprKind::Call { callee, args, .. } => {
+                // Any runtime call during `const` init enters sticky `deep = true` mode for both
+                // the callee and every argument (covering curried calls, record/container-stored
+                // closures, const HOFs, extern HOFs, and recursive HOFs soundly).
+                self.walk_expr(callee, true);
                 for a in args {
-                    self.walk_expr(a, false);
-                }
-                let peeled = peel_effect_adapt(callee);
-                match &peeled.kind {
-                    TirExprKind::DefRef(did) if self.fns_by_def.contains_key(did) => {
-                        let f = self.fns_by_def[did];
-                        if self.active_fns.insert(*did) {
-                            let saved = self.bind_call_params(&f.params, args);
-                            self.walk_expr(&f.body, invoked);
-                            self.restore_call_params(saved);
-                            self.active_fns.shift_remove(did);
-                        }
-                    }
-                    TirExprKind::Closure { params, body, .. } => {
-                        let saved = self.bind_call_params(params, args);
-                        self.walk_expr(body, invoked);
-                        self.restore_call_params(saved);
-                    }
-                    _ => {
-                        self.walk_expr(callee, true);
-                    }
+                    self.walk_expr(a, true);
                 }
             }
             TirExprKind::Closure { body, .. } => {
-                if invoked {
-                    self.walk_expr(body, false);
+                if deep {
+                    self.walk_expr(body, true);
                 }
             }
             TirExprKind::Block { stmts, tail } => {
                 for s in stmts {
-                    self.walk_stmt(s, invoked);
+                    self.walk_stmt(s, deep);
                 }
                 if let Some(t) = tail {
-                    self.walk_expr(t, invoked);
+                    self.walk_expr(t, deep);
                 }
             }
             TirExprKind::If {
@@ -214,66 +223,74 @@ impl<'a> ConstDepWalker<'a> {
                 then_branch,
                 else_branch,
             } => {
-                self.walk_expr(cond, false);
-                self.walk_expr(then_branch, invoked);
+                self.walk_expr(cond, deep);
+                self.walk_expr(then_branch, deep);
                 if let Some(e) = else_branch {
-                    self.walk_expr(e, invoked);
+                    self.walk_expr(e, deep);
                 }
             }
             TirExprKind::Match {
                 scrutinee, arms, ..
             } => {
-                self.walk_expr(scrutinee, false);
+                self.walk_expr(scrutinee, deep);
                 for a in arms {
+                    self.bind_pat(&a.pat, scrutinee);
                     if let Some(g) = &a.guard {
-                        self.walk_expr(g, false);
+                        self.walk_expr(g, deep);
                     }
-                    self.walk_expr(&a.body, invoked);
+                    self.walk_expr(&a.body, deep);
                 }
             }
-            TirExprKind::Try { body, arms, .. } => {
-                self.walk_expr(body, invoked);
+            TirExprKind::Try {
+                body,
+                catch_binder,
+                arms,
+                ..
+            } => {
+                self.walk_expr(body, deep);
+                if let Some((lid, _)) = catch_binder {
+                    self.local_inits.entry(*lid).or_default().push(body);
+                }
                 for a in arms {
+                    self.bind_pat(&a.pat, body);
                     if let Some(g) = &a.guard {
-                        self.walk_expr(g, false);
+                        self.walk_expr(g, deep);
                     }
-                    self.walk_expr(&a.body, invoked);
+                    self.walk_expr(&a.body, deep);
                 }
             }
             TirExprKind::Provide { env, body, .. } => {
-                self.walk_expr(env, false);
-                self.walk_expr(body, invoked);
+                self.walk_expr(env, deep);
+                self.walk_expr(body, deep);
             }
             TirExprKind::Record { spread, fields } => {
                 if let Some(s) = spread {
-                    self.walk_expr(s, false);
+                    self.walk_expr(s, deep);
                 }
                 for (_, v) in fields {
-                    self.walk_expr(v, false);
+                    self.walk_expr(v, deep);
                 }
             }
             TirExprKind::Array(xs) | TirExprKind::Tuple(xs) => {
                 for x in xs {
-                    self.walk_expr(x, false);
+                    self.walk_expr(x, deep);
                 }
             }
             TirExprKind::Variant { payload, .. } => {
                 if let Some(p) = payload {
-                    self.walk_expr(p, false);
+                    self.walk_expr(p, deep);
                 }
             }
             TirExprKind::Binary { lhs, rhs, .. } => {
-                self.walk_expr(lhs, false);
-                self.walk_expr(rhs, false);
-            }
-            TirExprKind::EffectAdapt { inner, .. } => {
-                self.walk_expr(inner, invoked);
+                self.walk_expr(lhs, deep);
+                self.walk_expr(rhs, deep);
             }
             TirExprKind::Unary { expr: inner, .. }
             | TirExprKind::Field { base: inner, .. }
             | TirExprKind::Throw(inner)
-            | TirExprKind::Await(inner) => {
-                self.walk_expr(inner, false);
+            | TirExprKind::Await(inner)
+            | TirExprKind::EffectAdapt { inner, .. } => {
+                self.walk_expr(inner, deep);
             }
             TirExprKind::Literal(_)
             | TirExprKind::StdBuiltin(_)
@@ -282,61 +299,30 @@ impl<'a> ConstDepWalker<'a> {
         }
     }
 
-    fn walk_stmt(&mut self, stmt: &'a TirStmt, return_invoked: bool) {
+    fn walk_stmt(&mut self, stmt: &'a TirStmt, deep: bool) {
         match stmt {
             TirStmt::Let { pat, value, .. } => {
-                self.walk_expr(value, false);
-                if let TirPat::Ident(lid, _) = pat {
-                    self.local_inits.entry(*lid).or_default().push(value);
-                }
+                self.walk_expr(value, deep);
+                self.bind_pat(pat, value);
             }
             TirStmt::Assign { target, value } => {
-                self.walk_expr(value, false);
+                self.walk_expr(value, deep);
                 self.local_inits.entry(*target).or_default().push(value);
             }
             TirStmt::Expr(value) | TirStmt::Throw(value) | TirStmt::Detach { body: value } => {
-                self.walk_expr(value, false);
+                self.walk_expr(value, deep);
             }
-            TirStmt::Return(Some(value)) => self.walk_expr(value, return_invoked),
+            TirStmt::Return(Some(value)) => self.walk_expr(value, deep),
             TirStmt::While { cond, body } => {
-                self.walk_expr(cond, false);
-                self.walk_expr(body, false);
+                self.walk_expr(cond, deep);
+                self.walk_expr(body, deep);
             }
-            TirStmt::For { iter, body, .. } => {
-                self.walk_expr(iter, false);
-                self.walk_expr(body, false);
+            TirStmt::For { pat, iter, body } => {
+                self.walk_expr(iter, deep);
+                self.bind_pat(pat, iter);
+                self.walk_expr(body, deep);
             }
             TirStmt::Return(None) | TirStmt::Break | TirStmt::Continue => {}
         }
     }
-
-    fn bind_call_params(
-        &mut self,
-        params: &[(LocalId, yuzu_base::Symbol, crate::ty::TyId)],
-        args: &'a [TirExpr],
-    ) -> Vec<(LocalId, Option<Vec<&'a TirExpr>>)> {
-        let mut saved = Vec::with_capacity(params.len());
-        for (&(lid, _, _), arg) in params.iter().zip(args) {
-            let prev = self.local_inits.insert(lid, vec![arg]);
-            saved.push((lid, prev));
-        }
-        saved
-    }
-
-    fn restore_call_params(&mut self, saved: Vec<(LocalId, Option<Vec<&'a TirExpr>>)>) {
-        for (lid, prev) in saved {
-            if let Some(v) = prev {
-                self.local_inits.insert(lid, v);
-            } else {
-                self.local_inits.shift_remove(&lid);
-            }
-        }
-    }
-}
-
-fn peel_effect_adapt(mut expr: &TirExpr) -> &TirExpr {
-    while let TirExprKind::EffectAdapt { inner, .. } = &expr.kind {
-        expr = inner;
-    }
-    expr
 }

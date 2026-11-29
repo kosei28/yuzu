@@ -15,3 +15,50 @@ fn applyThunk(f: () -> Int) -> Int {
 }
 const HOF_A: Int = applyThunk(() => HOF_B); //~ ERROR E0501
 const HOF_B: Int = HOF_A + 1; //~ ERROR E0501
+
+// Record-wrapped closure invocation
+const REC_SELF: Int = { f: () => REC_SELF }.f(); //~ ERROR E0501
+
+// Curried / multi-level closures
+const CURRIED_G: () -> () -> Int = () => () => CURRIED_X;
+const CURRIED_X: Int = CURRIED_G()(); //~ ERROR E0501
+
+const CURRIED_IIFE: Int = (() => () => () => CURRIED_IIFE)()()(); //~ ERROR E0501
+
+fn makeCurried() -> () -> Int {
+  () => CURRIED_FN_Y
+}
+const CURRIED_FN_F: () -> () -> Int = makeCurried;
+const CURRIED_FN_Y: Int = CURRIED_FN_F()(); //~ ERROR E0501
+
+// Destructured / match-bound / for-bound closures
+const DESTRUCT_X: Int = { //~ ERROR E0501
+  let (f, _) = (() => DESTRUCT_X, 1);
+  f()
+};
+
+const MATCH_Y: Int = match #Some(() => MATCH_Y) { //~ ERROR E0501
+  #Some(f) => f(),
+  #None => 0,
+};
+
+const FOR_Z: Int = { //~ ERROR E0501
+  let mut out = 0;
+  for f in [() => FOR_Z] {
+    out = f();
+  }
+  out
+};
+
+// Const HOF and recursive fn HOF
+const CONST_APPLY: (() -> Int) -> Int = (f: () -> Int) => f();
+const CONST_HOF_A: Int = CONST_APPLY(() => CONST_HOF_A); //~ ERROR E0501
+
+fn recHof(n: Int, cb: () -> Int) -> Int {
+  if n == 0 {
+    cb()
+  } else {
+    recHof(n - 1, () => REC_HOF_B)
+  }
+}
+const REC_HOF_B: Int = recHof(1, () => 0); //~ ERROR E0501
