@@ -39,3 +39,24 @@ fn dropCapture<..R>(f: () -> Int ! { Throw<[..R]> }) -> Int ! { Throw<[..R]> } {
   };
   c(#SecretBoom) //~ ERROR E0300
 }
+
+pub fn badMergedCaptureLacks() -> Int {
+  let c = (x, y) => {
+    if false {
+      throw #A(1);
+    }
+    if false {
+      throw x;
+    }
+    if true {
+      throw y;
+    }
+    0
+  };
+  try {
+    c(#B, #A("NOT_AN_INT")) //~ ERROR E0311
+  } catch _ {
+    #A(n) => n + 1,
+    #B => 0,
+  }
+}

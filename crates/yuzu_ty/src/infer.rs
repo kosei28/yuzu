@@ -858,7 +858,7 @@ impl Checker<'_> {
                                 Some(cur) => {
                                     for (k, v) in flat.fields {
                                         if let Some(&prev) = cur.fields.get(&k) {
-                                            self.unify(prev, v, tspan);
+                                            self.unify_in_container(prev, v, tspan);
                                         } else {
                                             cur.fields.insert(k, v);
                                         }
@@ -905,7 +905,9 @@ impl Checker<'_> {
                                     for (tag, payload) in flat.cases {
                                         if let Some(&prev) = cur.cases.get(&tag) {
                                             match (prev, payload) {
-                                                (Some(t1), Some(t2)) => self.unify(t1, t2, tspan),
+                                                (Some(t1), Some(t2)) => {
+                                                    self.unify_in_container(t1, t2, tspan)
+                                                }
                                                 (None, None) => {}
                                                 _ => {
                                                     self.state.diagnostics.push(
@@ -2305,7 +2307,7 @@ impl Checker<'_> {
                 .normalize_record_row(&RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
             for (field, fty) in flat.fields {
                 if let Some(&known_ty) = self.ambient.known_ask_fields.get(&field) {
-                    self.unify(known_ty, fty, span);
+                    self.unify_in_container(fty, known_ty, span);
                 }
             }
         }
@@ -2482,7 +2484,7 @@ impl Checker<'_> {
                 let rec = self.unify.normalize_record_row(&ar);
                 for (k, v) in rec.fields {
                     if let Some(&(prev, _)) = req_ask.get(&k) {
-                        self.unify(prev, v, pspan);
+                        self.unify_in_container(prev, v, pspan);
                     } else {
                         req_ask.insert(k, (v, pspan));
                     }
@@ -2496,7 +2498,7 @@ impl Checker<'_> {
                 for (tag, p) in var.cases {
                     if let Some(&(prev_p, _)) = req_throw.get(&tag) {
                         match (prev_p, p) {
-                            (Some(t1), Some(t2)) => self.unify(t1, t2, pspan),
+                            (Some(t1), Some(t2)) => self.unify_in_container(t1, t2, pspan),
                             (None, None) => {}
                             _ => {
                                 let tname = self.interner.resolve(tag).to_owned();
@@ -4487,6 +4489,16 @@ impl Checker<'_> {
                             .with_primary_label(span, "missing lacks constraint"),
                         );
                     }
+                }
+            }
+            if let RowTail::Infer(rv) = ask_tail {
+                for &field in ask_fields.keys() {
+                    self.unify.add_row_lacks(rv, field);
+                }
+            }
+            if let RowTail::Infer(rv) = throw_tail {
+                for &tag in throw_cases.keys() {
+                    self.unify.add_row_lacks(rv, tag);
                 }
             }
             let ask = (!ask_fields.is_empty() || ask_tail != RowTail::Closed)

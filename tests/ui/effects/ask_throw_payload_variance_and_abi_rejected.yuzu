@@ -49,3 +49,26 @@ pub fn badThrowPayloadAbi() -> Int {
     catchWithCtx(throwPure) //~ ERROR E0401
   }
 }
+
+fn throwWithCtx() -> Int ! { Throw<[#Fn((Int) -> Int ! { Ask<{ k: Int }> })]> } {
+  throw #Fn((x: Int) => {
+    let { k } = perform Ask();
+    x + k
+  });
+  0
+}
+
+fn makeRunner<..E>() -> { run: (() -> Int ! { ..E }) -> Int ! { ..E } } ! { ..E } {
+  { run: (g) => g() }
+}
+
+fn badLatePolyThrowAbi() -> Int ! { Ask<{ k: Int }>, Throw<[#Fn((Int) -> Int ! { Ask<{ k: Int }> })]> } {
+  let r = makeRunner(); //~ ERROR E0401
+  if false {
+    let _ = throwWithCtx();
+  }
+  r.run(() => {
+    throw #Fn(pureId);
+    0
+  })
+}

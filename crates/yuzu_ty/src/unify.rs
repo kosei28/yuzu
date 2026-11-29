@@ -261,10 +261,27 @@ impl UnifyTable {
         EffectRow { ask, throw, tail }
     }
 
-    /// Add a lacks label to an unbound row variable.
+    /// Add a lacks label to a row variable, following any existing link chain to its current
+    /// unbound tail so constraints are never silently dropped on already-merged variables.
     pub fn add_row_lacks(&mut self, var: RowVarId, label: Symbol) {
-        if let Some(RowVarState::Unbound { lacks, .. }) = self.row_vars.get_mut(var.0 as usize) {
-            lacks.insert(label);
+        let mut cur = var;
+        let mut visited = fx_index_set();
+        while visited.insert(cur) {
+            match self.row_vars.get_mut(cur.0 as usize) {
+                Some(RowVarState::Unbound { lacks, .. }) => {
+                    lacks.insert(label);
+                    return;
+                }
+                Some(RowVarState::LinkedRecord(rec)) => match rec.tail {
+                    RowTail::Infer(next) => cur = next,
+                    _ => return,
+                },
+                Some(RowVarState::LinkedVariant(v)) => match v.tail {
+                    RowTail::Infer(next) => cur = next,
+                    _ => return,
+                },
+                None => return,
+            }
         }
     }
 
