@@ -1,0 +1,63 @@
+// mode: check-fail
+
+async fn runAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f()
+}
+
+pub fn bypassDetachTyped<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
+  let t: Task<Int, Never> = runAsync(f); //~ ERROR E0300
+  detach {
+    let _ = await t;
+  };
+}
+
+pub fn bypassDetachInferred<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
+  let t = runAsync(f);
+  detach { //~ ERROR E0421
+    let _ = await t;
+  };
+}
+
+pub fn makePoison<..E>(f: () -> Int ! { ..E }) -> Task<Int, Never> ! { ..E } {
+  runAsync(f) //~ ERROR E0300
+}
+
+pub fn makePoisonedNeverTask() -> Task<Int, Never> ! { Throw<[#Boom]> } {
+  let hof = (cb) => {
+    let t: Task<Int, Never> = runAsync(cb);
+    t
+  };
+  hof(() => { throw #Boom; 1 }) //~ ERROR E0402
+}
+
+async fn runAsyncWithOpenThrow<..V, ..E>(
+  _w: () -> Unit ! { Throw<[..V]> },
+  f: () -> Int ! { Throw<[..V]>, ..E },
+) -> Int ! { Throw<[..V]>, ..E } {
+  f()
+}
+
+pub fn bypassDetachMultiTail<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
+  let t = runAsyncWithOpenThrow(() => (), f);
+  detach { //~ ERROR E0421
+    let _ = await t;
+  };
+}
+
+pub fn bypassNoThrowParam<..E>(g: () -> Int ! { ..E }) -> Task<Int, Never> ! { ..E } {
+  let hof = (cb) => {
+    let t: Task<Int, Never> = runAsync(cb);
+    let _: () -> Int ! { ..E } = cb; //~ ERROR E0402
+    t
+  };
+  hof(g) //~ ERROR E0402
+}
+
+pub fn bypassNoThrowDoubleCall() -> Task<Int, Never> ! { Throw<[#Boom]> } {
+  let hof = (cb) => {
+    let t1: Task<Int, Never> = runAsync(cb);
+    let _t2 = runAsync(cb);
+    t1
+  };
+  hof(() => { throw #Boom; 1 }) //~ ERROR E0402
+}

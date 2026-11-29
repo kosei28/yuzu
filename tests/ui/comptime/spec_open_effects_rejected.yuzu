@@ -1,0 +1,13 @@
+// mode: check-fail
+
+fn runSpec<comptime T: type>(f: T) -> Int {
+  f()
+}
+
+pub fn sneakThrow<..V>(f: () -> Int ! { Throw<[..V]> }) -> Int {
+  runSpec<() -> Int ! { Throw<[..V]> }>(f) //~ ERROR E0503
+}
+
+pub fn sneakAsk<..R>(f: () -> Int ! { Ask<{ ..R }> }) -> Int {
+  runSpec<() -> Int ! { Ask<{ ..R }> }>(f) //~ ERROR E0503
+}

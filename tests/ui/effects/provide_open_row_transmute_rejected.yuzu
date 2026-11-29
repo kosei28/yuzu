@@ -1,0 +1,50 @@
+// mode: check-fail
+
+pub fn transmuteInBody<A, B>(a: A, witness: B) -> B {
+  let f = (env) => {
+    let _ = env.tag;
+    provide env {
+      let _: { tag: Int, val: A } = env;
+      let out: B = (perform Ask()).val; //~ ERROR E0300
+      out
+    }
+  };
+  provide { val: witness } {
+    f({ tag: 0, val: a })
+  }
+}
+
+pub fn transmuteAfterProvide<A, B>(a: A, witness: B) -> B {
+  let f = (env) => {
+    let _ = env.tag;
+    let out: B = provide env {
+      (perform Ask()).val
+    };
+    let _: { tag: Int, val: A } = env; //~ ERROR E0311
+    out
+  };
+  provide { val: witness } {
+    f({ tag: 0, val: a })
+  }
+}
+
+fn runPoly<B, ..E>(cb: () -> B ! { ..E }) -> B ! { ..E } {
+  cb()
+}
+
+fn idAsk<B, ..R>(cb: () -> B ! { Ask<{ ..R }> }) -> () -> B ! { Ask<{ ..R }> } {
+  cb
+}
+
+pub fn transmuteViaPolyAskInfer<A, B>(a: A, witness: B) -> B {
+  let f = (cb) => {
+    provide { val: a } {
+      let out: B = runPoly(cb);
+      let _ = idAsk(cb);
+      out
+    }
+  };
+  provide { val: witness } {
+    f(() => (perform Ask()).val) //~ ERROR E0401
+  }
+}

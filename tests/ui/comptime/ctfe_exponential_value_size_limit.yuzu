@@ -1,0 +1,38 @@
+// mode: check-fail
+
+type Tree = [#Leaf | #Node((Tree, Tree))];
+
+comptime fn bomb() -> Tree {
+  let mut t: Tree = #Leaf;
+  let mut i = 0;
+  while i < 30 {
+    t = #Node((t, t)); //~ ERROR E0501
+    i = i + 1;
+  }
+  t
+}
+
+pub const X: Tree = bomb();
+
+comptime fn bigStr() -> String {
+  let mut s = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  let mut i = 0;
+  while i < 15 {
+    s = s ++ s;
+    i = i + 1;
+  }
+  s
+}
+
+comptime fn stringArrayOom() -> Array<String> {
+  let s = bigStr();
+  let mut arr: Array<String> = [s];
+  let mut i = 0;
+  while i < 16 {
+    arr = arr ++ arr; //~ ERROR E0501
+    i = i + 1;
+  }
+  arr
+}
+
+pub const Y: Array<String> = stringArrayOom();

@@ -1,0 +1,18 @@
+// mode: check-fail
+
+type Forge = () -> Unit ! { Ask<{ val: Forge }> };
+
+pub fn cast<A, B>(a: A) -> B {
+  let mut out: Option<B> = #None;
+  let f: Forge = () => { //~ ERROR E0300
+    let b: B = (perform Ask()).val;
+    out = #Some(b);
+  };
+  provide { val: a } {
+    f(); //~ ERROR E0300
+  };
+  match out {
+    #Some(b) => b,
+    #None => cast(a),
+  }
+}

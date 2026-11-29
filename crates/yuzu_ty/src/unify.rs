@@ -38,8 +38,22 @@ enum RowVarState {
 
 #[derive(Clone, Debug)]
 enum EffVarState {
-    Unbound { pinned_with_ctx: bool },
+    Unbound {
+        pinned_with_ctx: bool,
+        /// `true` when this effect var was split off after its `Throw` portion was bound to a
+        /// separate `Task` error row variable; prevents smuggling additional `Throw` effects.
+        no_throw: bool,
+    },
     Linked(EffectRow),
+}
+
+/// Conflict discovered when enforcing a `Lacks` label constraint on an already-linked row var.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RowLacksConflict {
+    /// The row variable was already linked to a concrete row containing the forbidden label.
+    AlreadyPresent,
+    /// The row variable was linked to a rigid polymorphic row parameter tail (`..R`/`..V`).
+    ParamTail(TypeParamId),
 }
 
 /// Union-Find unification engine for types (`?T`), Rémy rows (`..?r` / `..?v`), and effect rows (`..?e`).
@@ -81,6 +95,7 @@ impl UnifyTable {
         let id = EffVarId(u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX));
         self.eff_vars.push(EffVarState::Unbound {
             pinned_with_ctx: false,
+            no_throw: false,
         });
         id
     }
@@ -107,7 +122,9 @@ impl UnifyTable {
         let mut visited = fx_index_set();
         while visited.insert(cur) {
             match self.eff_vars.get_mut(cur.0 as usize) {
-                Some(EffVarState::Unbound { pinned_with_ctx }) => {
+                Some(EffVarState::Unbound {
+                    pinned_with_ctx, ..
+                }) => {
                     *pinned_with_ctx = true;
                     return;
                 }
@@ -132,6 +149,16 @@ impl UnifyTable {
         let id = EffVarId(u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX));
         self.eff_vars.push(EffVarState::Unbound {
             pinned_with_ctx: true,
+            no_throw: false,
+        });
+        id
+    }
+
+    pub fn fresh_eff_var_no_throw(&mut self, pinned_with_ctx: bool) -> EffVarId {
+        let id = EffVarId(u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX));
+        self.eff_vars.push(EffVarState::Unbound {
+            pinned_with_ctx,
+            no_throw: true,
         });
         id
     }
@@ -141,9 +168,84 @@ impl UnifyTable {
         matches!(
             self.eff_vars.get(ev.0 as usize),
             Some(EffVarState::Unbound {
-                pinned_with_ctx: true
+                pinned_with_ctx: true,
+                ..
             })
         )
+    }
+
+    #[must_use]
+    pub fn is_eff_var_no_throw(&self, ev: EffVarId) -> bool {
+        matches!(
+            self.eff_vars.get(ev.0 as usize),
+            Some(EffVarState::Unbound { no_throw: true, .. })
+        )
+    }
+
+    /// Mark an effect inference variable as forbidding any `Throw` effects (`no_throw = true`),
+    /// emitting `E0402` if it is already linked to a non-empty `Throw` row or polymorphic tail.
+    pub fn enforce_eff_var_no_throw(
+        &mut self,
+        ev: EffVarId,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let mut cur = ev;
+        let mut visited = fx_index_set();
+        while visited.insert(cur) {
+            match self.eff_vars.get_mut(cur.0 as usize) {
+                Some(EffVarState::Unbound { no_throw, .. }) => {
+                    *no_throw = true;
+                    return;
+                }
+                Some(EffVarState::Linked(next)) => {
+                    let has_throw = next.throw.as_ref().is_some_and(|v| {
+                        !v.cases.is_empty() || !matches!(v.tail, RowTail::Closed | RowTail::Error)
+                    });
+                    if has_throw {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0402,
+                                "cannot introduce undeclared `Throw` effect after `Task` error row was fixed",
+                            )
+                            .with_primary_label(span, "unexpected `Throw` effect"),
+                        );
+                        return;
+                    }
+                    match next.tail {
+                        EffectTail::Infer(next_ev) => cur = next_ev,
+                        EffectTail::Param(_) => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0402,
+                                    "cannot propagate opaque polymorphic effect `..E` where `Throw` is forbidden",
+                                )
+                                .with_primary_label(span, "incompatible polymorphic effect"),
+                            );
+                            return;
+                        }
+                        EffectTail::Closed | EffectTail::Error => return,
+                    }
+                }
+                None => return,
+            }
+        }
+    }
+
+    /// Link an unbound effect inference variable to a fresh open `Throw` row variable `rv` plus a
+    /// fresh `no_throw` continuation effect variable (preserving any `WithCtx` pin), so `async fn<..E>`
+    /// calls propagate inferred `Throw` cases into `Task<T, E>` without allowing later throws to bypass `rv`.
+    pub fn link_eff_var_throw_row(&mut self, ev: EffVarId, rv: RowVarId) {
+        let pinned = self.is_eff_var_pinned_with_ctx(ev);
+        let next_ev = self.fresh_eff_var_no_throw(pinned);
+        self.link_eff_var(
+            ev,
+            EffectRow {
+                ask: None,
+                throw: Some(VariantRow::open(fx_index_map(), RowTail::Infer(rv))),
+                tail: EffectTail::Infer(next_ev),
+            },
+        );
     }
 
     /// Compute the runtime Effect ABI for an [`EffectRow`], taking pinned `WithCtx` inference
@@ -175,6 +277,7 @@ impl UnifyTable {
     /// inference variable or attaching an empty `Ask<{}>` row.
     pub fn link_eff_var(&mut self, ev: EffVarId, row: EffectRow) {
         let pinned = self.is_eff_var_pinned_with_ctx(ev);
+        let forbid_throw = self.is_eff_var_no_throw(ev);
         let mut linked = self.normalize_effect_row(&row);
         if pinned && linked.ask.is_none() {
             match linked.tail {
@@ -182,14 +285,23 @@ impl UnifyTable {
                     linked.ask = Some(RecordRow::closed(fx_index_map()));
                 }
                 EffectTail::Infer(other_ev) if other_ev != ev => {
-                    if let Some(EffVarState::Unbound { pinned_with_ctx }) =
-                        self.eff_vars.get_mut(other_ev.0 as usize)
+                    if let Some(EffVarState::Unbound {
+                        pinned_with_ctx, ..
+                    }) = self.eff_vars.get_mut(other_ev.0 as usize)
                     {
                         *pinned_with_ctx = true;
                     }
                 }
                 _ => {}
             }
+        }
+        if forbid_throw
+            && let EffectTail::Infer(other_ev) = linked.tail
+            && other_ev != ev
+            && let Some(EffVarState::Unbound { no_throw, .. }) =
+                self.eff_vars.get_mut(other_ev.0 as usize)
+        {
+            *no_throw = true;
         }
         if let Some(slot) = self.eff_vars.get_mut(ev.0 as usize) {
             *slot = EffVarState::Linked(linked);
@@ -217,6 +329,132 @@ impl UnifyTable {
         }
     }
 
+    /// Flatten linked effect variables in an [`EffectRow`], unifying any overlapping `Ask` field
+    /// types / `Throw` payloads and checking compatibility of combined open row tails.
+    pub fn normalize_and_validate_effect_row(
+        &mut self,
+        tys: &mut TyInterner,
+        ctx: UnifyCtx<'_>,
+        row: &EffectRow,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> EffectRow {
+        let mut ask = row.ask.as_ref().map(|r| self.normalize_record_row(r));
+        let mut throw = row.throw.as_ref().map(|v| self.normalize_variant_row(v));
+        let mut tail = row.tail;
+        let mut visited = fx_index_set();
+        while let EffectTail::Infer(ev) = tail {
+            if !visited.insert(ev) {
+                tail = EffectTail::Error;
+                break;
+            }
+            let next_opt = match self.eff_vars.get(ev.0 as usize) {
+                Some(EffVarState::Linked(next)) => Some(next.clone()),
+                _ => None,
+            };
+            let Some(next) = next_opt else {
+                break;
+            };
+            if let Some(next_ask) = &next.ask {
+                let flat_next = self.normalize_record_row(next_ask);
+                match &mut ask {
+                    Some(cur) => {
+                        for (&k, &v) in &flat_next.fields {
+                            if let Some(&prev) = cur.fields.get(&k) {
+                                self.container_depth += 1;
+                                self.unify(tys, ctx, prev, v, span, diagnostics);
+                                self.container_depth -= 1;
+                            } else {
+                                cur.fields.insert(k, v);
+                            }
+                        }
+                        if cur.tail == RowTail::Closed {
+                            cur.tail = flat_next.tail;
+                        } else if flat_next.tail != RowTail::Closed && flat_next.tail != cur.tail {
+                            if matches!(cur.tail, RowTail::Infer(_))
+                                || matches!(flat_next.tail, RowTail::Infer(_))
+                            {
+                                let r1 = RecordRow::open(fx_index_map(), cur.tail);
+                                let r2 = RecordRow::open(fx_index_map(), flat_next.tail);
+                                self.container_depth += 1;
+                                self.unify_record_rows(tys, ctx, &r1, &r2, span, diagnostics);
+                                self.container_depth -= 1;
+                                *cur = self.normalize_record_row(cur);
+                            } else {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0401,
+                                        "cannot combine multiple distinct polymorphic `Ask` row tails",
+                                    )
+                                    .with_primary_label(span, "conflicting polymorphic `Ask` row tails"),
+                                );
+                            }
+                        }
+                    }
+                    None => ask = Some(flat_next),
+                }
+            }
+            if let Some(next_throw) = &next.throw {
+                let flat_next = self.normalize_variant_row(next_throw);
+                match &mut throw {
+                    Some(cur) => {
+                        for (&tag, &p) in &flat_next.cases {
+                            if let Some(&prev) = cur.cases.get(&tag) {
+                                match (prev, p) {
+                                    (Some(t1), Some(t2)) => {
+                                        self.container_depth += 1;
+                                        self.unify(tys, ctx, t1, t2, span, diagnostics);
+                                        self.container_depth -= 1;
+                                    }
+                                    (None, None) => {}
+                                    _ => {
+                                        diagnostics.push(
+                                            Diagnostic::error(
+                                                ErrorCode::E0312,
+                                                format!(
+                                                    "variant tag `#{}` payload mismatch when merging `Throw` effects",
+                                                    ctx.interner.resolve(tag)
+                                                ),
+                                            )
+                                            .with_primary_label(span, "payload mismatch"),
+                                        );
+                                    }
+                                }
+                            } else {
+                                cur.cases.insert(tag, p);
+                            }
+                        }
+                        if cur.tail == RowTail::Closed {
+                            cur.tail = flat_next.tail;
+                        } else if flat_next.tail != RowTail::Closed && flat_next.tail != cur.tail {
+                            if matches!(cur.tail, RowTail::Infer(_))
+                                || matches!(flat_next.tail, RowTail::Infer(_))
+                            {
+                                let v1 = VariantRow::open(fx_index_map(), cur.tail);
+                                let v2 = VariantRow::open(fx_index_map(), flat_next.tail);
+                                self.container_depth += 1;
+                                self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
+                                self.container_depth -= 1;
+                                *cur = self.normalize_variant_row(cur);
+                            } else {
+                                diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0402,
+                                        "cannot combine multiple distinct polymorphic `Throw` row tails",
+                                    )
+                                    .with_primary_label(span, "conflicting polymorphic `Throw` row tails"),
+                                );
+                            }
+                        }
+                    }
+                    None => throw = Some(flat_next),
+                }
+            }
+            tail = next.tail;
+        }
+        EffectRow { ask, throw, tail }
+    }
+
     /// Flatten linked effect variables in an [`EffectRow`].
     #[must_use]
     pub fn normalize_effect_row(&self, row: &EffectRow) -> EffectRow {
@@ -238,6 +476,9 @@ impl UnifyTable {
                                 for (&k, &v) in &flat_next.fields {
                                     cur.fields.entry(k).or_insert(v);
                                 }
+                                if cur.tail == RowTail::Closed {
+                                    cur.tail = flat_next.tail;
+                                }
                             }
                             None => ask = Some(flat_next),
                         }
@@ -248,6 +489,9 @@ impl UnifyTable {
                             Some(cur) => {
                                 for (&k, &v) in &flat_next.cases {
                                     cur.cases.entry(k).or_insert(v);
+                                }
+                                if cur.tail == RowTail::Closed {
+                                    cur.tail = flat_next.tail;
                                 }
                             }
                             None => throw = Some(flat_next),
@@ -262,27 +506,41 @@ impl UnifyTable {
     }
 
     /// Add a lacks label to a row variable, following any existing link chain to its current
-    /// unbound tail so constraints are never silently dropped on already-merged variables.
-    pub fn add_row_lacks(&mut self, var: RowVarId, label: Symbol) {
+    /// unbound tail and reporting a conflict if the label is already present or reaches a
+    /// rigid polymorphic row parameter tail.
+    pub fn add_row_lacks(&mut self, var: RowVarId, label: Symbol) -> Result<(), RowLacksConflict> {
         let mut cur = var;
         let mut visited = fx_index_set();
         while visited.insert(cur) {
             match self.row_vars.get_mut(cur.0 as usize) {
                 Some(RowVarState::Unbound { lacks, .. }) => {
                     lacks.insert(label);
-                    return;
+                    return Ok(());
                 }
-                Some(RowVarState::LinkedRecord(rec)) => match rec.tail {
-                    RowTail::Infer(next) => cur = next,
-                    _ => return,
-                },
-                Some(RowVarState::LinkedVariant(v)) => match v.tail {
-                    RowTail::Infer(next) => cur = next,
-                    _ => return,
-                },
-                None => return,
+                Some(RowVarState::LinkedRecord(rec)) => {
+                    if rec.fields.contains_key(&label) {
+                        return Err(RowLacksConflict::AlreadyPresent);
+                    }
+                    match rec.tail {
+                        RowTail::Infer(next) => cur = next,
+                        RowTail::Param(tp) => return Err(RowLacksConflict::ParamTail(tp)),
+                        RowTail::Closed | RowTail::Error => return Ok(()),
+                    }
+                }
+                Some(RowVarState::LinkedVariant(v)) => {
+                    if v.cases.contains_key(&label) {
+                        return Err(RowLacksConflict::AlreadyPresent);
+                    }
+                    match v.tail {
+                        RowTail::Infer(next) => cur = next,
+                        RowTail::Param(tp) => return Err(RowLacksConflict::ParamTail(tp)),
+                        RowTail::Closed | RowTail::Error => return Ok(()),
+                    }
+                }
+                None => return Ok(()),
             }
         }
+        Ok(())
     }
 
     /// Inspect lacks labels on an unbound row variable.
@@ -1271,17 +1529,21 @@ impl UnifyTable {
         diagnostics: &mut Vec<Diagnostic>,
     ) {
         let interner = ctx.interner;
-        let exp = self.normalize_effect_row(raw_exp);
-        let act = self.normalize_effect_row(raw_act);
+        let exp = self.normalize_and_validate_effect_row(tys, ctx, raw_exp, span, diagnostics);
+        let act = self.normalize_and_validate_effect_row(tys, ctx, raw_act, span, diagnostics);
 
         if matches!(exp.tail, EffectTail::Error) || matches!(act.tail, EffectTail::Error) {
             return;
         }
 
+        let exp_tail_allows_throw =
+            matches!(exp.tail, EffectTail::Infer(ev) if !self.is_eff_var_no_throw(ev));
+
         // Pure inference variable absorbs the concrete/polymorphic effect row directly
         if let EffectTail::Infer(ev) = exp.tail
             && exp.ask.is_none()
             && exp.throw.is_none()
+            && !self.is_eff_var_no_throw(ev)
         {
             if act.tail != EffectTail::Infer(ev) {
                 self.link_eff_var(ev, act);
@@ -1291,6 +1553,7 @@ impl UnifyTable {
         if let EffectTail::Infer(ev) = act.tail
             && act.ask.is_none()
             && act.throw.is_none()
+            && !self.is_eff_var_no_throw(ev)
         {
             if exp.tail != EffectTail::Infer(ev) {
                 self.link_eff_var(ev, exp);
@@ -1450,7 +1713,7 @@ impl UnifyTable {
                         self.container_depth -= 1;
                         unified_whole = true;
                         break;
-                    } else if matches!(exp.tail, EffectTail::Infer(_)) {
+                    } else if exp_tail_allows_throw {
                         extra_throw_cases.insert(tag, act_p);
                     } else {
                         diagnostics.push(
@@ -1482,7 +1745,7 @@ impl UnifyTable {
                                     diagnostics,
                                 );
                                 self.container_depth -= 1;
-                            } else if matches!(exp.tail, EffectTail::Infer(_)) {
+                            } else if exp_tail_allows_throw {
                                 extra_throw_tail = RowTail::Param(p);
                             } else {
                                 diagnostics.push(
@@ -1495,7 +1758,7 @@ impl UnifyTable {
                             }
                         }
                         RowTail::Infer(rv) => {
-                            if matches!(exp.tail, EffectTail::Infer(_)) {
+                            if exp_tail_allows_throw {
                                 extra_throw_tail = RowTail::Infer(rv);
                             } else if ev_flat.tail == RowTail::Closed {
                                 self.close_variant_row_var(rv);
@@ -1506,7 +1769,7 @@ impl UnifyTable {
             }
             (None, Some(av)) => {
                 let av_flat = self.normalize_variant_row(av);
-                if matches!(exp.tail, EffectTail::Infer(_)) {
+                if exp_tail_allows_throw {
                     for (&tag, &p) in &av_flat.cases {
                         extra_throw_cases.insert(tag, p);
                     }
@@ -1550,9 +1813,32 @@ impl UnifyTable {
             .then(|| VariantRow::open(extra_throw_cases, extra_throw_tail));
         match (exp.tail, act.tail) {
             (EffectTail::Infer(ev), other) => {
+                if self.is_eff_var_no_throw(ev) {
+                    match other {
+                        EffectTail::Param(_) => {
+                            diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0402,
+                                    "cannot propagate opaque polymorphic effect `..E` where `Throw` is forbidden",
+                                )
+                                .with_primary_label(span, "incompatible polymorphic effect"),
+                            );
+                        }
+                        EffectTail::Infer(other_ev) if other_ev != ev => {
+                            self.enforce_eff_var_no_throw(other_ev, span, diagnostics);
+                        }
+                        _ => {}
+                    }
+                }
                 if other != EffectTail::Infer(ev) || extra_ask.is_some() || extra_throw.is_some() {
                     let next_tail = if other == EffectTail::Infer(ev) {
-                        EffectTail::Infer(self.fresh_eff_var())
+                        if self.is_eff_var_no_throw(ev) {
+                            EffectTail::Infer(
+                                self.fresh_eff_var_no_throw(self.is_eff_var_pinned_with_ctx(ev)),
+                            )
+                        } else {
+                            EffectTail::Infer(self.fresh_eff_var())
+                        }
                     } else {
                         other
                     };
@@ -1570,14 +1856,24 @@ impl UnifyTable {
             (EffectTail::Param(p1), EffectTail::Param(p2)) if p1 == p2 => {}
             (other, EffectTail::Infer(ev)) => {
                 if other != EffectTail::Infer(ev) {
-                    self.link_eff_var(
-                        ev,
-                        EffectRow {
-                            ask: None,
-                            throw: None,
-                            tail: other,
-                        },
-                    );
+                    if self.is_eff_var_no_throw(ev) && matches!(other, EffectTail::Param(_)) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0402,
+                                "cannot propagate opaque polymorphic effect `..E` where `Throw` is forbidden",
+                            )
+                            .with_primary_label(span, "incompatible polymorphic effect"),
+                        );
+                    } else {
+                        self.link_eff_var(
+                            ev,
+                            EffectRow {
+                                ask: None,
+                                throw: None,
+                                tail: other,
+                            },
+                        );
+                    }
                 }
             }
             _ => {
