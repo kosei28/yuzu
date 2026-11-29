@@ -1,0 +1,41 @@
+// mode: check-fail
+
+pub fn badClosureMultiCapture() -> Int {
+  let c = (x, y) => {
+    if false {
+      throw x;
+    }
+    if true {
+      throw y;
+    }
+    0
+  };
+  try { c(#A, #B) } catch _ { #A => 1 } //~ ERROR E0402
+}
+
+pub fn badTryMultiCapture() -> Int {
+  let c = (x, y) => try {
+    if false {
+      throw x;
+    }
+    if true {
+      throw y;
+    }
+    0
+  } catch _ {
+    other => { throw other; },
+  };
+  try { c(#A, #B) } catch _ { #A => 1 } //~ ERROR E0402
+}
+
+fn dropCapture<..R>(f: () -> Int ! { Throw<[..R]> }) -> Int ! { Throw<[..R]> } {
+  let c = (x) => try {
+    if true {
+      throw x;
+    }
+    f()
+  } catch _ {
+    other => { throw other; },
+  };
+  c(#SecretBoom) //~ ERROR E0300
+}

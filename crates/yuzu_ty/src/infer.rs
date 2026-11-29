@@ -1144,10 +1144,6 @@ impl Checker<'_> {
                         self.collect_row_constraints_inner(p, true, fn_depth, acc);
                     }
                 }
-                GenericArg::RowTail(RowTail::Param(tp)) => {
-                    acc.eff_params.insert(*tp);
-                    acc.container_eff_params.insert(*tp);
-                }
                 GenericArg::RowTail(_) => {}
             }
         }
@@ -1558,10 +1554,30 @@ impl Checker<'_> {
         );
     }
 
+    fn unify_in_container(&mut self, expected: TyId, actual: TyId, span: Span) {
+        self.unify.enter_container_depth();
+        self.unify(expected, actual, span);
+        self.unify.exit_container_depth();
+    }
+
     pub(crate) fn instantiate_fn(
         &mut self,
         def_id: DefId,
         call_expr: Option<(ExprId, &[TypeArg])>,
+        span: Span,
+    ) -> TyId {
+        self.instantiate_fn_inner(def_id, call_expr, false, span)
+    }
+
+    fn instantiate_fn_value(&mut self, def_id: DefId, span: Span) -> TyId {
+        self.instantiate_fn_inner(def_id, None, true, span)
+    }
+
+    fn instantiate_fn_inner(
+        &mut self,
+        def_id: DefId,
+        call_expr: Option<(ExprId, &[TypeArg])>,
+        pin_all_effects: bool,
         span: Span,
     ) -> TyId {
         let Some(scheme) = self.state.fn_schemes.get(&def_id).cloned() else {
@@ -1679,7 +1695,9 @@ impl Checker<'_> {
                     None => {
                         if kind == TypeParamKind::Row {
                             if scheme.effect_params.contains(&tp) {
-                                let ev = if scheme.container_effect_params.contains(&tp) {
+                                let ev = if pin_all_effects
+                                    || scheme.container_effect_params.contains(&tp)
+                                {
                                     self.unify.fresh_eff_var_pinned_with_ctx()
                                 } else {
                                     self.unify.fresh_eff_var()
@@ -1719,7 +1737,8 @@ impl Checker<'_> {
                 let kind = self.resolved.type_params[tp.0 as usize].kind;
                 if kind == TypeParamKind::Row {
                     if scheme.effect_params.contains(&tp) {
-                        let ev = if scheme.container_effect_params.contains(&tp) {
+                        let ev = if pin_all_effects || scheme.container_effect_params.contains(&tp)
+                        {
                             self.unify.fresh_eff_var_pinned_with_ctx()
                         } else {
                             self.unify.fresh_eff_var()
@@ -2321,7 +2340,7 @@ impl Checker<'_> {
 
     fn record_ask_field(&mut self, field: Symbol, ty: TyId, span: Span) {
         if let Some(&(prev_ty, _)) = self.ambient.ask_fields.get(&field) {
-            self.unify(prev_ty, ty, span);
+            self.unify_in_container(prev_ty, ty, span);
         } else {
             self.ambient.ask_fields.insert(field, (ty, span));
         }
@@ -2330,7 +2349,7 @@ impl Checker<'_> {
     fn record_throw_case(&mut self, tag: Symbol, payload: Option<TyId>, span: Span) {
         if let Some(&(prev_payload, _)) = self.ambient.throw_cases.get(&tag) {
             match (prev_payload, payload) {
-                (Some(t1), Some(t2)) => self.unify(t1, t2, span),
+                (Some(t1), Some(t2)) => self.unify_in_container(t1, t2, span),
                 (None, None) => {}
                 _ => {
                     self.state.diagnostics.push(
@@ -2516,7 +2535,9 @@ impl Checker<'_> {
                 && let Some(&decl_ty) = da.fields.get(field)
             {
                 used_ask.insert(*field);
-                self.unify(decl_ty, *req_ty, *req_span);
+                // `Ask` field is a contravariant input provided by caller (`decl_ty <: req_ty`),
+                // stored inside `$ctx` with no ABI adapter.
+                self.unify_in_container(*req_ty, decl_ty, *req_span);
             } else {
                 let fname = self.interner.resolve(*field).to_owned();
                 let ty_str = self.state.tys.display(*req_ty, self.interner);
@@ -2575,7 +2596,7 @@ impl Checker<'_> {
             {
                 used_throw.insert(*tag);
                 match (decl_payload, *req_payload) {
-                    (Some(t1), Some(t2)) => self.unify(t1, t2, *req_span),
+                    (Some(t1), Some(t2)) => self.unify_in_container(t1, t2, *req_span),
                     (None, None) => {}
                     _ => {
                         let tname = self.interner.resolve(*tag).to_owned();
@@ -3527,7 +3548,7 @@ impl Checker<'_> {
                                 kind: TirExprKind::Error,
                             };
                         }
-                        let ty = self.instantiate_fn(def_id, None, span);
+                        let ty = self.instantiate_fn_value(def_id, span);
                         TirExpr {
                             ty,
                             span,
@@ -4132,6 +4153,9 @@ impl Checker<'_> {
                             .unwrap_or_else(|| self.unify.fresh_var(&mut self.state.tys));
                     if let Some(&lid) = self.rf.closure_param_locals.get(&(expr_id, idx)) {
                         self.local_tys.insert(lid, pty);
+                        if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
+                            self.local_fn_abis.insert(lid, p_rabi);
+                        }
                         tir_params.push((lid, p.name, pty));
                     }
                     param_tys.push(pty);
@@ -4145,12 +4169,16 @@ impl Checker<'_> {
                     expected_ret,
                     span,
                 );
-                let closure_abi = actual_effects.abi();
+                let norm_eff = self.unify.normalize_effect_row(&actual_effects);
+                if let EffectTail::Infer(ev) = norm_eff.tail {
+                    self.unify.pin_eff_var_with_ctx(ev);
+                }
+                let closure_abi = self.unify.effect_row_abi(&norm_eff);
                 let fn_ty = self.state.tys.alloc(TyKind::Fn {
                     is_async: *is_async,
                     params: param_tys,
                     ret: tir_body.ty,
-                    effects: actual_effects,
+                    effects: norm_eff,
                 });
                 TirExpr {
                     ty: fn_ty,
@@ -4322,6 +4350,25 @@ impl Checker<'_> {
             {
                 throw_tail = RowTail::Infer(rv);
             }
+            // Merge all remaining `throw_capture_vars` into `throw_tail` so none are dropped!
+            for &(rv, rspan) in &closure_ambient.throw_capture_vars {
+                if throw_tail != RowTail::Infer(rv) {
+                    let target_row = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                        fx_index_map(),
+                        throw_tail,
+                    )));
+                    let cap_row = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                        fx_index_map(),
+                        RowTail::Infer(rv),
+                    )));
+                    self.unify_in_container(target_row, cap_row, rspan);
+                }
+            }
+            if let RowTail::Infer(rv) = throw_tail {
+                for &tag in throw_cases.keys() {
+                    self.unify.add_row_lacks(rv, tag);
+                }
+            }
             let mut tail = EffectTail::Closed;
             let mut reported_eff_tail_conflict = false;
             for (pt, pspan) in closure_ambient.poly_tails {
@@ -4334,7 +4381,7 @@ impl Checker<'_> {
                     let rec = self.unify.normalize_record_row(&ar);
                     for (k, v) in rec.fields {
                         if let Some(&prev) = ask_fields.get(&k) {
-                            self.unify(prev, v, pspan);
+                            self.unify_in_container(prev, v, pspan);
                         } else {
                             ask_fields.insert(k, v);
                         }
@@ -4359,7 +4406,7 @@ impl Checker<'_> {
                     for (tag, p) in var.cases {
                         if let Some(&prev) = throw_cases.get(&tag) {
                             match (prev, p) {
-                                (Some(t1), Some(t2)) => self.unify(t1, t2, pspan),
+                                (Some(t1), Some(t2)) => self.unify_in_container(t1, t2, pspan),
                                 (None, None) => {}
                                 _ => {
                                     let tname = self.interner.resolve(tag).to_owned();
@@ -4460,9 +4507,12 @@ impl Checker<'_> {
         };
         let env_expr = self.synth_expr(env);
         let env_head = self.expand_head(env_expr.ty);
-        let provided_fields = match self.state.tys.get(env_head).clone() {
-            TyKind::Record(row) => self.unify.normalize_record_row(&row).fields,
-            TyKind::Error => fx_index_map(),
+        let (provided_fields, env_tail) = match self.state.tys.get(env_head).clone() {
+            TyKind::Record(row) => {
+                let flat = self.unify.normalize_record_row(&row);
+                (flat.fields, flat.tail)
+            }
+            TyKind::Error => (fx_index_map(), RowTail::Error),
             _ => {
                 let found = self.state.tys.display(env_head, self.interner);
                 self.state.diagnostics.push(
@@ -4472,7 +4522,7 @@ impl Checker<'_> {
                     )
                     .with_primary_label(env_expr.span, "expected record"),
                 );
-                fx_index_map()
+                (fx_index_map(), RowTail::Error)
             }
         };
 
@@ -4500,11 +4550,16 @@ impl Checker<'_> {
 
         // Erase `Ask` fields satisfied by `env`, propagate remaining `Ask` fields & open tails to outer scope
         let mut propagated_ask = false;
+        let mut propagated_ask_fields: Vec<(Symbol, Span)> = Vec::new();
+        let mut propagated_open_ask = false;
         for (field, (req_ty, req_span)) in inner.ask_fields {
             if let Some(&prov_ty) = provided_fields.get(&field) {
-                self.unify(prov_ty, req_ty, req_span);
+                // `provide` supplies `prov_ty` where body expects `req_ty` (`prov_ty <: req_ty`),
+                // stored inside `$ctx` with no ABI adapter.
+                self.unify_in_container(req_ty, prov_ty, req_span);
             } else {
                 propagated_ask = true;
+                propagated_ask_fields.push((field, req_span));
                 self.record_ask_field(field, req_ty, req_span);
             }
         }
@@ -4529,6 +4584,7 @@ impl Checker<'_> {
         }
         if !inner.ask_open_tails.is_empty() {
             propagated_ask = true;
+            propagated_open_ask = true;
             self.ambient.ask_open_tails.extend(inner.ask_open_tails);
         }
         for (tag, (payload, tspan)) in inner.throw_cases {
@@ -4549,9 +4605,10 @@ impl Checker<'_> {
                 let rec = self.unify.normalize_record_row(&ar);
                 for (field, req_ty) in rec.fields {
                     if let Some(&prov_ty) = provided_fields.get(&field) {
-                        self.unify(prov_ty, req_ty, pspan);
+                        self.unify_in_container(req_ty, prov_ty, pspan);
                     } else {
                         propagated_ask = true;
+                        propagated_ask_fields.push((field, pspan));
                         self.record_ask_field(field, req_ty, pspan);
                     }
                 }
@@ -4572,6 +4629,7 @@ impl Checker<'_> {
                         }
                     }
                     propagated_ask = true;
+                    propagated_open_ask = true;
                     self.ambient
                         .ask_open_tails
                         .push((RowTail::Param(tp), pspan));
@@ -4605,8 +4663,54 @@ impl Checker<'_> {
                     );
                 }
                 propagated_ask = true;
+                propagated_open_ask = true;
                 self.ambient.poly_tails.push((resolved.tail, pspan));
             }
+        }
+
+        // Guard against an open-row `provide env` silently overwriting outer `Ask` fields (`{ ...$ctx, ...env }`)
+        match env_tail {
+            RowTail::Param(tp) => {
+                let guaranteed = self.current_param_lacks.get(&tp);
+                for &(field, fspan) in &propagated_ask_fields {
+                    if !guaranteed.is_some_and(|s| s.contains(&field)) {
+                        let fname = self.interner.resolve(field).to_owned();
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0311,
+                                format!(
+                                    "`provide` environment has an open row tail that is not guaranteed to lack outer `Ask` field `{fname}`"
+                                ),
+                            )
+                            .with_primary_label(fspan, "outer `Ask` field may be overwritten by open `provide` env"),
+                        );
+                    }
+                }
+                if propagated_open_ask {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0311,
+                            "cannot use an open-row `provide` environment around a body that propagates polymorphic `Ask` or `..E` effects",
+                        )
+                        .with_primary_label(env_expr.span, "open `provide` env may conflict with polymorphic `Ask`"),
+                    );
+                }
+            }
+            RowTail::Infer(rv) => {
+                for &(field, _) in &propagated_ask_fields {
+                    self.unify.add_row_lacks(rv, field);
+                }
+                if propagated_open_ask {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0311,
+                            "cannot use an open-row `provide` environment around a body that propagates polymorphic `Ask` or `..E` effects",
+                        )
+                        .with_primary_label(env_expr.span, "open `provide` env may conflict with polymorphic `Ask`"),
+                    );
+                }
+            }
+            RowTail::Closed | RowTail::Error => {}
         }
 
         let has_outer_ctx = outer_has_ctx || propagated_ask;
@@ -4698,7 +4802,7 @@ impl Checker<'_> {
                 for (tag, p) in var.cases {
                     if let Some(&(prev, _)) = inner_throw_cases.get(&tag) {
                         match (prev, p) {
-                            (Some(t1), Some(t2)) => self.unify(t1, t2, pspan),
+                            (Some(t1), Some(t2)) => self.unify_in_container(t1, t2, pspan),
                             (None, None) => {}
                             _ => {
                                 let tname = self.interner.resolve(tag).to_owned();
@@ -4813,6 +4917,28 @@ impl Checker<'_> {
             },
             |&(t, _)| t,
         );
+        // Merge all `throw_capture_vars` into `thrown_tail` (when inspecting/binding errors) so
+        // no inferred throw tail is silently dropped by `.first()` or lost on catch-all rethrow!
+        if !invalid_inspect && inspects_error {
+            for &(rv, rspan) in &inner_throw_capture_vars {
+                if thrown_tail != RowTail::Infer(rv) {
+                    let target_row = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                        fx_index_map(),
+                        thrown_tail,
+                    )));
+                    let cap_row = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                        fx_index_map(),
+                        RowTail::Infer(rv),
+                    )));
+                    self.unify_in_container(target_row, cap_row, rspan);
+                }
+            }
+            if let RowTail::Infer(rv) = thrown_tail {
+                for &tag in thrown_cases.keys() {
+                    self.unify.add_row_lacks(rv, tag);
+                }
+            }
+        }
         let thrown_ty = if invalid_inspect {
             self.state.tys.error
         } else if thrown_cases.is_empty() && !body_has_open_tail {
@@ -4979,9 +5105,10 @@ impl Checker<'_> {
     fn check_throw_expr(&mut self, expr_id: ExprId, span: Span) -> TirExpr {
         let inner = self.synth_expr(expr_id);
         let head = self.expand_head(inner.ty);
+        let track_infer = !matches!(self.hir.exprs[expr_id], Expr::Variant { .. });
         match self.state.tys.get(head) {
             TyKind::Variant(_) | TyKind::Never | TyKind::Error => {
-                self.merge_throw_ty(head, span, false);
+                self.merge_throw_ty(head, span, track_infer);
             }
             TyKind::Infer(_) => {
                 self.merge_throw_ty(head, span, true);

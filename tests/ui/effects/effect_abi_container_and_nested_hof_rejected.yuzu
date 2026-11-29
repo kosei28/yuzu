@@ -32,3 +32,12 @@ pub fn badWrapAsPure() -> Array<(String) -> Int> {
 pub fn badTwoLevelCoerce() -> () -> () -> (Int) -> Int ! { Ask<{ x: Int }> } {
   makeTwoLevel() //~ ERROR E0401
 }
+
+fn polySelf<..E>(x: Int) -> Int ! { ..E } {
+  x + 1
+}
+
+pub fn badPolyValueCoerceToPureContainer() -> Array<{ f: (Int) -> Int }> {
+  let a = [{ f: polySelf }];
+  a //~ ERROR E0401
+}

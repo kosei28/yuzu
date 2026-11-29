@@ -2247,6 +2247,14 @@ fn callPureCb(cb: ((Int) -> Int) -> Int ! { Ask<{ k: Int }> }) -> Int ! { Ask<{ 
   cb(pureId)
 }
 
+fn polySelf<..E>(x: Int) -> Int ! { ..E } {
+  x + 1
+}
+
+fn applyTo41<..E>(f: (Int) -> Int ! { ..E }) -> Int ! { ..E } {
+  f(41)
+}
+
 pub fn main() -> {
   inlineBoxFn: Int,
   inlineBoxClosure: Int,
@@ -2255,6 +2263,9 @@ pub fn main() -> {
   caughtPoly: Int,
   caughtMulti: Int,
   contravariantCb: Int,
+  polyValueBox: Int,
+  polyClosureBox: Int,
+  polyHofBox: Int,
 } {
   let inlineBoxFn = runBox({ f: pureId });
   let inlineBoxClosure = runBox({ f: (n) => n * 2 });
@@ -2290,6 +2301,12 @@ pub fn main() -> {
   let contravariantCb = provide { k: 100 } {
     callPureCb((f: (Int) -> Int ! { Ask<{ k: Int }> }) => f(9))
   };
+  let b1 = { f: polySelf };
+  let polyValueBox = b1.f(41);
+  let b2 = { f: (x: Int) => polySelf(x) };
+  let polyClosureBox = b2.f(41);
+  let b3 = { h: applyTo41 };
+  let polyHofBox = b3.h(pureId);
   {
     inlineBoxFn,
     inlineBoxClosure,
@@ -2298,6 +2315,9 @@ pub fn main() -> {
     caughtPoly,
     caughtMulti,
     contravariantCb,
+    polyValueBox,
+    polyClosureBox,
+    polyHofBox,
   }
 }
 "#;
@@ -2309,5 +2329,8 @@ pub fn main() -> {
     assert_eq!(res["caughtPoly"], 77);
     assert_eq!(res["caughtMulti"], 88);
     assert_eq!(res["contravariantCb"], 10);
+    assert_eq!(res["polyValueBox"], 42);
+    assert_eq!(res["polyClosureBox"], 42);
+    assert_eq!(res["polyHofBox"], 42);
     Ok(())
 }

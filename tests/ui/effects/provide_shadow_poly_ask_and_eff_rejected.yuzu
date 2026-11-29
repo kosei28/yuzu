@@ -11,3 +11,12 @@ fn shadowEff<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
     f() //~ ERROR E0311
   }
 }
+
+fn shadowViaOpenEnv<..R>(
+  env: { ..R },
+  f: () -> Int ! { Ask<{ x: Int }> },
+) -> Int ! { Ask<{ x: Int }> } {
+  provide env {
+    f() //~ ERROR E0311
+  }
+}

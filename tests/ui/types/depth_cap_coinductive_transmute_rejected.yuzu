@@ -14,3 +14,10 @@ type Trap<A, B> = [#Here(A) | #Swap(Trap<B, A>)];
 pub fn bad(x: Trap<D8<Int>, D8<String>>) -> Trap<D8<String>, D8<Int>> {
   x //~ ERROR E0300
 }
+
+type P = (P) -> Int ! { Throw<[#Boom]> };
+type Q = (Q) -> Int;
+
+pub fn badCoinductiveContra(q: Q) -> P {
+  q //~ ERROR E0402
+}

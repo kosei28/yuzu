@@ -93,6 +93,37 @@ impl UnifyTable {
         self.fn_depth = self.fn_depth.saturating_sub(1);
     }
 
+    pub fn enter_container_depth(&mut self) {
+        self.container_depth += 1;
+    }
+
+    pub fn exit_container_depth(&mut self) {
+        self.container_depth = self.container_depth.saturating_sub(1);
+    }
+
+    /// Pin an existing unbound effect inference variable to `WithCtx` ABI.
+    pub fn pin_eff_var_with_ctx(&mut self, ev: EffVarId) {
+        let mut cur = ev;
+        let mut visited = fx_index_set();
+        while visited.insert(cur) {
+            match self.eff_vars.get_mut(cur.0 as usize) {
+                Some(EffVarState::Unbound { pinned_with_ctx }) => {
+                    *pinned_with_ctx = true;
+                    return;
+                }
+                Some(EffVarState::Linked(next)) => match next.tail {
+                    EffectTail::Infer(next_ev) => cur = next_ev,
+                    EffectTail::Closed if next.ask.is_none() => {
+                        next.ask = Some(RecordRow::closed(fx_index_map()));
+                        return;
+                    }
+                    _ => return,
+                },
+                None => return,
+            }
+        }
+    }
+
     /// Allocate a fresh effect inference variable pinned to `WithCtx` runtime ABI.
     /// Used when a polymorphic `..E` parameter appears inside a compound container or
     /// deeply nested function type (`fn_depth >= 2`), where the generic callee always
@@ -1204,11 +1235,8 @@ impl UnifyTable {
             return None;
         };
         let pair = (ca, cb);
-        if self.active_pairs.contains(&pair)
-            || self
-                .active_pairs
-                .contains(&(pair.1.clone(), pair.0.clone()))
-        {
+        // Directional check ONLY (`actual <: expected` is asymmetric for contravariant fn params!)
+        if self.active_pairs.contains(&pair) {
             return None;
         }
         self.active_pairs.insert(pair.clone());
@@ -1267,9 +1295,14 @@ impl UnifyTable {
                 let mut unified_whole = false;
                 for (&k, &act_ty) in &ar_flat.fields {
                     if let Some(&exp_ty) = er_flat.fields.get(&k) {
-                        self.unify(tys, ctx, exp_ty, act_ty, span, diagnostics);
+                        // `Ask` fields are contravariant inputs stored inside `$ctx` (no ABI adapter).
+                        self.container_depth += 1;
+                        self.unify(tys, ctx, act_ty, exp_ty, span, diagnostics);
+                        self.container_depth -= 1;
                     } else if matches!(er_flat.tail, RowTail::Infer(_)) {
-                        self.unify_record_rows(tys, ctx, &er_flat, &ar_flat, span, diagnostics);
+                        self.container_depth += 1;
+                        self.unify_record_rows(tys, ctx, &ar_flat, &er_flat, span, diagnostics);
+                        self.container_depth -= 1;
                         unified_whole = true;
                         break;
                     } else if matches!(exp.tail, EffectTail::Infer(_)) {
@@ -1294,14 +1327,16 @@ impl UnifyTable {
                             if er_flat.tail == RowTail::Param(p) {
                                 // exact open row match
                             } else if matches!(er_flat.tail, RowTail::Infer(_)) {
+                                self.container_depth += 1;
                                 self.unify_record_rows(
                                     tys,
                                     ctx,
-                                    &er_flat,
                                     &ar_flat,
+                                    &er_flat,
                                     span,
                                     diagnostics,
                                 );
+                                self.container_depth -= 1;
                             } else if matches!(exp.tail, EffectTail::Infer(_)) {
                                 extra_ask_tail = RowTail::Param(p);
                             } else {
@@ -1374,7 +1409,9 @@ impl UnifyTable {
                     if let Some(&exp_p) = ev_flat.cases.get(&tag) {
                         match (exp_p, act_p) {
                             (Some(t1), Some(t2)) => {
+                                self.container_depth += 1;
                                 self.unify(tys, ctx, t1, t2, span, diagnostics);
+                                self.container_depth -= 1;
                             }
                             (None, None) => {}
                             _ => {
@@ -1391,7 +1428,9 @@ impl UnifyTable {
                             }
                         }
                     } else if matches!(ev_flat.tail, RowTail::Infer(_)) {
+                        self.container_depth += 1;
                         self.unify_variant_rows(tys, ctx, &ev_flat, &av_flat, span, diagnostics);
+                        self.container_depth -= 1;
                         unified_whole = true;
                         break;
                     } else if matches!(exp.tail, EffectTail::Infer(_)) {
@@ -1416,6 +1455,7 @@ impl UnifyTable {
                             if ev_flat.tail == RowTail::Param(p) {
                                 // exact open row match
                             } else if matches!(ev_flat.tail, RowTail::Infer(_)) {
+                                self.container_depth += 1;
                                 self.unify_variant_rows(
                                     tys,
                                     ctx,
@@ -1424,6 +1464,7 @@ impl UnifyTable {
                                     span,
                                     diagnostics,
                                 );
+                                self.container_depth -= 1;
                             } else if matches!(exp.tail, EffectTail::Infer(_)) {
                                 extra_throw_tail = RowTail::Param(p);
                             } else {
