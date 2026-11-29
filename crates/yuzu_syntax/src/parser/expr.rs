@@ -35,10 +35,13 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_header_expr(&mut self) -> Option<CompletedMarker> {
-        let prev = self.allow_brace_closure;
+        let prev_brace = self.allow_brace_closure;
+        let prev_fat = self.allow_fat_arrow_closure;
         self.allow_brace_closure = false;
+        self.allow_fat_arrow_closure = true;
         let res = self.parse_expr_bp(0);
-        self.allow_brace_closure = prev;
+        self.allow_brace_closure = prev_brace;
+        self.allow_fat_arrow_closure = prev_fat;
         res
     }
 

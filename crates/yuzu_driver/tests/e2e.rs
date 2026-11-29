@@ -3471,16 +3471,48 @@ from "std:async" use { all };
 
 type User = { id: Int };
 type Inner = String;
+type Payload = String;
+type FieldTy = String;
 
 fn makeUser(User: Int) -> User {
   let u: User = { id: User };
   u
 }
 
+fn runtimeTyFieldNoShadow(r: { ty: Int }) -> Int {
+  let User = r.ty;
+  let u: User = { id: User };
+  let { ty: User } = r;
+  let u2: User = { id: User + 1 };
+  u.id + u2.id
+}
+
 fn unwrapComptimeLocalShadow<comptime T: type>(v: Int) -> Int {
   let Inner = Type::inner(T);
   let x: Inner = v;
   x
+}
+
+fn variantPayloadTyShadow<comptime T: type>(v: Int) -> Int {
+  let mut out = 0;
+  comptime for variant in Type::variants(T) {
+    comptime if variant.hasPayload {
+      let Payload = variant.payloadTy;
+      let tmp: Payload = v;
+      out = out + tmp;
+    }
+  }
+  out
+}
+
+fn recordFieldTyShadow<comptime T: type>(v: Int) -> Int {
+  let mut out = 0;
+  comptime for f in Type::fields(T) {
+    let FieldTy = f.ty;
+    let tmp: FieldTy = v;
+    out = out + tmp;
+  }
+  out
 }
 
 mod InnerShadowStd {
@@ -3538,6 +3570,13 @@ fn guardNestedMatchClosure(x: Bool) -> Int {
   }
 }
 
+fn guardMatchScrutineeClosure(x: Bool) -> Int {
+  match x {
+    y if match (z: Bool) => z { f => f(y) } => 110,
+    _ => 120,
+  }
+}
+
 fn headerNestedMatchBraceClosure(x: Bool) -> Int {
   if match x { true => (z: Bool) { z }, false => (z: Bool) { !z } } |> applyBool(x) {
     90
@@ -3553,7 +3592,10 @@ pub fn main() -> {
   recCmpY: Bool,
   genCall: Int,
   userId: Int,
+  runtimeTyNoShadow: Int,
   comptimeLocalShadow: Int,
+  payloadTyShadow: Int,
+  fieldTyShadow: Int,
   shadowStdJson: Int,
   shadowStdAll: Int,
   g1True: Int,
@@ -3563,6 +3605,8 @@ pub fn main() -> {
   g3True: Int,
   g3False: Int,
   g4Nested: Int,
+  g5ScrutineeClosureTrue: Int,
+  g5ScrutineeClosureFalse: Int,
   headerNested: Int,
 } {
   let a = 1;
@@ -3580,7 +3624,10 @@ pub fn main() -> {
     recCmpY: recCmp.y,
     genCall,
     userId: u.id,
+    runtimeTyNoShadow: runtimeTyFieldNoShadow({ ty: 20 }),
     comptimeLocalShadow: unwrapComptimeLocalShadow<Option<Int>>(55),
+    payloadTyShadow: variantPayloadTyShadow<[#None | #Some(Int)]>(33),
+    fieldTyShadow: recordFieldTyShadow<{ a: Int, b: Int }>(15),
     shadowStdJson: InnerShadowStd::testJson(40),
     shadowStdAll: InnerShadowStd::testAll(),
     g1True: guardParen(true),
@@ -3590,6 +3637,8 @@ pub fn main() -> {
     g3True: guardWithNestedClosure(true),
     g3False: guardWithNestedClosure(false),
     g4Nested: guardNestedMatchClosure(false),
+    g5ScrutineeClosureTrue: guardMatchScrutineeClosure(true),
+    g5ScrutineeClosureFalse: guardMatchScrutineeClosure(false),
     headerNested: headerNestedMatchBraceClosure(false),
   }
 }
@@ -3601,7 +3650,10 @@ pub fn main() -> {
     assert_eq!(res["recCmpY"], true);
     assert_eq!(res["genCall"], 77);
     assert_eq!(res["userId"], 42);
+    assert_eq!(res["runtimeTyNoShadow"], 41);
     assert_eq!(res["comptimeLocalShadow"], 55);
+    assert_eq!(res["payloadTyShadow"], 33);
+    assert_eq!(res["fieldTyShadow"], 30);
     assert_eq!(res["shadowStdJson"], 41);
     assert_eq!(res["shadowStdAll"], 42);
     assert_eq!(res["g1True"], 10);
@@ -3611,6 +3663,8 @@ pub fn main() -> {
     assert_eq!(res["g3True"], 50);
     assert_eq!(res["g3False"], 60);
     assert_eq!(res["g4Nested"], 70);
+    assert_eq!(res["g5ScrutineeClosureTrue"], 110);
+    assert_eq!(res["g5ScrutineeClosureFalse"], 120);
     assert_eq!(res["headerNested"], 90);
 
     // Multi-file tests: `pub from "std:*" use ...` re-exports, non-module segment E0200, private std E0203

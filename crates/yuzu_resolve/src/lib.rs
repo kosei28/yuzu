@@ -281,6 +281,7 @@ pub fn resolve_project(
             local_scopes: Vec::new(),
             type_param_scopes: Vec::new(),
             comptime_type_locals: fx_index_set(),
+            comptime_meta_locals: fx_index_set(),
         };
 
         // Pass 1: collect all module-level items recursively
@@ -395,9 +396,13 @@ struct FileResolver<'a> {
     /// Stack of generic type/row parameter scopes.
     type_param_scopes: Vec<FxIndexMap<Symbol, TypeParamId>>,
     /// Locals bound to compile-time `type` values (e.g. `let Inner = Type::inner(T);`,
-    /// `let FieldTy = f.ty;`, or `#Some(PTy)` matching `c.payloadTy`) that legitimately
+    /// `let FieldTy = f.ty;`, or `let Payload = v.payloadTy;`) that legitimately
     /// shadow module-level types in type position.
     comptime_type_locals: FxIndexSet<LocalId>,
+    /// Locals bound to compile-time reflection metadata entries from `comptime for f in Type::fields(T)`
+    /// or `comptime for v in Type::variants(T)` (so only their `.ty` / `.payloadTy` fields produce
+    /// compile-time type values, never runtime records).
+    comptime_meta_locals: FxIndexSet<LocalId>,
 }
 
 impl FileResolver<'_> {
@@ -1704,14 +1709,14 @@ impl FileResolver<'_> {
             Expr::Match { scrutinee, arms } => {
                 self.resolve_expr(*scrutinee);
                 let scrut_is_type = self.expr_may_be_comptime_type(*scrutinee);
-                let scrut_is_opt_type = self.expr_may_be_opt_comptime_type(*scrutinee);
+                let scrut_is_meta = self.expr_is_comptime_meta_local(*scrutinee);
                 for arm in arms {
                     self.local_scopes.push(fx_index_map());
                     self.bind_pat(arm.pat, false);
                     if scrut_is_type {
                         self.mark_pat_ident_as_comptime_type(arm.pat);
-                    } else if scrut_is_opt_type {
-                        self.mark_some_payload_as_comptime_type(arm.pat);
+                    } else if scrut_is_meta {
+                        self.mark_comptime_meta_pat(arm.pat);
                     }
                     if let Some(g) = arm.guard {
                         self.resolve_expr(g);
@@ -1809,8 +1814,9 @@ impl FileResolver<'_> {
                 if !*is_mut && ty.is_none() {
                     if self.expr_may_be_comptime_type(*value) {
                         self.mark_pat_ident_as_comptime_type(*pat);
+                    } else if self.expr_is_comptime_meta_local(*value) {
+                        self.mark_comptime_meta_pat(*pat);
                     }
-                    self.mark_record_ty_field_pats(*pat);
                 }
             }
             Stmt::Const(c) => {
@@ -1857,12 +1863,18 @@ impl FileResolver<'_> {
                 }
             }
             Stmt::For {
-                pat, iter, body, ..
+                is_comptime,
+                pat,
+                iter,
+                body,
             } => {
                 self.resolve_expr(*iter);
+                let is_meta_iter = *is_comptime && self.expr_is_type_reflection_iter(*iter);
                 self.local_scopes.push(fx_index_map());
                 self.bind_pat(*pat, false);
-                self.mark_record_ty_field_pats(*pat);
+                if is_meta_iter {
+                    self.mark_comptime_meta_pat(*pat);
+                }
                 self.resolve_expr(*body);
                 self.local_scopes.pop();
             }
@@ -2005,6 +2017,45 @@ impl FileResolver<'_> {
         None
     }
 
+    fn unwrap_transparent_block(&self, mut expr_id: ExprId) -> ExprId {
+        while let Expr::Block {
+            stmts,
+            tail: Some(t),
+        } = &self.hir.exprs[expr_id]
+        {
+            if stmts.is_empty() {
+                expr_id = *t;
+            } else {
+                break;
+            }
+        }
+        expr_id
+    }
+
+    fn expr_is_type_reflection_iter(&self, expr_id: ExprId) -> bool {
+        let inner = self.unwrap_transparent_block(expr_id);
+        matches!(
+            &self.hir.exprs[inner],
+            Expr::Call { callee, .. }
+                if matches!(
+                    self.expr_res.get(callee),
+                    Some(Res::StdFn(StdBuiltinFn::TypeFields | StdBuiltinFn::TypeVariants))
+                )
+        )
+    }
+
+    fn expr_is_comptime_meta_local(&self, expr_id: ExprId) -> bool {
+        let inner = self.unwrap_transparent_block(expr_id);
+        matches!(
+            &self.hir.exprs[inner],
+            Expr::Path(_)
+                if matches!(
+                    self.expr_res.get(&inner),
+                    Some(Res::Local(lid)) if self.comptime_meta_locals.contains(lid)
+                )
+        )
+    }
+
     fn expr_may_be_comptime_type(&self, expr_id: ExprId) -> bool {
         match &self.hir.exprs[expr_id] {
             Expr::Path(_) => match self.expr_res.get(&expr_id) {
@@ -2014,7 +2065,10 @@ impl FileResolver<'_> {
                 Some(Res::Local(lid)) => self.comptime_type_locals.contains(lid),
                 _ => false,
             },
-            Expr::Field { field, .. } => self.interner.resolve(*field) == "ty",
+            Expr::Field { base, field } => {
+                matches!(self.interner.resolve(*field), "ty" | "payloadTy")
+                    && self.expr_is_comptime_meta_local(*base)
+            }
             Expr::Call { callee, .. } => {
                 matches!(
                     self.expr_res.get(callee),
@@ -2037,14 +2091,6 @@ impl FileResolver<'_> {
         }
     }
 
-    fn expr_may_be_opt_comptime_type(&self, expr_id: ExprId) -> bool {
-        match &self.hir.exprs[expr_id] {
-            Expr::Field { field, .. } => self.interner.resolve(*field) == "payloadTy",
-            Expr::Block { tail: Some(t), .. } => self.expr_may_be_opt_comptime_type(*t),
-            _ => false,
-        }
-    }
-
     fn mark_pat_ident_as_comptime_type(&mut self, pat_id: PatId) {
         match &self.hir.pats[pat_id] {
             Pat::Ident(_) => {
@@ -2061,45 +2107,23 @@ impl FileResolver<'_> {
         }
     }
 
-    fn mark_some_payload_as_comptime_type(&mut self, pat_id: PatId) {
+    fn mark_comptime_meta_pat(&mut self, pat_id: PatId) {
         match &self.hir.pats[pat_id] {
-            Pat::Variant {
-                tag,
-                payload: Some(sub),
-            } if self.interner.resolve(*tag) == "Some" => {
-                self.mark_pat_ident_as_comptime_type(*sub);
-            }
-            Pat::Or(alts) => {
-                for &alt in alts {
-                    self.mark_some_payload_as_comptime_type(alt);
+            Pat::Ident(_) => {
+                if let Some(&lid) = self.pat_locals.get(&pat_id) {
+                    self.comptime_meta_locals.insert(lid);
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn mark_record_ty_field_pats(&mut self, pat_id: PatId) {
-        match &self.hir.pats[pat_id] {
             Pat::Record { fields, .. } => {
                 for &(fname, sub) in fields {
-                    if self.interner.resolve(fname) == "ty" {
+                    if matches!(self.interner.resolve(fname), "ty" | "payloadTy") {
                         self.mark_pat_ident_as_comptime_type(sub);
-                    } else {
-                        self.mark_record_ty_field_pats(sub);
                     }
                 }
             }
-            Pat::Tuple(elems) => {
-                for &e in elems {
-                    self.mark_record_ty_field_pats(e);
-                }
-            }
-            Pat::Variant {
-                payload: Some(sub), ..
-            } => self.mark_record_ty_field_pats(*sub),
             Pat::Or(alts) => {
                 for &alt in alts {
-                    self.mark_record_ty_field_pats(alt);
+                    self.mark_comptime_meta_pat(alt);
                 }
             }
             _ => {}
