@@ -416,14 +416,61 @@ impl LowerCtx<'_> {
                     out.push(EffectItem::RowVar(self.intern(id.text())));
                 }
             } else if let Some(id) = ast::first_token(&child, SyntaxKind::IDENT) {
-                let first_arg = ast::first_child(&child, SyntaxKind::TYPE_ARGS)
-                    .and_then(|ta| ast::first_child(&ta, SyntaxKind::TYPE_ARG))
-                    .and_then(|a| ast::child_nodes(&a).find(|n| is_type_node(n.kind())))
-                    .map(|t| self.lower_type(&t))
-                    .unwrap_or_else(|| self.alloc_type(TypeExpr::Error, ast::node_range(&child)));
+                let child_range = ast::node_range(&child);
                 match id.text() {
-                    "Ask" => out.push(EffectItem::Ask(first_arg)),
-                    "Throw" => out.push(EffectItem::Throw(first_arg)),
+                    "Ask" | "Throw" => {
+                        let effect_name = id.text();
+                        let type_args: Vec<SyntaxNode> =
+                            ast::first_child(&child, SyntaxKind::TYPE_ARGS)
+                                .map(|ta| {
+                                    ast::child_nodes(&ta)
+                                        .filter(|n| n.kind() == SyntaxKind::TYPE_ARG)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        let arg_ty = if type_args.len() == 1 {
+                            ast::child_nodes(&type_args[0])
+                                .find(|n| is_type_node(n.kind()))
+                                .map(|t| self.lower_type(&t))
+                                .unwrap_or_else(|| {
+                                    self.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0104,
+                                            format!(
+                                                "effect `{effect_name}` expects a type argument"
+                                            ),
+                                        )
+                                        .with_primary_label(
+                                            Span::new(self.file, child_range),
+                                            "invalid effect type argument",
+                                        ),
+                                    );
+                                    self.alloc_type(TypeExpr::Error, child_range)
+                                })
+                        } else {
+                            if ast::first_child(&child, SyntaxKind::TYPE_ARGS).is_some() {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0104,
+                                        format!(
+                                            "effect `{effect_name}` expects exactly 1 type argument, found {}",
+                                            type_args.len()
+                                        ),
+                                    )
+                                    .with_primary_label(
+                                        Span::new(self.file, child_range),
+                                        "invalid effect arity",
+                                    ),
+                                );
+                            }
+                            self.alloc_type(TypeExpr::Error, child_range)
+                        };
+                        if effect_name == "Ask" {
+                            out.push(EffectItem::Ask(arg_ty));
+                        } else {
+                            out.push(EffectItem::Throw(arg_ty));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1133,8 +1180,16 @@ impl LowerCtx<'_> {
         }
         if let Some(tok) = ast::first_token(node, SyntaxKind::FLOAT_LIT) {
             let cleaned: String = tok.text().chars().filter(|&c| c != '_').collect();
-            let val = cleaned.parse::<f64>().unwrap_or(0.0);
-            return Literal::Float(if negated { -val } else { val });
+            match cleaned.parse::<f64>() {
+                Ok(val) => return Literal::Float(if negated { -val } else { val }),
+                Err(_) => {
+                    self.diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0106, "invalid float literal")
+                            .with_primary_label(Span::new(self.file, range), "invalid float"),
+                    );
+                    return Literal::Float(0.0);
+                }
+            }
         }
         if let Some(tok) = ast::first_token(node, SyntaxKind::BIGINT_LIT) {
             let raw: String = tok

@@ -205,9 +205,18 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some('0') && matches!(self.peek_second(), Some('x' | 'X')) {
             self.bump();
             self.bump();
-            let digits_start = self.pos;
-            self.bump_while(|c| c.is_ascii_hexdigit() || c == '_');
-            if self.pos == digits_start {
+            let mut has_hex_digit = false;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_hexdigit() {
+                    has_hex_digit = true;
+                    self.bump();
+                } else if c == '_' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if !has_hex_digit {
                 self.diagnostics.push(
                     Diagnostic::error(ErrorCode::E0100, "expected hexadecimal digits after `0x`")
                         .with_primary_label(self.span(start, self.pos), "invalid hex literal"),
@@ -241,9 +250,18 @@ impl<'a> Lexer<'a> {
             if matches!(self.peek(), Some('+' | '-')) {
                 self.bump();
             }
-            let exp_start = self.pos;
-            self.bump_while(|c| c.is_ascii_digit() || c == '_');
-            if self.pos == exp_start {
+            let mut has_exp_digit = false;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    has_exp_digit = true;
+                    self.bump();
+                } else if c == '_' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if !has_exp_digit {
                 self.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0100,

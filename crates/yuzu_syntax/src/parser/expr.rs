@@ -42,6 +42,17 @@ impl Parser<'_> {
         res
     }
 
+    fn parse_nested_expr(&mut self) -> Option<CompletedMarker> {
+        let prev_brace = self.allow_brace_closure;
+        let prev_fat = self.allow_fat_arrow_closure;
+        self.allow_brace_closure = true;
+        self.allow_fat_arrow_closure = true;
+        let res = self.parse_expr();
+        self.allow_brace_closure = prev_brace;
+        self.allow_fat_arrow_closure = prev_fat;
+        res
+    }
+
     fn parse_expr_bp(&mut self, min_bp: u8) -> Option<CompletedMarker> {
         let mut lhs = self.parse_prefix_or_postfix()?;
         let mut prev_non_assoc_bp: Option<u8> = None;
@@ -177,7 +188,7 @@ impl Parser<'_> {
                 let m = self.start();
                 self.bump();
                 if self.eat(SyntaxKind::L_PAREN) {
-                    self.parse_expr();
+                    self.parse_nested_expr();
                     self.expect(SyntaxKind::R_PAREN);
                 }
                 Some(self.complete(m, SyntaxKind::VARIANT_EXPR))
@@ -194,7 +205,7 @@ impl Parser<'_> {
                 self.bump();
                 while !self.at(SyntaxKind::R_BRACKET) && !self.at_eof() {
                     let before = self.pos;
-                    self.parse_expr();
+                    self.parse_nested_expr();
                     if !self.eat(SyntaxKind::COMMA) {
                         break;
                     }
@@ -211,11 +222,11 @@ impl Parser<'_> {
                 if self.eat(SyntaxKind::R_PAREN) {
                     return Some(self.complete(m, SyntaxKind::UNIT_EXPR));
                 }
-                self.parse_expr();
+                self.parse_nested_expr();
                 if self.eat(SyntaxKind::COMMA) {
                     while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
                         let before = self.pos;
-                        self.parse_expr();
+                        self.parse_nested_expr();
                         if !self.eat(SyntaxKind::COMMA) {
                             break;
                         }
@@ -274,7 +285,7 @@ impl Parser<'_> {
         if self.at(SyntaxKind::DOT3) {
             let sp = self.start();
             self.bump();
-            self.parse_expr();
+            self.parse_nested_expr();
             self.complete(sp, SyntaxKind::RECORD_SPREAD);
             self.eat(SyntaxKind::COMMA);
         }
@@ -286,7 +297,7 @@ impl Parser<'_> {
                 continue;
             }
             if self.eat(SyntaxKind::COLON) {
-                self.parse_expr();
+                self.parse_nested_expr();
             }
             self.complete(f, SyntaxKind::RECORD_FIELD);
             if !self.eat(SyntaxKind::COMMA) {
@@ -362,7 +373,10 @@ impl Parser<'_> {
             return;
         }
         if self.eat(SyntaxKind::KW_IF) {
+            let prev_fat = self.allow_fat_arrow_closure;
+            self.allow_fat_arrow_closure = false;
             self.parse_expr();
+            self.allow_fat_arrow_closure = prev_fat;
         }
         self.expect(SyntaxKind::FAT_ARROW);
         let is_block = self.at(SyntaxKind::L_BRACE) && !self.is_record_literal_start();
@@ -416,7 +430,7 @@ impl Parser<'_> {
         self.expect(SyntaxKind::L_PAREN);
         while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
             let before = self.pos;
-            self.parse_expr();
+            self.parse_nested_expr();
             if !self.eat(SyntaxKind::COMMA) {
                 break;
             }

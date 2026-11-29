@@ -66,6 +66,7 @@ pub fn parse(file_id: FileId, source: &str) -> Parse {
         events: Vec::new(),
         diagnostics: lexed.diagnostics,
         allow_brace_closure: true,
+        allow_fat_arrow_closure: true,
     };
     parser.parse_source_file();
 
@@ -109,6 +110,10 @@ struct Parser<'a> {
     /// False inside control-flow header expressions (`if`/`while`/`for`/`match`/`provide`)
     /// so `(cond) { ... }` or `(a, b) { ... }` is never misparsed as a block-bodied closure.
     allow_brace_closure: bool,
+    /// False at the top level of a `match` / `catch` guard expression (`pat if expr => body`)
+    /// so `(y) => 1` is parsed as parenthesized guard `(y)` followed by the arm's `=> 1`
+    /// rather than a closure consuming the arm separator.
+    allow_fat_arrow_closure: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -280,7 +285,21 @@ impl<'a> Parser<'a> {
                     }
                     bracket_depth -= 1;
                 }
-                _ => {}
+                // Only tokens that can legally appear inside a Yuzu type argument list are
+                // permitted; expression operators (`&&`, `||`, `+`, `==`, literals, etc.)
+                // immediately rule out `<TypeArgs>(` so comparisons like `a < b && c > (1 + 2)`
+                // are never misparsed as generic calls.
+                SyntaxKind::IDENT
+                | SyntaxKind::KW_ASYNC
+                | SyntaxKind::VARIANT_TAG
+                | SyntaxKind::COMMA
+                | SyntaxKind::COLON
+                | SyntaxKind::COLON2
+                | SyntaxKind::PIPE
+                | SyntaxKind::DOT2
+                | SyntaxKind::ARROW
+                | SyntaxKind::BANG => {}
+                _ => return false,
             }
             i += 1;
         }
@@ -358,7 +377,8 @@ impl<'a> Parser<'a> {
         }
 
         match self.nth(i) {
-            SyntaxKind::FAT_ARROW | SyntaxKind::ARROW => true,
+            SyntaxKind::FAT_ARROW => self.allow_fat_arrow_closure,
+            SyntaxKind::ARROW => true,
             SyntaxKind::L_BRACE => self.allow_brace_closure,
             _ => false,
         }
