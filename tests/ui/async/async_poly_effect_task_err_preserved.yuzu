@@ -21,3 +21,25 @@ pub fn bypassDetachInferred<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
 pub fn makePoison<..E>(f: () -> Int ! { ..E }) -> Task<Int, Never> ! { ..E } {
   runAsync(f) //~ ERROR E0300
 }
+
+pub fn makePoisonedNeverTask() -> Task<Int, Never> ! { Throw<[#Boom]> } {
+  let hof = (cb) => {
+    let t: Task<Int, Never> = runAsync(cb);
+    t
+  };
+  hof(() => { throw #Boom; 1 }) //~ ERROR E0402
+}
+
+async fn runAsyncWithOpenThrow<..V, ..E>(
+  _w: () -> Unit ! { Throw<[..V]> },
+  f: () -> Int ! { Throw<[..V]>, ..E },
+) -> Int ! { Throw<[..V]>, ..E } {
+  f()
+}
+
+pub fn bypassDetachMultiTail<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
+  let t = runAsyncWithOpenThrow(() => (), f);
+  detach { //~ ERROR E0421
+    let _ = await t;
+  };
+}

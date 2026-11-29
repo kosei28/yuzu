@@ -50,12 +50,17 @@ fn count_value_nodes(val: &ComptimeValue, limit: usize) -> Option<usize> {
                     stack.push(v);
                 }
             }
+            ComptimeValue::String(s) | ComptimeValue::BigInt(s) => {
+                let extra = s.len() / 64;
+                count = count.checked_add(extra)?;
+                if count > limit {
+                    return None;
+                }
+            }
             ComptimeValue::Unit
             | ComptimeValue::Bool(_)
             | ComptimeValue::Int(_)
             | ComptimeValue::Float(_)
-            | ComptimeValue::BigInt(_)
-            | ComptimeValue::String(_)
             | ComptimeValue::Variant { payload: None, .. }
             | ComptimeValue::TypeVal(_)
             | ComptimeValue::FieldMeta { .. }
@@ -1383,7 +1388,7 @@ impl DefaultComptimeEngine {
     }
 
     fn eval_binary(
-        &self,
+        &mut self,
         host: &mut ComptimeHost<'_>,
         op: BinaryOp,
         lhs: ComptimeValue,
@@ -1432,7 +1437,11 @@ impl DefaultComptimeEngine {
                     );
                     return EvalFlow::Error;
                 }
-                EvalFlow::Value(ComptimeValue::String(format!("{a}{b}")))
+                let val = ComptimeValue::String(format!("{a}{b}"));
+                if !self.charge_value_nodes(host, &val, span) {
+                    return EvalFlow::Error;
+                }
+                EvalFlow::Value(val)
             }
             (BinaryOp::Concat, ComptimeValue::Array(mut a), ComptimeValue::Array(b)) => {
                 if a.len().saturating_add(b.len()) > 65_536 {
@@ -1446,7 +1455,11 @@ impl DefaultComptimeEngine {
                     return EvalFlow::Error;
                 }
                 a.extend(b);
-                EvalFlow::Value(ComptimeValue::Array(a))
+                let val = ComptimeValue::Array(a);
+                if !self.charge_value_nodes(host, &val, span) {
+                    return EvalFlow::Error;
+                }
+                EvalFlow::Value(val)
             }
             (BinaryOp::Eq, a, b) => EvalFlow::Value(ComptimeValue::Bool(a == b)),
             (BinaryOp::Neq, a, b) => EvalFlow::Value(ComptimeValue::Bool(a != b)),

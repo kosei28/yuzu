@@ -2642,6 +2642,18 @@ fn runCb<..E>(cb: (Int) -> Int ! { ..E }) -> Int ! { ..E } {
   cb(42)
 }
 
+fn invokeGeneric<A, B, ..E>(f: (A) -> B ! { ..E }, x: A) -> B ! { ..E } {
+  f(x)
+}
+
+fn runThunk<..E>(cb: () -> Int ! { ..E }) -> Int ! { ..E } {
+  cb()
+}
+
+fn needAskThunk() -> Int ! { Ask<{ k: Int }> } {
+  (perform Ask()).k
+}
+
 fn idAsk(x: Int) -> Int ! { Ask<{ k: Int }> } {
   let _ = (perform Ask()).k;
   x
@@ -2684,6 +2696,8 @@ pub async fn main() -> {
   asyncDirectCoerce: Int,
   forwardPoly: Int,
   provideEscForward: Int,
+  invokeRunThunkAsk: Int,
+  invokeRunThunkPure: Int,
 } {
   let g = await asyncId((x: Int) => x);
   let asyncIdVal = g(42);
@@ -2710,6 +2724,10 @@ pub async fn main() -> {
   };
 
   let forwardPoly = await forwardPolyAsync(() => 77);
+  let invokeRunThunkAsk = provide { k: 42 } {
+    invokeGeneric(runThunk, needAskThunk)
+  };
+  let invokeRunThunkPure = invokeGeneric(runThunk, () => 99);
 
   {
     asyncIdVal,
@@ -2720,6 +2738,8 @@ pub async fn main() -> {
     asyncDirectCoerce,
     forwardPoly,
     provideEscForward: PROVIDE_ESC_CALL,
+    invokeRunThunkAsk,
+    invokeRunThunkPure,
   }
 }
 "#;
@@ -2732,5 +2752,7 @@ pub async fn main() -> {
     assert_eq!(res["asyncDirectCoerce"], 100);
     assert_eq!(res["forwardPoly"], 77);
     assert_eq!(res["provideEscForward"], 93);
+    assert_eq!(res["invokeRunThunkAsk"], 42);
+    assert_eq!(res["invokeRunThunkPure"], 99);
     Ok(())
 }

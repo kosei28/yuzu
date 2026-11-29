@@ -15,3 +15,41 @@ fn wrapAsk<..E>(g: () -> Int ! { Ask<{ a: Int }>, ..E }) -> Int ! { Ask<{ a: Int
 pub fn sneakyAsk<..R>(h: () -> Int ! { Ask<{ a: Int, ..R }> }) -> Int ! { Ask<{ a: Int }> } {
   wrapAsk(h) //~ ERROR E0401
 }
+
+fn wrapOpenThrow<..V1, ..E>(
+  _w: () -> Unit ! { Throw<[..V1]> },
+  g: () -> Int ! { Throw<[..V1]>, ..E },
+) -> Int ! { Throw<[..V1]>, ..E } {
+  g()
+}
+
+pub fn sneakyDropThrow<..V1, ..V2>(
+  w: () -> Unit ! { Throw<[..V1]> },
+  h: () -> Int ! { Throw<[..V2]> },
+) -> Int ! { Throw<[..V1]> } {
+  wrapOpenThrow(w, h) //~ ERROR E0402
+}
+
+fn sneakyMergeAsk<A, ..E>(
+  _a: A,
+  g1: () -> Unit ! { ..E },
+  g2: () -> Unit ! { Ask<{ val: A }>, ..E },
+) -> Unit ! { Ask<{ val: A }>, ..E } {
+  g1();
+  g2()
+}
+
+pub fn transmuteViaEffectMerge<A, B>(a: A) -> B {
+  let mut out: Option<B> = #None;
+  let readB = () => {
+    let b: B = (perform Ask()).val;
+    out = #Some(b);
+  };
+  provide { val: a } {
+    sneakyMergeAsk(a, readB, () => ()); //~ ERROR E0300
+  };
+  match out {
+    #Some(b) => b,
+    #None => transmuteViaEffectMerge(a),
+  }
+}

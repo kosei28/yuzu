@@ -27,3 +27,24 @@ pub fn transmuteAfterProvide<A, B>(a: A, witness: B) -> B {
     f({ tag: 0, val: a })
   }
 }
+
+fn runPoly<B, ..E>(cb: () -> B ! { ..E }) -> B ! { ..E } {
+  cb()
+}
+
+fn idAsk<B, ..R>(cb: () -> B ! { Ask<{ ..R }> }) -> () -> B ! { Ask<{ ..R }> } {
+  cb
+}
+
+pub fn transmuteViaPolyAskInfer<A, B>(a: A, witness: B) -> B {
+  let f = (cb) => {
+    provide { val: a } {
+      let out: B = runPoly(cb);
+      let _ = idAsk(cb);
+      out
+    }
+  };
+  provide { val: witness } {
+    f(() => (perform Ask()).val) //~ ERROR E0401
+  }
+}

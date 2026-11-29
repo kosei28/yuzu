@@ -2475,7 +2475,7 @@ impl Checker<'_> {
         merge_throw: bool,
         span: Span,
     ) {
-        let flat = self.unify.normalize_effect_row(eff);
+        let flat = self.normalize_and_validate_effect_row(eff, span);
         if merge_ask && let Some(ask_row) = &flat.ask {
             let rec = self.unify.normalize_record_row(ask_row);
             for (k, v) in rec.fields {
@@ -2549,8 +2549,14 @@ impl Checker<'_> {
                         req_ask.insert(k, (v, pspan));
                     }
                 }
-                if let RowTail::Param(tp) = rec.tail {
-                    req_open_ask.push((RowTail::Param(tp), pspan));
+                match rec.tail {
+                    RowTail::Param(tp) => {
+                        req_open_ask.push((RowTail::Param(tp), pspan));
+                    }
+                    RowTail::Infer(rv) => {
+                        self.unify.close_record_row_var(rv);
+                    }
+                    RowTail::Closed | RowTail::Error => {}
                 }
             }
             if let Some(vr) = resolved.throw {
@@ -3401,10 +3407,17 @@ impl Checker<'_> {
             self.unify(expected_norm, expr.ty, span);
             // Compute the target ABI AFTER unification so unpinned effect inference variables
             // (`..?ev`) in `expected` reflect their resolved ABI instead of stale `Pure`.
-            if expected_was_fn && let Some(target_rabi) = self.fn_abi_from_ty(expected_norm) {
-                let mut adapted = self.adapt_fn_expr(expr, &target_rabi);
-                adapted.ty = expected_norm;
-                return adapted;
+            // If `expected_norm` still carries an uncommitted `..?ev` where `actual` is `WithCtx`,
+            // pin `ev` rather than stripping `WithCtx -> Pure` prematurely.
+            if expected_was_fn {
+                if let Some(actual_rabi) = self.expr_runtime_abi(&expr) {
+                    self.pin_uncommitted_eff_vars_matching_actual(expected_norm, &actual_rabi);
+                }
+                if let Some(target_rabi) = self.fn_abi_from_ty(expected_norm) {
+                    let mut adapted = self.adapt_fn_expr(expr, &target_rabi);
+                    adapted.ty = expected_norm;
+                    return adapted;
+                }
             }
         }
         expr
@@ -4734,27 +4747,43 @@ impl Checker<'_> {
                         self.record_ask_field(field, req_ty, pspan);
                     }
                 }
-                if let RowTail::Param(tp) = rec.tail {
-                    let guaranteed = self.current_param_lacks.get(&tp);
-                    for &field in provided_fields.keys() {
-                        if !guaranteed.is_some_and(|s| s.contains(&field)) {
-                            let fname = self.interner.resolve(field).to_owned();
-                            self.state.diagnostics.push(
-                                Diagnostic::error(
-                                    ErrorCode::E0311,
-                                    format!(
-                                        "`provide` field `{fname}` may shadow a field in polymorphic `Ask` row tail"
-                                    ),
-                                )
-                                .with_primary_label(pspan, "row tail is not guaranteed to lack provided field"),
+                match rec.tail {
+                    RowTail::Param(tp) => {
+                        let guaranteed = self.current_param_lacks.get(&tp);
+                        for &field in provided_fields.keys() {
+                            if !guaranteed.is_some_and(|s| s.contains(&field)) {
+                                let fname = self.interner.resolve(field).to_owned();
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0311,
+                                        format!(
+                                            "`provide` field `{fname}` may shadow a field in polymorphic `Ask` row tail"
+                                        ),
+                                    )
+                                    .with_primary_label(pspan, "row tail is not guaranteed to lack provided field"),
+                                );
+                            }
+                        }
+                        propagated_ask = true;
+                        propagated_open_ask = true;
+                        self.ambient
+                            .ask_open_tails
+                            .push((RowTail::Param(tp), pspan));
+                    }
+                    RowTail::Infer(rv) => {
+                        for &field in provided_fields.keys() {
+                            self.enforce_row_lacks(
+                                rv,
+                                field,
+                                pspan,
+                                "`provide` field may shadow inferred `Ask` row tail field",
                             );
                         }
+                        propagated_ask = true;
+                        propagated_open_ask = true;
+                        self.ambient.ask_capture_vars.push((rv, pspan));
                     }
-                    propagated_ask = true;
-                    propagated_open_ask = true;
-                    self.ambient
-                        .ask_open_tails
-                        .push((RowTail::Param(tp), pspan));
+                    RowTail::Closed | RowTail::Error => {}
                 }
             }
             if let Some(vr) = resolved.throw {
@@ -4918,10 +4947,16 @@ impl Checker<'_> {
                 for (field, req_ty) in rec.fields {
                     self.record_ask_field(field, req_ty, pspan);
                 }
-                if let RowTail::Param(tp) = rec.tail {
-                    self.ambient
-                        .ask_open_tails
-                        .push((RowTail::Param(tp), pspan));
+                match rec.tail {
+                    RowTail::Param(tp) => {
+                        self.ambient
+                            .ask_open_tails
+                            .push((RowTail::Param(tp), pspan));
+                    }
+                    RowTail::Infer(rv) => {
+                        self.ambient.ask_capture_vars.push((rv, pspan));
+                    }
+                    RowTail::Closed | RowTail::Error => {}
                 }
             }
             if let Some(vr) = resolved.throw {
@@ -6460,20 +6495,108 @@ impl Checker<'_> {
         }
     }
 
-    fn async_task_err_ty(&mut self, norm_effects: &EffectRow) -> TyId {
+    fn normalize_and_validate_effect_row(&mut self, eff: &EffectRow, span: Span) -> EffectRow {
+        let ctx = UnifyCtx {
+            interner: self.interner,
+            transparent_scopes: &self.transparent_scopes,
+            param_lacks: &self.current_param_lacks,
+        };
+        self.unify.normalize_and_validate_effect_row(
+            &mut self.state.tys,
+            ctx,
+            eff,
+            span,
+            &mut self.state.diagnostics,
+        )
+    }
+
+    fn pin_fn_uncommitted_eff_var(&mut self, ty: TyId) {
+        let head = self.expand_head(ty);
+        if let TyKind::Fn { effects, .. } = self.state.tys.get(head).clone() {
+            let norm = self.unify.normalize_effect_row(&effects);
+            if norm.ask.is_none()
+                && let EffectTail::Infer(ev) = norm.tail
+            {
+                self.unify.pin_eff_var_with_ctx(ev);
+            }
+        }
+    }
+
+    fn pin_uncommitted_eff_vars_matching_actual(
+        &mut self,
+        expected_ty: TyId,
+        actual: &FnRuntimeAbi,
+    ) {
+        let head = self.expand_head(expected_ty);
+        let TyKind::Fn {
+            params,
+            ret,
+            effects,
+            ..
+        } = self.state.tys.get(head).clone()
+        else {
+            return;
+        };
+        if actual.abi == EffectAbi::WithCtx {
+            let norm = self.unify.normalize_effect_row(&effects);
+            if norm.ask.is_none()
+                && let EffectTail::Infer(ev) = norm.tail
+            {
+                self.unify.pin_eff_var_with_ctx(ev);
+            }
+        }
+        for (&p_ty, p_abi_opt) in params.iter().zip(&actual.param_abis) {
+            if matches!(p_abi_opt, Some((EffectAbi::WithCtx, _))) {
+                self.pin_fn_uncommitted_eff_var(p_ty);
+            }
+        }
+        if matches!(actual.ret_abi, Some((EffectAbi::WithCtx, _))) {
+            self.pin_fn_uncommitted_eff_var(ret);
+        }
+    }
+
+    fn async_task_err_ty(&mut self, norm_effects: &EffectRow, span: Span) -> TyId {
         match (&norm_effects.throw, norm_effects.tail) {
             (Some(vrow), eff_tail) => {
                 let mut flat = self.unify.normalize_variant_row(vrow);
-                if flat.tail == RowTail::Closed {
-                    match eff_tail {
-                        EffectTail::Param(tp) => flat.tail = RowTail::Param(tp),
-                        EffectTail::Infer(ev) => {
-                            let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
-                            self.unify.link_eff_var_throw_row(ev, rv);
-                            flat.tail = RowTail::Infer(rv);
-                        }
-                        EffectTail::Closed | EffectTail::Error => {}
+                match (flat.tail, eff_tail) {
+                    (RowTail::Closed, EffectTail::Param(tp)) => {
+                        flat.tail = RowTail::Param(tp);
                     }
+                    (RowTail::Closed, EffectTail::Infer(ev)) => {
+                        let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
+                        self.unify.link_eff_var_throw_row(ev, rv);
+                        flat.tail = RowTail::Infer(rv);
+                    }
+                    (RowTail::Infer(rv), EffectTail::Param(tp)) => {
+                        let r1 = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                            fx_index_map(),
+                            RowTail::Infer(rv),
+                        )));
+                        let r2 = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                            fx_index_map(),
+                            RowTail::Param(tp),
+                        )));
+                        self.unify_in_container(r1, r2, span);
+                        flat = self.unify.normalize_variant_row(&flat);
+                    }
+                    (RowTail::Infer(rv), EffectTail::Infer(ev)) => {
+                        self.unify.link_eff_var_throw_row(ev, rv);
+                    }
+                    (RowTail::Param(tp1), EffectTail::Param(tp2)) if tp1 != tp2 => {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0402,
+                                "`async` call cannot combine distinct polymorphic `Throw` row tail and `..E` effect tail into a single `Task` error type",
+                            )
+                            .with_primary_label(span, "conflicting polymorphic `Throw` tails in `Task`"),
+                        );
+                    }
+                    (RowTail::Param(_), EffectTail::Infer(ev)) => {
+                        self.unify
+                            .enforce_eff_var_no_throw(ev, span, &mut self.state.diagnostics);
+                    }
+                    _ => {}
                 }
                 if flat.cases.is_empty() && flat.tail == RowTail::Closed {
                     self.state.tys.never
@@ -6578,13 +6701,13 @@ impl Checker<'_> {
                 }
 
                 // Merge effects AFTER checking arguments so polymorphic HOF `..?e` resolves first!
-                let norm_effects = self.unify.normalize_effect_row(&effects);
+                let norm_effects = self.normalize_and_validate_effect_row(&effects, span);
                 // For `async` calls, `Ask` merges immediately while `Throw` moves into `Task<T, E>`
                 self.merge_effect_row_into_ambient(&norm_effects, true, !is_async, span);
 
                 let ret_norm = self.unify.normalize(&mut self.state.tys, ret);
                 let call_ty = if is_async {
-                    let err_ty = self.async_task_err_ty(&norm_effects);
+                    let err_ty = self.async_task_err_ty(&norm_effects, span);
                     self.state.tys.alloc(TyKind::Task {
                         ok: ret_norm,
                         err: err_ty,
@@ -8169,11 +8292,11 @@ impl Checker<'_> {
                     *arg_expr = self.adapt_fn_expr(moved, &target_rabi);
                 }
             }
-            let norm_effects = self.unify.normalize_effect_row(&spec_info.effects);
+            let norm_effects = self.normalize_and_validate_effect_row(&spec_info.effects, span);
             self.merge_effect_row_into_ambient(&norm_effects, true, !is_async, span);
             let ret_norm = self.unify.normalize(&mut self.state.tys, spec_info.ret);
             let call_ty = if is_async {
-                let err_ty = self.async_task_err_ty(&norm_effects);
+                let err_ty = self.async_task_err_ty(&norm_effects, span);
                 self.state.tys.alloc(TyKind::Task {
                     ok: ret_norm,
                     err: err_ty,
