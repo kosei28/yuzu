@@ -2401,6 +2401,11 @@ const CONST_APPLY: (() -> Int) -> Int = (f: () -> Int) => f();
 const CONST_APPLY_CALL: Int = CONST_APPLY(() => CONST_APPLY_TARGET);
 const CONST_APPLY_TARGET: Int = 88;
 
+const PROVIDE_FORWARD_CALL: Int = provide { f: () => PROVIDE_FORWARD_TARGET } {
+  (perform Ask()).f()
+};
+const PROVIDE_FORWARD_TARGET: Int = 91;
+
 pub mod M1 {
   pub const X: Int = M2::Y + 1;
 }
@@ -2465,6 +2470,7 @@ pub fn main() -> {
   boxCall: Int,
   curriedCall: Int,
   constApplyCall: Int,
+  provideForwardCall: Int,
   crossModConst: Int,
   modMangleAll: Array<Int>,
 } {
@@ -2532,6 +2538,7 @@ pub fn main() -> {
     boxCall: BOX_CALL,
     curriedCall: CURRIED_CALL,
     constApplyCall: CONST_APPLY_CALL,
+    provideForwardCall: PROVIDE_FORWARD_CALL,
     crossModConst: M1::X,
     modMangleAll: [A::b(), A::c, A__b(), A__c, A::B::d(), A::B__d()],
   }
@@ -2606,6 +2613,7 @@ console.log(JSON.stringify({{ ...res, protoIntact, protoOwn, protoObjIntact, pro
     assert_eq!(val["boxCall"], 55);
     assert_eq!(val["curriedCall"], 66);
     assert_eq!(val["constApplyCall"], 88);
+    assert_eq!(val["provideForwardCall"], 91);
     assert_eq!(val["crossModConst"], 10);
     assert_eq!(
         val["modMangleAll"],

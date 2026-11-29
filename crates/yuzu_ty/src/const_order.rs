@@ -45,6 +45,7 @@ pub fn analyze_module_consts(items: &[TirItem]) -> ModuleConstOrder<'_> {
             visited_deep_consts: fx_index_set(),
             visited_deep_locals: fx_index_set(),
             local_inits: fx_index_map(),
+            saw_call: false,
             out: fx_index_set(),
         };
         walker.walk_expr(&c.value, false);
@@ -159,15 +160,20 @@ struct ConstDepWalker<'a> {
     visited_deep_consts: FxIndexSet<DefId>,
     visited_deep_locals: FxIndexSet<LocalId>,
     local_inits: FxIndexMap<LocalId, Vec<&'a TirExpr>>,
+    saw_call: bool,
     out: FxIndexSet<usize>,
 }
 
 impl<'a> ConstDepWalker<'a> {
-    fn bind_pat(&mut self, pat: &TirPat, init: &'a TirExpr) {
+    fn bind_pat(&mut self, pat: &TirPat, init: &'a TirExpr, deep: bool) {
         let mut lids = Vec::new();
         collect_pat_locals(pat, &mut lids);
+        let any_visited = lids.iter().any(|l| self.visited_deep_locals.contains(l));
         for lid in lids {
             self.local_inits.entry(lid).or_default().push(init);
+        }
+        if !deep && any_visited {
+            self.walk_expr(init, true);
         }
     }
 
@@ -200,6 +206,7 @@ impl<'a> ConstDepWalker<'a> {
                 // Any runtime call during `const` init enters sticky `deep = true` mode for both
                 // the callee and every argument (covering curried calls, record/container-stored
                 // closures, const HOFs, extern HOFs, and recursive HOFs soundly).
+                self.saw_call = true;
                 self.walk_expr(callee, true);
                 for a in args {
                     self.walk_expr(a, true);
@@ -234,7 +241,7 @@ impl<'a> ConstDepWalker<'a> {
             } => {
                 self.walk_expr(scrutinee, deep);
                 for a in arms {
-                    self.bind_pat(&a.pat, scrutinee);
+                    self.bind_pat(&a.pat, scrutinee, deep);
                     if let Some(g) = &a.guard {
                         self.walk_expr(g, deep);
                     }
@@ -250,9 +257,12 @@ impl<'a> ConstDepWalker<'a> {
                 self.walk_expr(body, deep);
                 if let Some((lid, _)) = catch_binder {
                     self.local_inits.entry(*lid).or_default().push(body);
+                    if !deep && self.visited_deep_locals.contains(lid) {
+                        self.walk_expr(body, true);
+                    }
                 }
                 for a in arms {
-                    self.bind_pat(&a.pat, body);
+                    self.bind_pat(&a.pat, body, deep);
                     if let Some(g) = &a.guard {
                         self.walk_expr(g, deep);
                     }
@@ -260,8 +270,11 @@ impl<'a> ConstDepWalker<'a> {
                 }
             }
             TirExprKind::Provide { env, body, .. } => {
-                self.walk_expr(env, deep);
+                let prev_saw_call = std::mem::replace(&mut self.saw_call, false);
                 self.walk_expr(body, deep);
+                let body_called = self.saw_call;
+                self.saw_call = prev_saw_call || body_called;
+                self.walk_expr(env, deep || body_called);
             }
             TirExprKind::Record { spread, fields } => {
                 if let Some(s) = spread {
@@ -303,10 +316,11 @@ impl<'a> ConstDepWalker<'a> {
         match stmt {
             TirStmt::Let { pat, value, .. } => {
                 self.walk_expr(value, deep);
-                self.bind_pat(pat, value);
+                self.bind_pat(pat, value, deep);
             }
             TirStmt::Assign { target, value } => {
-                self.walk_expr(value, deep);
+                let effective_deep = deep || self.visited_deep_locals.contains(target);
+                self.walk_expr(value, effective_deep);
                 self.local_inits.entry(*target).or_default().push(value);
             }
             TirStmt::Expr(value) | TirStmt::Throw(value) | TirStmt::Detach { body: value } => {
@@ -319,7 +333,7 @@ impl<'a> ConstDepWalker<'a> {
             }
             TirStmt::For { pat, iter, body } => {
                 self.walk_expr(iter, deep);
-                self.bind_pat(pat, iter);
+                self.bind_pat(pat, iter, deep);
                 self.walk_expr(body, deep);
             }
             TirStmt::Return(None) | TirStmt::Break | TirStmt::Continue => {}

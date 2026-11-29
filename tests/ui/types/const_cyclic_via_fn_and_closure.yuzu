@@ -62,3 +62,32 @@ fn recHof(n: Int, cb: () -> Int) -> Int {
   }
 }
 const REC_HOF_B: Int = recHof(1, () => 0); //~ ERROR E0501
+
+// Reassigned `let mut` closure after an earlier call (direct & loop)
+const MUT_REASSIGN_X: Int = { //~ ERROR E0501
+  let mut f = () => 1;
+  let _ = f();
+  f = () => MUT_REASSIGN_X;
+  f()
+};
+
+const MUT_LOOP_Y: Int = { //~ ERROR E0501
+  let mut f = () => 1;
+  let mut i = 0;
+  while i < 2 {
+    let _ = f();
+    f = () => MUT_LOOP_Y;
+    i = i + 1;
+  }
+  0
+};
+
+// `provide` + `perform Ask()` closure invocation (direct & via helper fn)
+const PROVIDE_DIRECT_X: Int = provide { f: () => PROVIDE_DIRECT_X } { //~ ERROR E0501
+  (perform Ask()).f()
+};
+
+fn runAskThunk() -> Int ! { Ask<{ f: () -> Int }> } {
+  (perform Ask()).f()
+}
+const PROVIDE_HELPER_Y: Int = provide { f: () => PROVIDE_HELPER_Y } { runAskThunk() }; //~ ERROR E0501
