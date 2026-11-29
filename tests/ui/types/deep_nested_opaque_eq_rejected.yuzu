@@ -1,0 +1,13 @@
+// mode: check-fail
+
+pub mod Secret {
+  pub opaque type Token = Int;
+  pub fn make(n: Int) -> Token { n }
+}
+
+pub fn badDeepEq() -> Bool {
+  let t = Secret::make(1);
+  let a = [[[[[[[[[t]]]]]]]]];
+  let b = [[[[[[[[[t]]]]]]]]];
+  a == b //~ ERROR E0341
+}

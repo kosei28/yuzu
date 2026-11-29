@@ -1,0 +1,22 @@
+// mode: check-fail
+
+fn shadowRow<..R>(f: () -> Int ! { Ask<{ ..R }> }) -> Int ! { Ask<{ ..R }> } {
+  provide { x: "NOT_AN_INT" } {
+    f() //~ ERROR E0311
+  }
+}
+
+fn shadowEff<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  provide { x: "NOT_AN_INT" } {
+    f() //~ ERROR E0311
+  }
+}
+
+fn shadowViaOpenEnv<..R>(
+  env: { ..R },
+  f: () -> Int ! { Ask<{ x: Int }> },
+) -> Int ! { Ask<{ x: Int }> } {
+  provide env {
+    f() //~ ERROR E0311
+  }
+}

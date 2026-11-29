@@ -1,0 +1,74 @@
+// mode: check-fail
+
+fn askId(x: Int) -> Int ! { Ask<{ k: Int }> } {
+  let { k } = perform Ask();
+  x + k
+}
+
+fn boom(x: Int) -> Int ! { Throw<[#Boom]> } {
+  throw #Boom;
+  x
+}
+
+fn pureId(x: Int) -> Int {
+  x + 1
+}
+
+fn pureCb() -> Int ! { Ask<{ f: (Int) -> Int }> } {
+  let { f } = perform Ask();
+  f(41)
+}
+
+pub fn badProvideAbi() -> Int {
+  provide { k: 100 } {
+    provide { f: askId } {
+      pureCb() //~ ERROR E0401
+    }
+  }
+}
+
+pub fn badProvideThrowVariance() -> Int {
+  provide { f: boom } {
+    pureCb() //~ ERROR E0402
+  }
+}
+
+fn throwPure() -> Int ! { Throw<[#Fn((Int) -> Int)]> } {
+  throw #Fn(pureId);
+  0
+}
+
+fn catchWithCtx(
+  g: () -> Int ! { Throw<[#Fn((Int) -> Int ! { Ask<{ k: Int }> })]> },
+) -> Int ! { Ask<{ k: Int }> } {
+  try { g() } catch _ { #Fn(f) => f(41) }
+}
+
+pub fn badThrowPayloadAbi() -> Int {
+  provide { k: 100 } {
+    catchWithCtx(throwPure) //~ ERROR E0401
+  }
+}
+
+fn throwWithCtx() -> Int ! { Throw<[#Fn((Int) -> Int ! { Ask<{ k: Int }> })]> } {
+  throw #Fn((x: Int) => {
+    let { k } = perform Ask();
+    x + k
+  });
+  0
+}
+
+fn makeRunner<..E>() -> { run: (() -> Int ! { ..E }) -> Int ! { ..E } } ! { ..E } {
+  { run: (g) => g() }
+}
+
+fn badLatePolyThrowAbi() -> Int ! { Ask<{ k: Int }>, Throw<[#Fn((Int) -> Int ! { Ask<{ k: Int }> })]> } {
+  let r = makeRunner(); //~ ERROR E0401
+  if false {
+    let _ = throwWithCtx();
+  }
+  r.run(() => {
+    throw #Fn(pureId);
+    0
+  })
+}

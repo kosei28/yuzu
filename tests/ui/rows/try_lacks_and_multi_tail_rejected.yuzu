@@ -1,0 +1,34 @@
+// mode: check-fail
+
+fn throwV<..V>(f: () -> Int ! { Throw<[..V]> }) -> Int ! { Throw<[..V]> } {
+  try {
+    if false {
+      throw #Some(1);
+    }
+    f() //~ ERROR E0311
+  } catch _ {
+    #Some(n) => n,
+    other => { throw other; },
+  }
+}
+
+fn multiTail<..R1, ..R2>(
+  f: () -> Int ! { Throw<[..R1]> },
+  g: () -> Int ! { Throw<[..R2]> },
+) -> Int ! { Throw<[..R1]> } {
+  try { //~ ERROR E0311
+    let a = f();
+    let b = g();
+    a + b
+  } catch _ {
+    other => { throw other; },
+  }
+}
+
+fn inspectPolyEff<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  try { //~ ERROR E0402
+    f()
+  } catch _ {
+    other => match other {},
+  }
+}

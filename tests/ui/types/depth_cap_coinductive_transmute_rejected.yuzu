@@ -1,0 +1,23 @@
+// mode: check-fail
+
+type D1<T> = { a: T };
+type D2<T> = { a: D1<T> };
+type D3<T> = { a: D2<T> };
+type D4<T> = { a: D3<T> };
+type D5<T> = { a: D4<T> };
+type D6<T> = { a: D5<T> };
+type D7<T> = { a: D6<T> };
+type D8<T> = { a: D7<T> };
+
+type Trap<A, B> = [#Here(A) | #Swap(Trap<B, A>)];
+
+pub fn bad(x: Trap<D8<Int>, D8<String>>) -> Trap<D8<String>, D8<Int>> {
+  x //~ ERROR E0300
+}
+
+type P = (P) -> Int ! { Throw<[#Boom]> };
+type Q = (Q) -> Int;
+
+pub fn badCoinductiveContra(q: Q) -> P {
+  q //~ ERROR E0402
+}
