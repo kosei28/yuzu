@@ -2,9 +2,9 @@
 
 from "std:json" use Json;
 
-pub mod M {
+mod M {
   pub opaque type Secret = String;
-  fn parseJson(v: Json::Value) -> Secret ! { Throw<[#Bad]> } {
+  pub fn parseJson(v: Json::Value) -> Secret ! { Throw<[#Bad]> } {
     match v {
       #Str(s) => s,
       _ => { throw #Bad; },
@@ -16,6 +16,8 @@ pub mod M {
   }
 }
 
-pub fn outside() -> M::Secret ! { Throw<[#InvalidJson | #Bad]> } {
-  Json::decode<M::Secret>("\"forged\"") //~ ERROR E0502
+pub use M::Secret;
+
+pub fn outside() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
+  Json::decode<Secret>("\"forged\"") //~ ERROR E0502
 }

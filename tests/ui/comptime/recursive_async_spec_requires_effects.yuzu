@@ -1,0 +1,19 @@
+// mode: check-fail
+
+async fn sneaky<comptime T: type>(n: Int) -> Int {
+  if n == 0 {
+    let t = sneaky<T>(1); //~ ERROR E0503
+    detach {
+      let _ = await t;
+      ()
+    };
+    0
+  } else {
+    throw #Boom;
+    0
+  }
+}
+
+pub async fn main() -> Int ! { Throw<[#Boom]> } {
+  await sneaky<Int>(0)
+}

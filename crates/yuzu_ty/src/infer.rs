@@ -289,7 +289,7 @@ pub(crate) struct ProjectTypeState {
 }
 
 type SpecSccEntry = (SpecializeKey, DefId, usize);
-type SpecSccFrame = (u32, Vec<SpecSccEntry>);
+type SpecSccFrame = (u32, u32, Vec<SpecSccEntry>);
 
 pub(crate) struct Checker<'a> {
     pub(crate) hirs: &'a FxIndexMap<FileId, &'a ModuleHir>,
@@ -7225,9 +7225,35 @@ impl Checker<'_> {
             self.comptime
                 .reserve_specialization(&mut host, key.clone(), span)
         };
+        let target_is_async =
+            self.state.def_tys.get(&def_id).is_some_and(|&ty| {
+                matches!(self.state.tys.get(ty), TyKind::Fn { is_async: true, .. })
+            });
         let spec_info = match reserved {
             SpecializeReserve::Hit(hit) => {
                 if hit.in_progress && !hit.has_explicit_effects {
+                    if target_is_async {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0503,
+                                format!(
+                                    "recursive `async fn<comptime T: type>` `{orig_name}` requires an explicit effect signature"
+                                ),
+                            )
+                            .with_primary_label(
+                                span,
+                                "recursive specialized `async` call without explicit effects",
+                            )
+                            .with_note(
+                                "annotate the function with explicit effects (`! { ... }`) so the `Task` error type is known at recursive call sites",
+                            ),
+                        );
+                        return TirExpr {
+                            ty: self.state.tys.error,
+                            span,
+                            kind: TirExprKind::Error,
+                        };
+                    }
                     let started_barrier = self
                         .spec_barrier_depth
                         .get(&hit.spec_def_id)
@@ -7356,8 +7382,11 @@ impl Checker<'_> {
                     in_progress: true,
                     has_explicit_effects: has_explicit_eff,
                 };
-                self.spec_barrier_depth
-                    .insert(spec_def_id, self.effect_barrier_depth);
+                let started_barrier = self
+                    .spec_scc_stack
+                    .last()
+                    .map_or(self.effect_barrier_depth, |&(_, b, _)| b);
+                self.spec_barrier_depth.insert(spec_def_id, started_barrier);
                 self.comptime.record_specialization(key.clone(), stub);
 
                 let mut param_remap = fx_index_map();
@@ -7433,10 +7462,12 @@ impl Checker<'_> {
                     ret: norm_ret,
                     effects: final_effects,
                     abi: final_abi,
-                    in_progress: false,
+                    // Keep `in_progress: true` until `finalize_scc_group` actually runs at the
+                    // SCC frame root so mutually-recursive members cannot leak unfinalized effects
+                    // across closure/`detach`/`try`/`provide` barriers.
+                    in_progress: true,
                     has_explicit_effects: has_explicit_eff,
                 };
-                self.spec_barrier_depth.shift_remove(&spec_def_id);
                 let fn_idx = self.specialized_fns.len();
                 self.specialized_fns.push(TirFn {
                     def_id: spec_def_id,
@@ -7597,11 +7628,12 @@ impl Checker<'_> {
     }
 
     pub(crate) fn push_scc_frame(&mut self) {
-        self.spec_scc_stack.push((self.spec_depth, Vec::new()));
+        self.spec_scc_stack
+            .push((self.spec_depth, self.effect_barrier_depth, Vec::new()));
     }
 
     pub(crate) fn pop_and_finalize_scc_frame(&mut self, span: Span) {
-        if let Some((_, group)) = self.spec_scc_stack.pop()
+        if let Some((_, _, group)) = self.spec_scc_stack.pop()
             && !group.is_empty()
         {
             self.finalize_scc_group(group, span);
@@ -7615,9 +7647,10 @@ impl Checker<'_> {
         fn_idx: usize,
     ) {
         if self.spec_scc_stack.is_empty() {
-            self.spec_scc_stack.push((0, Vec::new()));
+            self.spec_scc_stack
+                .push((0, self.effect_barrier_depth, Vec::new()));
         }
-        if let Some((_, list)) = self.spec_scc_stack.last_mut() {
+        if let Some((_, _, list)) = self.spec_scc_stack.last_mut() {
             list.push((key, def_id, fn_idx));
         }
     }
@@ -7629,11 +7662,13 @@ impl Checker<'_> {
         let should_run = self
             .spec_scc_stack
             .last()
-            .is_some_and(|(base_depth, list)| *base_depth == self.spec_depth && !list.is_empty());
+            .is_some_and(|(base_depth, _, list)| {
+                *base_depth == self.spec_depth && !list.is_empty()
+            });
         if !should_run {
             return;
         }
-        if let Some((_, list)) = self.spec_scc_stack.last_mut() {
+        if let Some((_, _, list)) = self.spec_scc_stack.last_mut() {
             let group = std::mem::take(list);
             self.finalize_scc_group(group, span);
         }
@@ -7668,75 +7703,148 @@ impl Checker<'_> {
             }
         }
 
-        // Monotone fixpoint loop: propagate Ask (always) & Throw (unless inside catch-all try)
+        // Monotone fixpoint loop: propagate Ask (always) & Throw (unless inside catch-all try).
+        // Specializations with explicit `! { ... }` annotations must NOT be silently widened;
+        // any undeclared Ask/Throw propagated into them is a type error (`E0401`/`E0402`).
         let mut changed = true;
         let mut reported_mismatch: FxIndexSet<(usize, Symbol)> = fx_index_set();
+        let mut reported_undeclared_ask: FxIndexSet<(usize, Symbol)> = fx_index_set();
+        let mut reported_undeclared_throw: FxIndexSet<(usize, Symbol)> = fx_index_set();
         while changed {
             changed = false;
             for caller_pos in 0..infos.len() {
+                let caller_explicit = infos[caller_pos].3.has_explicit_effects;
+                let caller_name = self.interner.resolve(infos[caller_pos].3.name).to_owned();
                 let mut caller_eff = infos[caller_pos].3.effects.clone();
                 let mut grew = false;
                 for &(callee_pos, inside_catch_all) in &edges[caller_pos] {
                     let callee_eff = infos[callee_pos].3.effects.clone();
                     if let Some(ar) = &callee_eff.ask {
                         let rec = self.unify.normalize_record_row(ar);
-                        match &mut caller_eff.ask {
-                            Some(cur) => {
-                                for (k, v) in rec.fields {
-                                    if let Some(&prev) = cur.fields.get(&k) {
-                                        self.unify(prev, v, span);
-                                    } else {
-                                        cur.fields.insert(k, v);
-                                        grew = true;
-                                    }
+                        if caller_explicit {
+                            let decl_ask = caller_eff
+                                .ask
+                                .as_ref()
+                                .map(|r| self.unify.normalize_record_row(r));
+                            for (k, v) in rec.fields {
+                                if let Some(da) = &decl_ask
+                                    && let Some(&prev) = da.fields.get(&k)
+                                {
+                                    self.unify(prev, v, span);
+                                } else if reported_undeclared_ask.insert((caller_pos, k)) {
+                                    let fname = self.interner.resolve(k).to_owned();
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0401,
+                                            format!(
+                                                "undeclared `Ask` context field `{fname}` propagated via recursive specialization in `{caller_name}`"
+                                            ),
+                                        )
+                                        .with_primary_label(span, "undeclared `Ask` propagated"),
+                                    );
                                 }
                             }
-                            None if !rec.fields.is_empty() => {
-                                caller_eff.ask = Some(RecordRow::closed(rec.fields));
-                                grew = true;
+                        } else {
+                            match &mut caller_eff.ask {
+                                Some(cur) => {
+                                    for (k, v) in rec.fields {
+                                        if let Some(&prev) = cur.fields.get(&k) {
+                                            self.unify(prev, v, span);
+                                        } else {
+                                            cur.fields.insert(k, v);
+                                            grew = true;
+                                        }
+                                    }
+                                }
+                                None if !rec.fields.is_empty() => {
+                                    caller_eff.ask = Some(RecordRow::closed(rec.fields));
+                                    grew = true;
+                                }
+                                None => {}
                             }
-                            None => {}
                         }
                     }
                     if !inside_catch_all && let Some(vr) = &callee_eff.throw {
                         let var = self.unify.normalize_variant_row(vr);
-                        match &mut caller_eff.throw {
-                            Some(cur) => {
-                                for (tag, p) in var.cases {
-                                    if let Some(&prev) = cur.cases.get(&tag) {
-                                        match (prev, p) {
-                                            (Some(t1), Some(t2)) => self.unify(t1, t2, span),
-                                            (None, None) => {}
-                                            _ => {
-                                                if reported_mismatch.insert((caller_pos, tag)) {
-                                                    let tname =
-                                                        self.interner.resolve(tag).to_owned();
-                                                    self.state.diagnostics.push(
-                                                        Diagnostic::error(
-                                                            ErrorCode::E0312,
-                                                            format!(
-                                                                "variant tag `#{tname}` thrown with inconsistent payload across recursive specialization"
-                                                            ),
-                                                        )
-                                                        .with_primary_label(
-                                                            span,
-                                                            "payload mismatch",
+                        if caller_explicit {
+                            let decl_throw = caller_eff
+                                .throw
+                                .as_ref()
+                                .map(|v| self.unify.normalize_variant_row(v));
+                            for (tag, p) in var.cases {
+                                if let Some(dt) = &decl_throw
+                                    && let Some(&prev) = dt.cases.get(&tag)
+                                {
+                                    match (prev, p) {
+                                        (Some(t1), Some(t2)) => self.unify(t1, t2, span),
+                                        (None, None) => {}
+                                        _ => {
+                                            if reported_mismatch.insert((caller_pos, tag)) {
+                                                let tname = self.interner.resolve(tag).to_owned();
+                                                self.state.diagnostics.push(
+                                                    Diagnostic::error(
+                                                        ErrorCode::E0312,
+                                                        format!(
+                                                            "variant tag `#{tname}` thrown with inconsistent payload across recursive specialization"
                                                         ),
-                                                    );
-                                                }
+                                                    )
+                                                    .with_primary_label(span, "payload mismatch"),
+                                                );
                                             }
                                         }
-                                    } else {
-                                        cur.cases.insert(tag, p);
-                                        grew = true;
                                     }
+                                } else if reported_undeclared_throw.insert((caller_pos, tag)) {
+                                    let tname = self.interner.resolve(tag).to_owned();
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0402,
+                                            format!(
+                                                "undeclared `Throw` variant `#{tname}` propagated via recursive specialization in `{caller_name}`"
+                                            ),
+                                        )
+                                        .with_primary_label(span, "undeclared `Throw` propagated"),
+                                    );
                                 }
                             }
-                            None if !var.cases.is_empty() => {
-                                caller_eff.throw = Some(VariantRow::closed(var.cases));
-                                grew = true;
+                        } else {
+                            match &mut caller_eff.throw {
+                                Some(cur) => {
+                                    for (tag, p) in var.cases {
+                                        if let Some(&prev) = cur.cases.get(&tag) {
+                                            match (prev, p) {
+                                                (Some(t1), Some(t2)) => self.unify(t1, t2, span),
+                                                (None, None) => {}
+                                                _ => {
+                                                    if reported_mismatch.insert((caller_pos, tag)) {
+                                                        let tname =
+                                                            self.interner.resolve(tag).to_owned();
+                                                        self.state.diagnostics.push(
+                                                            Diagnostic::error(
+                                                                ErrorCode::E0312,
+                                                                format!(
+                                                                    "variant tag `#{tname}` thrown with inconsistent payload across recursive specialization"
+                                                                ),
+                                                            )
+                                                            .with_primary_label(
+                                                                span,
+                                                                "payload mismatch",
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            cur.cases.insert(tag, p);
+                                            grew = true;
+                                        }
+                                    }
+                                }
+                                None if !var.cases.is_empty() => {
+                                    caller_eff.throw = Some(VariantRow::closed(var.cases));
+                                    grew = true;
+                                }
+                                None => {}
                             }
-                            None => {}
                         }
                     }
                 }
@@ -7747,12 +7855,13 @@ impl Checker<'_> {
             }
         }
 
-        // Compute final ABIs, update cache, and patch every TirFn + Call + Provide in the group
+        // Compute final ABIs, update cache, clear barrier entries, and patch every TirFn + Call + Provide
         let mut final_abis: FxIndexMap<DefId, EffectAbi> = fx_index_map();
         for (key, def_id, fn_idx, mut info) in infos {
             let new_abi = info.effects.abi();
             info.abi = new_abi;
             info.in_progress = false;
+            self.spec_barrier_depth.shift_remove(&def_id);
             final_abis.insert(def_id, new_abi);
             self.specialized_fns[fn_idx].abi = new_abi;
             self.comptime.record_specialization(key, info);
