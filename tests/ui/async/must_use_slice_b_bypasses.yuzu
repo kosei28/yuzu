@@ -1,0 +1,132 @@
+// mode: check-fail
+
+async fn work() -> Int {
+  1
+}
+
+fn dummy() -> Unit {
+  ()
+}
+
+// 1a. Closure captures Task into nested unconsumed closure
+pub async fn closureNestedDrop() -> Unit {
+  let t = work();
+  let f = () => {
+    let g = () => t; //~ ERROR E0430
+  };
+  f();
+}
+
+// 1b. Closure captures Task and only consumes on one branch
+pub async fn closureBranchDrop(flag: Bool) -> Unit {
+  let t = work(); //~ ERROR E0430
+  let f = async () => {
+    if flag {
+      let _ = await t;
+    }
+  };
+  await f();
+}
+
+// 1c. Closure overwrites outer unconsumed `let mut` Task without consuming it
+pub async fn closureOverwriteOuter() -> Int {
+  let mut t = work();
+  let f = () => {
+    t = work(); //~ ERROR E0430
+  };
+  f();
+  await t
+}
+
+// 2a. `Assign` into non-Task-typed `let mut` local (`() -> Unit`) never checked at scope exit
+pub async fn assignClosureToMutLocal() -> Unit {
+  let t = work();
+  let mut f: () -> Task<Int, Never> = () => work();
+  let _ = await f();
+  f = () => t; //~ ERROR E0430
+}
+
+// 2b. `Assign` into non-Task-typed `let mut` only in `else` branch (tests `merge_from`)
+pub async fn assignClosureInElse(flag: Bool) -> Unit {
+  let t = work();
+  let mut f: () -> Unit = dummy;
+  if flag {
+    let _ = await t;
+  } else {
+    f = () => { //~ ERROR E0430
+      let _ = t; //~ ERROR E0430
+    };
+  }
+}
+
+// 3a. Tuple destructuring carrying closure-captured Task
+pub async fn tupleDestructureClosureDrop() -> Unit {
+  let t = work();
+  let (f, _) = (() => t, 1); //~ ERROR E0430
+}
+
+pub async fn tupleWildcardClosureDrop() -> Int {
+  let t = work();
+  let (_, x) = (() => t, 42); //~ ERROR E0430
+  x
+}
+
+// 3b. Record `.field` dropping sibling task-capturing closure
+pub async fn recordFieldDropsSiblingClosure() -> Int {
+  let t = work();
+  ({ f: () => t, x: 1 }).x //~ ERROR E0430
+}
+
+// 3c. Record spread overwriting task-capturing closure field
+pub async fn recordSpreadOverwritesClosure() -> Int {
+  let t = work();
+  let r = { f: () => t, x: 1 };
+  let r2 = { ...r, f: () => work() }; //~ ERROR E0430
+  await r2.f()
+}
+
+// 3d. `match` scrutinee wildcard / variant payload dropping task-capturing closure
+pub async fn matchWildcardClosureDrop() -> Unit {
+  let t = work();
+  match () => t {
+    _ => (), //~ ERROR E0430
+  }
+}
+
+pub async fn matchVariantClosureDrop() -> Unit {
+  let t = work();
+  match #Some(() => t) {
+    #Some(f) => (), //~ ERROR E0430
+    #None => (),
+  }
+}
+
+// 4a. Caught `throw` inside `try ... catch` abandoning `try`-local Task
+pub async fn tryCaughtThrowAbandonsTask() -> Int {
+  try {
+    let t = work(); //~ ERROR E0430
+    throw #Boom;
+    await t
+  } catch _ {
+    #Boom => 0,
+  }
+}
+
+// 4b. Nested `try` where `throw #OuterErr` bypasses inner `catch` to outer `try`
+pub async fn nestedTryOuterThrowAbandonsTask(flag: Bool) -> Int {
+  try {
+    let t = work(); //~ ERROR E0430
+    let _ = try {
+      if flag {
+        throw #InnerErr;
+      }
+      throw #OuterErr;
+      1
+    } catch _ {
+      #InnerErr => 2,
+    };
+    await t
+  } catch _ {
+    #OuterErr => 0,
+  }
+}

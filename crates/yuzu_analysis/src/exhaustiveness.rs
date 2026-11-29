@@ -5,8 +5,8 @@ use yuzu_base::{FxIndexSet, Interner, Span, Symbol, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::Literal;
 use yuzu_ty::{
-    RowTail, ScopeOwner, TirExpr, TirExprKind, TirItem, TirMatchArm, TirModule, TirPat, TirProject,
-    TirStmt, TyId, TyInterner, TyKind,
+    CanonTy, RowTail, ScopeOwner, TirExpr, TirExprKind, TirItem, TirMatchArm, TirModule, TirPat,
+    TirProject, TirStmt, TyId, TyInterner, TyKind, VariantRow,
 };
 
 /// Run exhaustiveness and unreachable-arm analysis across all modules in a [`TirProject`].
@@ -71,7 +71,18 @@ impl Analyzer<'_> {
                         .shift_remove(&ScopeOwner::InlineMod(m.def_id));
                 }
                 TirItem::Const(c) => self.walk_expr(&c.value),
-                TirItem::Fn(f) => self.walk_expr(&f.body),
+                TirItem::Fn(f) => {
+                    if f.transparent_scopes.is_empty() {
+                        self.walk_expr(&f.body);
+                    } else {
+                        let prev = std::mem::replace(
+                            &mut self.transparent_scopes,
+                            f.transparent_scopes.iter().copied().collect(),
+                        );
+                        self.walk_expr(&f.body);
+                        self.transparent_scopes = prev;
+                    }
+                }
                 TirItem::ExternBlock(_) => {}
             }
         }
@@ -346,6 +357,9 @@ impl Analyzer<'_> {
                 Some(w)
             }
             TyKind::Record(rec_row) => {
+                if !self.is_inhabited_root(col_ty) {
+                    return None;
+                }
                 // Collect ordered field keys mentioned in matrix or query row
                 let mut field_keys = fx_index_set();
                 collect_record_fields_in_col(matrix, &mut field_keys);
@@ -401,6 +415,27 @@ impl Analyzer<'_> {
                         Some(w)
                     }
                     Pat::Wild => {
+                        // When column 0 of `matrix` contains no explicit variant constructors
+                        // (it is either empty or all wildcards), expanding `vrow.cases` on a
+                        // recursive variant like `type Nat = [#Succ(Nat) | #Zero]` or
+                        // `type List = Option<(Int, List)>` would diverge indefinitely.
+                        // Instead, check inhabitedness via least-fixed-point induction and
+                        // delegate directly to `default_matrix`!
+                        if !col0_has_variant_constructors(matrix) {
+                            if !self.is_inhabited_root(col_ty) {
+                                return None;
+                            }
+                            let def_m = default_matrix(matrix);
+                            let mut w = self.find_witness(&def_m, &row[1..], rest_tys)?;
+                            let col_w = if matrix.is_empty() {
+                                self.shallow_variant_witness(&vrow)
+                            } else {
+                                Witness::Wild
+                            };
+                            w.insert(0, col_w);
+                            return Some(w);
+                        }
+
                         // Test every known case in the variant row
                         for (&tag, &case_pty) in &vrow.cases {
                             let mut new_tys = Vec::new();
@@ -464,6 +499,86 @@ impl Analyzer<'_> {
             },
         }
     }
+
+    /// Least-fixed-point inhabitedness check respecting `self.transparent_scopes`.
+    /// Returns `false` for `Never`, `Error`, empty closed variants, and purely cyclic
+    /// recursive types with no inhabited base case (e.g. `type Empty = [#Wrap(Empty)]`).
+    fn is_inhabited_root(&mut self, ty: TyId) -> bool {
+        let mut visiting = fx_index_set();
+        self.is_inhabited(ty, &mut visiting, 0)
+    }
+
+    fn is_inhabited(&mut self, ty: TyId, visiting: &mut FxIndexSet<CanonTy>, depth: u32) -> bool {
+        if depth >= 64 {
+            return true;
+        }
+        let head = self.tys.expand_head(ty, &self.transparent_scopes);
+        let key = self.tys.canonical_key(head, 8);
+        if !visiting.insert(key.clone()) {
+            // Inductive cycle with no base case yet -> false on this branch
+            return false;
+        }
+        let res = match self.tys.get(head).clone() {
+            TyKind::Never | TyKind::Error => false,
+            TyKind::Tuple(elems) => elems
+                .into_iter()
+                .all(|e| self.is_inhabited(e, visiting, depth + 1)),
+            TyKind::Record(rec_row) => rec_row
+                .fields
+                .values()
+                .all(|&f| self.is_inhabited(f, visiting, depth + 1)),
+            TyKind::Variant(vrow) => {
+                if vrow.tail != RowTail::Closed {
+                    true
+                } else {
+                    vrow.cases.values().any(|opt_pty| match opt_pty {
+                        None => true,
+                        Some(pty) => self.is_inhabited(*pty, visiting, depth + 1),
+                    })
+                }
+            }
+            _ => true,
+        };
+        visiting.shift_remove(&key);
+        res
+    }
+
+    /// Build a shallow, non-recursive witness for an empty-matrix variant column.
+    fn shallow_variant_witness(&mut self, vrow: &VariantRow) -> Witness {
+        // Prefer a payload-less base case if one exists, otherwise the first inhabited case
+        // with a shallow `_` payload witness so recursive variants never recurse here.
+        for (&tag, &case_pty) in &vrow.cases {
+            if case_pty.is_none() {
+                return Witness::Variant { tag, payload: None };
+            }
+        }
+        for (&tag, &case_pty) in &vrow.cases {
+            if let Some(pty) = case_pty
+                && self.is_inhabited_root(pty)
+            {
+                return Witness::Variant {
+                    tag,
+                    payload: Some(Box::new(Witness::Wild)),
+                };
+            }
+        }
+        if vrow.tail != RowTail::Closed {
+            Witness::OpenTail
+        } else {
+            Witness::Wild
+        }
+    }
+}
+
+fn col0_has_variant_constructors(matrix: &[Vec<Pat>]) -> bool {
+    for row in matrix {
+        for p0 in expand_or_pat(&row[0]) {
+            if matches!(p0, Pat::Variant { .. }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Simplified pattern representation for Maranget matrix operations.
@@ -497,7 +612,15 @@ fn lower_tir_pat(pat: &TirPat) -> Pat {
             Literal::Unit => Pat::Unit,
             Literal::Bool(b) => Pat::Bool(*b),
             Literal::Int(n) => Pat::Lit(LitKey::Int(*n)),
-            Literal::Float(f) => Pat::Lit(LitKey::FloatBits(f.to_bits())),
+            Literal::Float(f) => {
+                // JS `===` treats `-0.0 === 0.0` as `true`; canonicalize `-0.0` to `+0.0`
+                let bits = if *f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                Pat::Lit(LitKey::FloatBits(bits))
+            }
             Literal::BigInt(s) => Pat::Lit(LitKey::BigInt(s.clone())),
             Literal::String(s) => Pat::Lit(LitKey::String(s.clone())),
         },

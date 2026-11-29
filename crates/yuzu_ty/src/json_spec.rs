@@ -4,7 +4,7 @@
 use yuzu_base::{Span, Symbol, fx_index_map};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::{Literal, Visibility};
-use yuzu_resolve::{DefId, LocalId, StdBuiltinFn};
+use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn};
 
 use crate::comptime_api::{ComptimeHost, SpecializeKey, SpecializeReserve, SpecializedFnInfo};
 use crate::infer::Checker;
@@ -320,6 +320,7 @@ impl Checker<'_> {
             has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
+        let spec_scopes: Vec<ScopeOwner> = self.transparent_scopes.iter().copied().collect();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -329,6 +330,7 @@ impl Checker<'_> {
             params: vec![(raw_lid, raw_sym, self.state.tys.string)],
             ret_ty: target_ty,
             body,
+            transparent_scopes: spec_scopes,
         });
         self.comptime
             .record_specialization(key.clone(), info.clone());
@@ -423,6 +425,7 @@ impl Checker<'_> {
             has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
+        let spec_scopes: Vec<ScopeOwner> = self.transparent_scopes.iter().copied().collect();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -432,6 +435,7 @@ impl Checker<'_> {
             params: vec![(v_lid, v_sym, json_val_ty)],
             ret_ty: target_ty,
             body,
+            transparent_scopes: spec_scopes,
         });
         self.comptime
             .record_specialization(key.clone(), final_info.clone());
@@ -1439,6 +1443,7 @@ impl Checker<'_> {
             has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
+        let spec_scopes: Vec<ScopeOwner> = self.transparent_scopes.iter().copied().collect();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -1448,6 +1453,7 @@ impl Checker<'_> {
             params: vec![(val_lid, val_sym, target_ty)],
             ret_ty: self.state.tys.string,
             body,
+            transparent_scopes: spec_scopes,
         });
         self.comptime
             .record_specialization(key.clone(), info.clone());
@@ -1533,6 +1539,7 @@ impl Checker<'_> {
             has_explicit_effects: false,
         };
         let fn_idx = self.specialized_fns.len();
+        let spec_scopes: Vec<ScopeOwner> = self.transparent_scopes.iter().copied().collect();
         self.specialized_fns.push(TirFn {
             def_id: spec_def_id,
             name: fn_name,
@@ -1542,6 +1549,7 @@ impl Checker<'_> {
             params: vec![(val_lid, val_sym, target_ty)],
             ret_ty: json_val_ty,
             body,
+            transparent_scopes: spec_scopes,
         });
         self.comptime
             .record_specialization(key.clone(), final_info.clone());
