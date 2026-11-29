@@ -91,3 +91,13 @@ fn runAskThunk() -> Int ! { Ask<{ f: () -> Int }> } {
   (perform Ask()).f()
 }
 const PROVIDE_HELPER_Y: Int = provide { f: () => PROVIDE_HELPER_Y } { runAskThunk() }; //~ ERROR E0501
+
+// Closure escaped from `provide` via `let mut`
+const PROVIDE_ESCAPE_A: Int = { //~ ERROR E0501
+  let mut f: () -> Int = () => 0;
+  provide { cb: () => PROVIDE_ESCAPE_B } {
+    f = (perform Ask()).cb;
+  };
+  f()
+};
+const PROVIDE_ESCAPE_B: Int = PROVIDE_ESCAPE_A; //~ ERROR E0501

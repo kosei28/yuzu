@@ -1118,6 +1118,7 @@ impl Emitter<'_> {
             }
             TirExprKind::EffectAdapt {
                 inner,
+                is_async,
                 outer_abi,
                 inner_abi,
                 param_adapts,
@@ -1176,7 +1177,7 @@ impl Emitter<'_> {
                     callee: Box::new(callee),
                     args: forward_args,
                 };
-                let body = if let Some(FnReturnAdapt {
+                let (wrapper_async, body) = if let Some(FnReturnAdapt {
                     outer_abi: ret_out,
                     inner_abi: ret_in,
                     param_count,
@@ -1190,20 +1191,28 @@ impl Emitter<'_> {
                         *param_count,
                         "$r",
                     );
-                    vec![
-                        JsStmt::VarDecl {
-                            is_export: false,
-                            is_const: true,
-                            pat: JsPat::Ident(res_tmp),
-                            init: Some(call),
-                        },
-                        JsStmt::Return(Some(wrapped)),
-                    ]
+                    let init_expr = if *is_async {
+                        JsExpr::Await(Box::new(call))
+                    } else {
+                        call
+                    };
+                    (
+                        *is_async,
+                        vec![
+                            JsStmt::VarDecl {
+                                is_export: false,
+                                is_const: true,
+                                pat: JsPat::Ident(res_tmp),
+                                init: Some(init_expr),
+                            },
+                            JsStmt::Return(Some(wrapped)),
+                        ],
+                    )
                 } else {
-                    vec![JsStmt::Return(Some(call))]
+                    (false, vec![JsStmt::Return(Some(call))])
                 };
                 JsExpr::Arrow {
-                    is_async: false,
+                    is_async: wrapper_async,
                     params,
                     body,
                 }

@@ -1,0 +1,23 @@
+// mode: check-fail
+
+async fn runAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f()
+}
+
+pub fn bypassDetachTyped<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
+  let t: Task<Int, Never> = runAsync(f); //~ ERROR E0300
+  detach {
+    let _ = await t;
+  };
+}
+
+pub fn bypassDetachInferred<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
+  let t = runAsync(f);
+  detach { //~ ERROR E0421
+    let _ = await t;
+  };
+}
+
+pub fn makePoison<..E>(f: () -> Int ! { ..E }) -> Task<Int, Never> ! { ..E } {
+  runAsync(f) //~ ERROR E0300
+}

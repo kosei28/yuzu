@@ -42,6 +42,15 @@ enum EffVarState {
     Linked(EffectRow),
 }
 
+/// Conflict discovered when enforcing a `Lacks` label constraint on an already-linked row var.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RowLacksConflict {
+    /// The row variable was already linked to a concrete row containing the forbidden label.
+    AlreadyPresent,
+    /// The row variable was linked to a rigid polymorphic row parameter tail (`..R`/`..V`).
+    ParamTail(TypeParamId),
+}
+
 /// Union-Find unification engine for types (`?T`), Rémy rows (`..?r` / `..?v`), and effect rows (`..?e`).
 #[derive(Clone, Debug, Default)]
 pub struct UnifyTable {
@@ -146,6 +155,26 @@ impl UnifyTable {
         )
     }
 
+    /// Link an unbound effect inference variable to a fresh open `Throw` row variable `rv` plus a
+    /// fresh continuation effect variable (preserving any `WithCtx` pin), so `async fn<..E>` calls
+    /// propagate inferred `Throw` cases into `Task<T, E>` even when `..E` resolves later.
+    pub fn link_eff_var_throw_row(&mut self, ev: EffVarId, rv: RowVarId) {
+        let pinned = self.is_eff_var_pinned_with_ctx(ev);
+        let next_ev = if pinned {
+            self.fresh_eff_var_pinned_with_ctx()
+        } else {
+            self.fresh_eff_var()
+        };
+        self.link_eff_var(
+            ev,
+            EffectRow {
+                ask: None,
+                throw: Some(VariantRow::open(fx_index_map(), RowTail::Infer(rv))),
+                tail: EffectTail::Infer(next_ev),
+            },
+        );
+    }
+
     /// Compute the runtime Effect ABI for an [`EffectRow`], taking pinned `WithCtx` inference
     /// variables into account while leaving unpinned inference variables `Pure` until linked.
     #[must_use]
@@ -238,6 +267,9 @@ impl UnifyTable {
                                 for (&k, &v) in &flat_next.fields {
                                     cur.fields.entry(k).or_insert(v);
                                 }
+                                if cur.tail == RowTail::Closed {
+                                    cur.tail = flat_next.tail;
+                                }
                             }
                             None => ask = Some(flat_next),
                         }
@@ -248,6 +280,9 @@ impl UnifyTable {
                             Some(cur) => {
                                 for (&k, &v) in &flat_next.cases {
                                     cur.cases.entry(k).or_insert(v);
+                                }
+                                if cur.tail == RowTail::Closed {
+                                    cur.tail = flat_next.tail;
                                 }
                             }
                             None => throw = Some(flat_next),
@@ -262,27 +297,41 @@ impl UnifyTable {
     }
 
     /// Add a lacks label to a row variable, following any existing link chain to its current
-    /// unbound tail so constraints are never silently dropped on already-merged variables.
-    pub fn add_row_lacks(&mut self, var: RowVarId, label: Symbol) {
+    /// unbound tail and reporting a conflict if the label is already present or reaches a
+    /// rigid polymorphic row parameter tail.
+    pub fn add_row_lacks(&mut self, var: RowVarId, label: Symbol) -> Result<(), RowLacksConflict> {
         let mut cur = var;
         let mut visited = fx_index_set();
         while visited.insert(cur) {
             match self.row_vars.get_mut(cur.0 as usize) {
                 Some(RowVarState::Unbound { lacks, .. }) => {
                     lacks.insert(label);
-                    return;
+                    return Ok(());
                 }
-                Some(RowVarState::LinkedRecord(rec)) => match rec.tail {
-                    RowTail::Infer(next) => cur = next,
-                    _ => return,
-                },
-                Some(RowVarState::LinkedVariant(v)) => match v.tail {
-                    RowTail::Infer(next) => cur = next,
-                    _ => return,
-                },
-                None => return,
+                Some(RowVarState::LinkedRecord(rec)) => {
+                    if rec.fields.contains_key(&label) {
+                        return Err(RowLacksConflict::AlreadyPresent);
+                    }
+                    match rec.tail {
+                        RowTail::Infer(next) => cur = next,
+                        RowTail::Param(tp) => return Err(RowLacksConflict::ParamTail(tp)),
+                        RowTail::Closed | RowTail::Error => return Ok(()),
+                    }
+                }
+                Some(RowVarState::LinkedVariant(v)) => {
+                    if v.cases.contains_key(&label) {
+                        return Err(RowLacksConflict::AlreadyPresent);
+                    }
+                    match v.tail {
+                        RowTail::Infer(next) => cur = next,
+                        RowTail::Param(tp) => return Err(RowLacksConflict::ParamTail(tp)),
+                        RowTail::Closed | RowTail::Error => return Ok(()),
+                    }
+                }
+                None => return Ok(()),
             }
         }
+        Ok(())
     }
 
     /// Inspect lacks labels on an unbound row variable.

@@ -212,6 +212,7 @@ pub enum TirExprKind {
     /// including higher-order callback parameters and returned function values.
     EffectAdapt {
         inner: Box<TirExpr>,
+        is_async: bool,
         outer_abi: EffectAbi,
         inner_abi: EffectAbi,
         param_adapts: Vec<FnParamAdapt>,

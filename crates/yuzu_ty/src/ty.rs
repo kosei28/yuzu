@@ -518,6 +518,9 @@ impl TyInterner {
                                 for (&k, &v) in &sub_ask.fields {
                                     cur.fields.entry(k).or_insert(v);
                                 }
+                                if cur.tail == RowTail::Closed {
+                                    cur.tail = sub_ask.tail;
+                                }
                             }
                             None => ask = Some(sub_ask.clone()),
                         }
@@ -527,6 +530,9 @@ impl TyInterner {
                             Some(cur) => {
                                 for (&k, &v) in &sub_throw.cases {
                                     cur.cases.entry(k).or_insert(v);
+                                }
+                                if cur.tail == RowTail::Closed {
+                                    cur.tail = sub_throw.tail;
                                 }
                             }
                             None => throw = Some(sub_throw.clone()),

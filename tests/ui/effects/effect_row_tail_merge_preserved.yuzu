@@ -1,0 +1,17 @@
+// mode: check-fail
+
+fn wrapThrow<..E>(g: () -> Int ! { Throw<[#A]>, ..E }) -> Int ! { Throw<[#A]>, ..E } {
+  g()
+}
+
+pub fn sneakyThrow<..V>(h: () -> Int ! { Throw<[#A | ..V]> }) -> Int ! { Throw<[#A]> } {
+  wrapThrow(h) //~ ERROR E0402
+}
+
+fn wrapAsk<..E>(g: () -> Int ! { Ask<{ a: Int }>, ..E }) -> Int ! { Ask<{ a: Int }>, ..E } {
+  g()
+}
+
+pub fn sneakyAsk<..R>(h: () -> Int ! { Ask<{ a: Int, ..R }> }) -> Int ! { Ask<{ a: Int }> } {
+  wrapAsk(h) //~ ERROR E0401
+}

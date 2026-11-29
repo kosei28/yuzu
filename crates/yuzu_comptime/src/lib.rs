@@ -24,6 +24,46 @@ use yuzu_ty::{
 };
 
 const MAX_SAFE_INT: i128 = 9_007_199_254_740_991;
+const MAX_COMPTIME_VALUE_NODES: usize = 65_536;
+const MAX_COMPTIME_TOTAL_NODES: usize = 524_288;
+
+fn count_value_nodes(val: &ComptimeValue, limit: usize) -> Option<usize> {
+    let mut count = 0usize;
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        count += 1;
+        if count > limit {
+            return None;
+        }
+        match cur {
+            ComptimeValue::Variant {
+                payload: Some(p), ..
+            }
+            | ComptimeValue::Opaque { inner: p, .. } => stack.push(p),
+            ComptimeValue::Tuple(xs) | ComptimeValue::Array(xs) => {
+                for x in xs {
+                    stack.push(x);
+                }
+            }
+            ComptimeValue::Record(fields) => {
+                for v in fields.values() {
+                    stack.push(v);
+                }
+            }
+            ComptimeValue::Unit
+            | ComptimeValue::Bool(_)
+            | ComptimeValue::Int(_)
+            | ComptimeValue::Float(_)
+            | ComptimeValue::BigInt(_)
+            | ComptimeValue::String(_)
+            | ComptimeValue::Variant { payload: None, .. }
+            | ComptimeValue::TypeVal(_)
+            | ComptimeValue::FieldMeta { .. }
+            | ComptimeValue::VariantMeta { .. } => {}
+        }
+    }
+    Some(count)
+}
 
 /// Default deterministic CTFE interpreter & specialization cache injected by `yuzu_driver`.
 #[derive(Clone, Debug)]
@@ -34,6 +74,7 @@ pub struct DefaultComptimeEngine {
     eval_in_progress_consts: Vec<DefId>,
     call_depth: u32,
     call_stack: Vec<(String, Span)>,
+    allocated_nodes: usize,
 }
 
 impl Default for DefaultComptimeEngine {
@@ -52,6 +93,7 @@ impl DefaultComptimeEngine {
             eval_in_progress_consts: Vec::new(),
             call_depth: 0,
             call_stack: Vec::new(),
+            allocated_nodes: 0,
         }
     }
 }
@@ -165,6 +207,29 @@ impl ComptimeEngine for DefaultComptimeEngine {
 }
 
 impl DefaultComptimeEngine {
+    fn charge_value_nodes(
+        &mut self,
+        host: &mut ComptimeHost<'_>,
+        val: &ComptimeValue,
+        span: Span,
+    ) -> bool {
+        let remaining_total = MAX_COMPTIME_TOTAL_NODES.saturating_sub(self.allocated_nodes);
+        let limit = MAX_COMPTIME_VALUE_NODES.min(remaining_total);
+        if let Some(count) = count_value_nodes(val, limit) {
+            self.allocated_nodes = self.allocated_nodes.saturating_add(count);
+            true
+        } else {
+            host.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0501,
+                    "comptime value size limit exceeded (possible exponential value growth)",
+                )
+                .with_primary_label(span, "comptime value memory budget exceeded"),
+            );
+            false
+        }
+    }
+
     fn step(&mut self, host: &mut ComptimeHost<'_>, span: Span) -> bool {
         if self.budget.consume_step() {
             return true;
@@ -332,6 +397,9 @@ impl DefaultComptimeEngine {
                 match res {
                     Res::Local(lid) => {
                         if let Some(v) = env.locals.get(&lid) {
+                            if !self.charge_value_nodes(host, v, span) {
+                                return EvalFlow::Error;
+                            }
                             EvalFlow::Value(v.clone())
                         } else {
                             host.diagnostics.push(
@@ -363,7 +431,25 @@ impl DefaultComptimeEngine {
                     }
                     Res::Def(DefKind::Const, def_id) => {
                         if let Some(v) = self.const_cache.get(&def_id) {
-                            return EvalFlow::Value(v.clone());
+                            let remaining_total =
+                                MAX_COMPTIME_TOTAL_NODES.saturating_sub(self.allocated_nodes);
+                            let limit = MAX_COMPTIME_VALUE_NODES.min(remaining_total);
+                            match count_value_nodes(v, limit) {
+                                Some(n) => {
+                                    self.allocated_nodes = self.allocated_nodes.saturating_add(n);
+                                    return EvalFlow::Value(v.clone());
+                                }
+                                None => {
+                                    host.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0501,
+                                            "comptime value size limit exceeded (possible exponential value growth)",
+                                        )
+                                        .with_primary_label(span, "comptime value memory budget exceeded"),
+                                    );
+                                    return EvalFlow::Error;
+                                }
+                            }
                         }
                         if self.eval_in_progress_consts.contains(&def_id)
                             || host.checking_defs.contains(&def_id)

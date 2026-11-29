@@ -2622,3 +2622,115 @@ console.log(JSON.stringify({{ ...res, protoIntact, protoOwn, protoObjIntact, pro
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn e2e_slice_a_effect_abi_async_and_const_soundness() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+async fn asyncId<..E>(f: (Int) -> Int ! { ..E }) -> (Int) -> Int ! { ..E } {
+  f
+}
+
+fn needAsk(x: Int) -> Int ! { Ask<{ k: Int }> } {
+  x + (perform Ask()).k
+}
+
+fn callIt<..E>(f: (Int) -> Int ! { ..E }, x: Int) -> Int ! { ..E } {
+  f(x)
+}
+
+fn runCb<..E>(cb: (Int) -> Int ! { ..E }) -> Int ! { ..E } {
+  cb(42)
+}
+
+fn idAsk(x: Int) -> Int ! { Ask<{ k: Int }> } {
+  let _ = (perform Ask()).k;
+  x
+}
+
+async fn makePure() -> (Int) -> Int {
+  (x) => x + 1
+}
+
+async fn runAsyncMaker(
+  make: async () -> (Int) -> Int ! { Ask<{ k: Int }> },
+) -> Int ! { Ask<{ k: Int }> } {
+  let g = await make();
+  g(41)
+}
+
+async fn runPolyAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f()
+}
+
+async fn forwardPolyAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  await runPolyAsync(f)
+}
+
+const PROVIDE_ESC_CALL: Int = {
+  let mut f: () -> Int = () => 0;
+  provide { cb: () => PROVIDE_ESC_TARGET } {
+    f = (perform Ask()).cb;
+  };
+  f()
+};
+const PROVIDE_ESC_TARGET: Int = 93;
+
+pub async fn main() -> {
+  asyncIdVal: Int,
+  namedWithCtxHof: Int,
+  unannotClosureAsk: Int,
+  unannotClosurePure: Int,
+  asyncRetAdapt: Int,
+  asyncDirectCoerce: Int,
+  forwardPoly: Int,
+  provideEscForward: Int,
+} {
+  let g = await asyncId((x: Int) => x);
+  let asyncIdVal = g(42);
+
+  let namedWithCtxHof = provide { k: 10 } {
+    callIt(needAsk, 5)
+  };
+
+  let hof = (cb) => runCb(cb);
+  let unannotClosureAsk = provide { k: 1 } {
+    hof(idAsk)
+  };
+  let hof2 = (cb) => runCb(cb);
+  let unannotClosurePure = hof2((x: Int) => x + 1);
+
+  let asyncRetAdapt = provide { k: 0 } {
+    await runAsyncMaker(makePure)
+  };
+
+  let coerced: async () -> (Int) -> Int ! { Ask<{ k: Int }> } = makePure;
+  let g2 = await coerced();
+  let asyncDirectCoerce = provide { k: 0 } {
+    g2(99)
+  };
+
+  let forwardPoly = await forwardPolyAsync(() => 77);
+
+  {
+    asyncIdVal,
+    namedWithCtxHof,
+    unannotClosureAsk,
+    unannotClosurePure,
+    asyncRetAdapt,
+    asyncDirectCoerce,
+    forwardPoly,
+    provideEscForward: PROVIDE_ESC_CALL,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice_a_effect_abi_soundness", src)?;
+    assert_eq!(res["asyncIdVal"], 42);
+    assert_eq!(res["namedWithCtxHof"], 15);
+    assert_eq!(res["unannotClosureAsk"], 42);
+    assert_eq!(res["unannotClosurePure"], 43);
+    assert_eq!(res["asyncRetAdapt"], 42);
+    assert_eq!(res["asyncDirectCoerce"], 100);
+    assert_eq!(res["forwardPoly"], 77);
+    assert_eq!(res["provideEscForward"], 93);
+    Ok(())
+}

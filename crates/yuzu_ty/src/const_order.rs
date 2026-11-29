@@ -45,6 +45,7 @@ pub fn analyze_module_consts(items: &[TirItem]) -> ModuleConstOrder<'_> {
             visited_deep_consts: fx_index_set(),
             visited_deep_locals: fx_index_set(),
             local_inits: fx_index_map(),
+            active_provide_envs: Vec::new(),
             saw_call: false,
             out: fx_index_set(),
         };
@@ -160,20 +161,32 @@ struct ConstDepWalker<'a> {
     visited_deep_consts: FxIndexSet<DefId>,
     visited_deep_locals: FxIndexSet<LocalId>,
     local_inits: FxIndexMap<LocalId, Vec<&'a TirExpr>>,
+    active_provide_envs: Vec<&'a TirExpr>,
     saw_call: bool,
     out: FxIndexSet<usize>,
 }
 
 impl<'a> ConstDepWalker<'a> {
+    fn record_local_init(&mut self, lid: LocalId, init: &'a TirExpr, deep: bool) {
+        let entry = self.local_inits.entry(lid).or_default();
+        entry.push(init);
+        for &penv in &self.active_provide_envs {
+            entry.push(penv);
+        }
+        if !deep && self.visited_deep_locals.contains(&lid) {
+            self.walk_expr(init, true);
+            let penvs = self.active_provide_envs.clone();
+            for penv in penvs {
+                self.walk_expr(penv, true);
+            }
+        }
+    }
+
     fn bind_pat(&mut self, pat: &TirPat, init: &'a TirExpr, deep: bool) {
         let mut lids = Vec::new();
         collect_pat_locals(pat, &mut lids);
-        let any_visited = lids.iter().any(|l| self.visited_deep_locals.contains(l));
         for lid in lids {
-            self.local_inits.entry(lid).or_default().push(init);
-        }
-        if !deep && any_visited {
-            self.walk_expr(init, true);
+            self.record_local_init(lid, init, deep);
         }
     }
 
@@ -256,10 +269,7 @@ impl<'a> ConstDepWalker<'a> {
             } => {
                 self.walk_expr(body, deep);
                 if let Some((lid, _)) = catch_binder {
-                    self.local_inits.entry(*lid).or_default().push(body);
-                    if !deep && self.visited_deep_locals.contains(lid) {
-                        self.walk_expr(body, true);
-                    }
+                    self.record_local_init(*lid, body, deep);
                 }
                 for a in arms {
                     self.bind_pat(&a.pat, body, deep);
@@ -271,7 +281,9 @@ impl<'a> ConstDepWalker<'a> {
             }
             TirExprKind::Provide { env, body, .. } => {
                 let prev_saw_call = std::mem::replace(&mut self.saw_call, false);
+                self.active_provide_envs.push(env);
                 self.walk_expr(body, deep);
+                self.active_provide_envs.pop();
                 let body_called = self.saw_call;
                 self.saw_call = prev_saw_call || body_called;
                 self.walk_expr(env, deep || body_called);
@@ -305,10 +317,15 @@ impl<'a> ConstDepWalker<'a> {
             | TirExprKind::EffectAdapt { inner, .. } => {
                 self.walk_expr(inner, deep);
             }
-            TirExprKind::Literal(_)
-            | TirExprKind::StdBuiltin(_)
-            | TirExprKind::PerformAsk
-            | TirExprKind::Error => {}
+            TirExprKind::PerformAsk => {
+                if deep {
+                    let penvs = self.active_provide_envs.clone();
+                    for penv in penvs {
+                        self.walk_expr(penv, true);
+                    }
+                }
+            }
+            TirExprKind::Literal(_) | TirExprKind::StdBuiltin(_) | TirExprKind::Error => {}
         }
     }
 
@@ -321,7 +338,7 @@ impl<'a> ConstDepWalker<'a> {
             TirStmt::Assign { target, value } => {
                 let effective_deep = deep || self.visited_deep_locals.contains(target);
                 self.walk_expr(value, effective_deep);
-                self.local_inits.entry(*target).or_default().push(value);
+                self.record_local_init(*target, value, effective_deep);
             }
             TirStmt::Expr(value) | TirStmt::Throw(value) | TirStmt::Detach { body: value } => {
                 self.walk_expr(value, deep);
