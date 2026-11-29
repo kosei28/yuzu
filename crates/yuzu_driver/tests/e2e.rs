@@ -2826,6 +2826,17 @@ async fn work(n: Int) -> Int {
   n
 }
 
+async fn shortCircuitDivergeOk(flag: Bool) -> Int ! { Throw<[#Boom]> } {
+  let mut t = work(1);
+  let _ = await t;
+  let _ = flag && {
+    t = work(2);
+    throw #Boom;
+    true
+  };
+  0
+}
+
 async fn mustUsePositiveFlows() -> Int {
   let t1 = work(10);
   let pair = (() => t1, 99);
@@ -2854,7 +2865,34 @@ async fn mustUsePositiveFlows() -> Int {
     #OuterErr => -1,
   };
 
-  a + b + c
+  // Positive: nested closure returning closure properly consumed
+  let t4 = work(3);
+  let make = () => () => t4;
+  let f4 = make();
+  let d = await f4();
+
+  // Positive: stale carry cleared on consume before branch merge (Reviewer #6)
+  let t5 = work(4);
+  let t6 = work(6);
+  let mut p = (() => t5, () => work(0));
+  let (f5, _) = p;
+  let e1 = await f5();
+  if true {
+    p = (() => work(0), () => t6);
+  } else {
+    let _ = await t6;
+  }
+  let (_, f6) = p;
+  let e2 = await f6();
+
+  // Positive: short-circuit `&&` with diverging RHS does not pollute post-state (Reviewer #7)
+  let e3 = try {
+    await shortCircuitDivergeOk(false)
+  } catch _ {
+    #Boom => -1,
+  };
+
+  a + b + c + d + e1 + e2 + e3
 }
 
 pub async fn main() -> {
@@ -2889,7 +2927,7 @@ pub async fn main() -> {
     assert_eq!(res["negZero3"], 2);
     assert_eq!(res["opaqueComptimeA"], 15);
     assert_eq!(res["opaqueComptimeB"], 27);
-    assert_eq!(res["mustUseSum"], 47);
+    assert_eq!(res["mustUseSum"], 60);
 
     // Also test cross-file `fn<comptime U: type>` matching its own file's `opaque type`!
     let tmp = std::env::temp_dir().join(format!(

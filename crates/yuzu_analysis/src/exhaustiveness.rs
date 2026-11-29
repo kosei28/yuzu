@@ -5,8 +5,9 @@ use yuzu_base::{FxIndexSet, Interner, Span, Symbol, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::Literal;
 use yuzu_ty::{
-    CanonTy, RowTail, ScopeOwner, TirExpr, TirExprKind, TirItem, TirMatchArm, TirModule, TirPat,
-    TirProject, TirStmt, TyId, TyInterner, TyKind, VariantRow,
+    CanonArg, CanonRecordRow, CanonTy, CanonVariantRow, RowTail, ScopeOwner, TirExpr, TirExprKind,
+    TirItem, TirMatchArm, TirModule, TirPat, TirProject, TirStmt, TyId, TyInterner, TyKind,
+    VariantRow,
 };
 
 /// Run exhaustiveness and unreachable-arm analysis across all modules in a [`TirProject`].
@@ -357,7 +358,7 @@ impl Analyzer<'_> {
                 Some(w)
             }
             TyKind::Record(rec_row) => {
-                if !self.is_inhabited_root(col_ty) {
+                if !self.is_inhabited_root(col_tys[0]) {
                     return None;
                 }
                 // Collect ordered field keys mentioned in matrix or query row
@@ -422,7 +423,7 @@ impl Analyzer<'_> {
                         // Instead, check inhabitedness via least-fixed-point induction and
                         // delegate directly to `default_matrix`!
                         if !col0_has_variant_constructors(matrix) {
-                            if !self.is_inhabited_root(col_ty) {
+                            if !self.is_inhabited_root(col_tys[0]) {
                                 return None;
                             }
                             let def_m = default_matrix(matrix);
@@ -512,13 +513,48 @@ impl Analyzer<'_> {
         if depth >= 64 {
             return true;
         }
-        let head = self.tys.expand_head(ty, &self.transparent_scopes);
-        let key = self.tys.canonical_key(head, 8);
-        if !visiting.insert(key.clone()) {
-            // Inductive cycle with no base case yet -> false on this branch
-            return false;
-        }
-        let res = match self.tys.get(head).clone() {
+        // Structural `Arena<TyKind>` nodes are acyclic — cycles can ONLY pass through
+        // `TyKind::Alias` or transparent `TyKind::Opaque` definitions. Only track cycle keys
+        // at those named indirections (and never treat a `DepthCap`-truncated key as a cycle)
+        // so deeply nested non-recursive types (depth >= 9) never falsely report uninhabited!
+        match self.tys.get(ty).clone() {
+            TyKind::Alias { def_id, args } => {
+                let Some(info) = self.tys.alias_defs.get(&def_id).cloned() else {
+                    return true;
+                };
+                let key = self.tys.canonical_key(ty, 16);
+                let track_cycle = !canon_ty_has_depth_cap(&key);
+                if track_cycle && !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let expanded = self.tys.substitute(info.target, &info.type_params, &args);
+                let res = self.is_inhabited(expanded, visiting, depth + 1);
+                if track_cycle {
+                    visiting.shift_remove(&key);
+                }
+                res
+            }
+            TyKind::Opaque { def_id, args } => {
+                let Some(info) = self.tys.opaque_defs.get(&def_id).cloned() else {
+                    return true;
+                };
+                if !self.transparent_scopes.contains(&info.owner) {
+                    return true;
+                }
+                let key = self.tys.canonical_key(ty, 16);
+                let track_cycle = !canon_ty_has_depth_cap(&key);
+                if track_cycle && !visiting.insert(key.clone()) {
+                    return false;
+                }
+                let expanded = self
+                    .tys
+                    .substitute(info.underlying, &info.type_params, &args);
+                let res = self.is_inhabited(expanded, visiting, depth + 1);
+                if track_cycle {
+                    visiting.shift_remove(&key);
+                }
+                res
+            }
             TyKind::Never | TyKind::Error => false,
             TyKind::Tuple(elems) => elems
                 .into_iter()
@@ -538,9 +574,7 @@ impl Analyzer<'_> {
                 }
             }
             _ => true,
-        };
-        visiting.shift_remove(&key);
-        res
+        }
     }
 
     /// Build a shallow, non-recursive witness for an empty-matrix variant column.
@@ -579,6 +613,61 @@ fn col0_has_variant_constructors(matrix: &[Vec<Pat>]) -> bool {
         }
     }
     false
+}
+
+fn canon_arg_has_depth_cap(arg: &CanonArg) -> bool {
+    match arg {
+        CanonArg::Type(t) => canon_ty_has_depth_cap(t),
+        CanonArg::RecordRow(fs, _) => fs.iter().any(|(_, t)| canon_ty_has_depth_cap(t)),
+        CanonArg::VariantRow(cs, _) => cs
+            .iter()
+            .any(|(_, opt_t)| opt_t.as_ref().is_some_and(canon_ty_has_depth_cap)),
+        CanonArg::RowTail(_) => false,
+    }
+}
+
+fn canon_record_row_has_depth_cap(r: &CanonRecordRow) -> bool {
+    r.0.iter().any(|(_, t)| canon_ty_has_depth_cap(t))
+}
+
+fn canon_variant_row_has_depth_cap(v: &CanonVariantRow) -> bool {
+    v.0.iter()
+        .any(|(_, opt_t)| opt_t.as_ref().is_some_and(canon_ty_has_depth_cap))
+}
+
+fn canon_ty_has_depth_cap(ct: &CanonTy) -> bool {
+    match ct {
+        CanonTy::DepthCap => true,
+        CanonTy::Tuple(xs) => xs.iter().any(canon_ty_has_depth_cap),
+        CanonTy::Array(e) => canon_ty_has_depth_cap(e),
+        CanonTy::Dict(k, v) | CanonTy::Task(k, v) => {
+            canon_ty_has_depth_cap(k) || canon_ty_has_depth_cap(v)
+        }
+        CanonTy::Record(fs, _) => fs.iter().any(|(_, t)| canon_ty_has_depth_cap(t)),
+        CanonTy::Variant(cs, _) => cs
+            .iter()
+            .any(|(_, opt_t)| opt_t.as_ref().is_some_and(canon_ty_has_depth_cap)),
+        CanonTy::Fn(_, ps, ret, ask, throw, _) => {
+            ps.iter().any(canon_ty_has_depth_cap)
+                || canon_ty_has_depth_cap(ret)
+                || ask.as_ref().is_some_and(canon_record_row_has_depth_cap)
+                || throw.as_ref().is_some_and(canon_variant_row_has_depth_cap)
+        }
+        CanonTy::Opaque(_, args) | CanonTy::Extern(_, args) | CanonTy::Alias(_, args) => {
+            args.iter().any(canon_arg_has_depth_cap)
+        }
+        CanonTy::Unit
+        | CanonTy::Never
+        | CanonTy::Bool
+        | CanonTy::Int
+        | CanonTy::Float
+        | CanonTy::BigInt
+        | CanonTy::String
+        | CanonTy::Unknown
+        | CanonTy::Param(_)
+        | CanonTy::Infer(_)
+        | CanonTy::Error => false,
+    }
 }
 
 /// Simplified pattern representation for Maranget matrix operations.

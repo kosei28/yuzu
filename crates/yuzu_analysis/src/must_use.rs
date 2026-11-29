@@ -8,8 +8,8 @@
 use yuzu_base::{FxIndexMap, FxIndexSet, Interner, Span, Symbol, fx_index_map, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_ty::{
-    CanonTy, LocalId, ResolvedBinOp, TirExpr, TirExprKind, TirItem, TirModule, TirPat, TirProject,
-    TirStmt, TyId, TyInterner, TyKind,
+    CanonTy, LocalId, ResolvedBinOp, RowTail, TirExpr, TirExprKind, TirItem, TirModule, TirPat,
+    TirProject, TirStmt, TyId, TyInterner, TyKind,
 };
 
 /// Run `Task<T, E>` Must-Use analysis across all modules in a [`TirProject`].
@@ -54,6 +54,7 @@ fn check_must_use_module_with_tys(
         local_names: fx_index_map(),
         loop_stack: Vec::new(),
         try_stack: Vec::new(),
+        current_return_carry: TaskCarry::None,
         suppress_diagnostics: false,
     };
     checker.walk_items(&module.items);
@@ -167,6 +168,9 @@ enum TaskCarry {
     None,
     /// Value itself (or unknown part of it) carries a captured `Task` obligation.
     Opaque,
+    /// Closure capturing an unconsumed `Task` (or returning a carried `Task`), storing the
+    /// dynamic `TaskCarry` produced when the closure is invoked.
+    Closure(Box<TaskCarry>),
     /// Element-wise dynamic carries for a tuple value.
     Tuple(Vec<TaskCarry>),
     /// Field-wise dynamic carries for a record value.
@@ -185,7 +189,7 @@ impl TaskCarry {
     fn is_non_empty(&self) -> bool {
         match self {
             Self::None => false,
-            Self::Opaque => true,
+            Self::Opaque | Self::Closure(_) => true,
             Self::Tuple(xs) => xs.iter().any(Self::is_non_empty),
             Self::Record {
                 fields,
@@ -200,6 +204,10 @@ impl TaskCarry {
     fn merge(a: Self, b: Self) -> Self {
         match (a, b) {
             (Self::None, x) | (x, Self::None) => x,
+            (Self::Closure(r1), Self::Closure(r2)) => {
+                Self::Closure(Box::new(Self::merge(*r1, *r2)))
+            }
+            (Self::Closure(r), Self::Opaque) | (Self::Opaque, Self::Closure(r)) => Self::Closure(r),
             (Self::Tuple(xs), Self::Tuple(ys)) if xs.len() == ys.len() => Self::Tuple(
                 xs.into_iter()
                     .zip(ys)
@@ -251,6 +259,13 @@ impl TaskCarry {
                 }
             }
             _ => Self::Opaque,
+        }
+    }
+
+    fn call_return(self) -> Self {
+        match self {
+            Self::Closure(ret) => *ret,
+            _ => Self::None,
         }
     }
 
@@ -315,19 +330,28 @@ impl FlowState {
     fn mark_consumed(&mut self, lid: LocalId) {
         if let Some(track) = self.locals.get_mut(&lid) {
             track.state = TaskState::Consumed;
+            track.carry = TaskCarry::None;
         }
     }
 
     fn merge_from(&mut self, other: &Self) {
         for (&lid, track) in &mut self.locals {
             if let Some(other_track) = other.locals.get(&lid) {
-                if track.state == TaskState::Unconsumed
-                    || other_track.state == TaskState::Unconsumed
-                {
-                    track.state = TaskState::Unconsumed;
+                match (track.state, other_track.state) {
+                    (TaskState::Unconsumed, TaskState::Unconsumed) => {
+                        track.carry =
+                            TaskCarry::merge(track.carry.clone(), other_track.carry.clone());
+                    }
+                    (TaskState::Consumed, TaskState::Unconsumed) => {
+                        track.state = TaskState::Unconsumed;
+                        track.span = other_track.span;
+                        track.carry = other_track.carry.clone();
+                    }
+                    (TaskState::Unconsumed, TaskState::Consumed) => {}
+                    (TaskState::Consumed, TaskState::Consumed) => {
+                        track.carry = TaskCarry::None;
+                    }
                 }
-                let merged_carry = TaskCarry::merge(track.carry.clone(), other_track.carry.clone());
-                track.carry = merged_carry;
             }
         }
         // Preserve outer locals that became tracked/unconsumed only on the `other` branch
@@ -362,10 +386,16 @@ struct LoopContext {
 struct TryContext {
     /// Index into `active_scopes` where this `try` body's own locals begin.
     scope_base: usize,
-    /// `true` if any `catch` arm has a wildcard/identifier pattern that can catch any tag.
-    catches_any: bool,
-    /// Explicit variant tags matched by `catch` arms.
-    caught_tags: FxIndexSet<Symbol>,
+    /// `true` if any `catch` arm (guarded or unguarded) has a wildcard/ident pattern.
+    may_catch_any: bool,
+    /// Explicit variant tags matched by any `catch` arm (guarded or unguarded).
+    may_caught_tags: FxIndexSet<Symbol>,
+    /// `true` if an UNGUARDED `catch` arm has a wildcard/ident pattern (definitely catches all).
+    must_catch_any: bool,
+    /// Explicit variant tags definitely caught by UNGUARDED `catch` arms.
+    must_caught_tags: FxIndexSet<Symbol>,
+    /// Snapshots of outer-scope locals at `throw` points that may reach this `catch`.
+    catch_entry_states: Vec<FlowState>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -403,6 +433,8 @@ struct MustUseChecker<'a> {
     local_names: FxIndexMap<LocalId, Symbol>,
     loop_stack: Vec<LoopContext>,
     try_stack: Vec<TryContext>,
+    /// Accumulated dynamic `TaskCarry` returned via `return expr;` in the current closure/function.
+    current_return_carry: TaskCarry,
     suppress_diagnostics: bool,
 }
 
@@ -419,6 +451,7 @@ impl MustUseChecker<'_> {
                 TirItem::Mod(m) => self.walk_items(&m.items),
                 TirItem::Const(c) => {
                     let mut state = FlowState::default();
+                    self.current_return_carry = TaskCarry::None;
                     let _ = self.check_expr(&c.value, &mut state);
                 }
                 TirItem::Fn(f) => {
@@ -426,6 +459,7 @@ impl MustUseChecker<'_> {
                     let mut param_ids = Vec::new();
                     self.local_scope_depth.clear();
                     self.local_names.clear();
+                    self.current_return_carry = TaskCarry::None;
                     for &(lid, name, pty) in &f.params {
                         self.local_scope_depth.insert(lid, 0);
                         self.local_names.insert(lid, name);
@@ -505,8 +539,12 @@ impl MustUseChecker<'_> {
                     }
                     // Reject overwriting a statically-typed must-use `Task` field from spread
                     let sp_head = expand_container_ty(self.tys, sp.ty);
+                    let sp_row = match self.tys.get(sp_head).clone() {
+                        TyKind::Record(row) => Some(row),
+                        _ => None,
+                    };
                     let mut reported_fields = fx_index_set();
-                    if let TyKind::Record(row) = self.tys.get(sp_head).clone() {
+                    if let Some(row) = &sp_row {
                         for (fname, val) in fields {
                             if let Some(&prev_ty) = row.fields.get(fname)
                                 && contains_task(self.tys, prev_ty)
@@ -525,6 +563,11 @@ impl MustUseChecker<'_> {
                             }
                         }
                     }
+                    let field_may_exist_in_spread = |fname: Symbol| -> bool {
+                        sp_row.as_ref().is_none_or(|row| {
+                            row.fields.contains_key(&fname) || row.tail != RowTail::Closed
+                        })
+                    };
                     // Propagate dynamic carries from spread and reject overwriting dynamic carries
                     let overwritten: FxIndexSet<Symbol> =
                         fields.iter().map(|(fname, _)| *fname).collect();
@@ -534,9 +577,13 @@ impl MustUseChecker<'_> {
                             rest_opaque: sp_r,
                         } => {
                             for (fname, val) in fields {
+                                let overwrites_known =
+                                    sp_f.get(fname).is_some_and(TaskCarry::is_non_empty);
+                                let overwrites_opaque = sp_r && field_may_exist_in_spread(*fname);
                                 if !reported_fields.contains(fname)
-                                    && sp_f.get(fname).is_some_and(TaskCarry::is_non_empty)
+                                    && (overwrites_known || overwrites_opaque)
                                 {
+                                    reported_fields.insert(*fname);
                                     let label = self.interner.resolve(*fname).to_owned();
                                     self.emit(
                                         Diagnostic::error(
@@ -560,6 +607,26 @@ impl MustUseChecker<'_> {
                             rest_opaque |= sp_r;
                         }
                         TaskCarry::Opaque => {
+                            for (fname, val) in fields {
+                                if !reported_fields.contains(fname)
+                                    && field_may_exist_in_spread(*fname)
+                                {
+                                    reported_fields.insert(*fname);
+                                    let label = self.interner.resolve(*fname).to_owned();
+                                    self.emit(
+                                        Diagnostic::error(
+                                            ErrorCode::E0430,
+                                            format!(
+                                                "record spread overwrites must-use `Task` field `{label}` without consuming it"
+                                            ),
+                                        )
+                                        .with_primary_label(
+                                            val.span,
+                                            "overwrites must-use `Task` field here",
+                                        ),
+                                    );
+                                }
+                            }
                             rest_opaque = true;
                         }
                         _ => {}
@@ -645,10 +712,12 @@ impl MustUseChecker<'_> {
                     return (ControlExit::Diverges, TaskCarry::None);
                 }
                 if matches!(op, ResolvedBinOp::BoolAnd | ResolvedBinOp::BoolOr) {
-                    // Short-circuit: `rhs` may be skipped, so merge conservatively!
+                    // Short-circuit: `rhs` may be skipped, so merge only if `rhs` can complete normally.
                     let mut rhs_state = state.clone();
-                    let _ = self.check_expr(rhs, &mut rhs_state);
-                    state.merge_from(&rhs_state);
+                    let (r_exit, _) = self.check_expr(rhs, &mut rhs_state);
+                    if r_exit == ControlExit::Normal {
+                        state.merge_from(&rhs_state);
+                    }
                     return (ControlExit::Normal, TaskCarry::None);
                 }
                 let (r_exit, _) = self.check_expr(rhs, state);
@@ -743,7 +812,7 @@ impl MustUseChecker<'_> {
                 (ControlExit::Normal, field_carry)
             }
             TirExprKind::Call { callee, args, .. } => {
-                let (c_exit, _) = self.check_expr(callee, state);
+                let (c_exit, c_carry) = self.check_expr(callee, state);
                 if c_exit == ControlExit::Diverges {
                     return (ControlExit::Diverges, TaskCarry::None);
                 }
@@ -753,7 +822,7 @@ impl MustUseChecker<'_> {
                         return (ControlExit::Diverges, TaskCarry::None);
                     }
                 }
-                (ControlExit::Normal, TaskCarry::None)
+                (ControlExit::Normal, c_carry.call_return())
             }
             TirExprKind::Block { stmts, tail } => {
                 self.active_scopes.push(Vec::new());
@@ -874,18 +943,33 @@ impl MustUseChecker<'_> {
             } => {
                 let pre_try_state = state.clone();
                 let mut body_state = state.clone();
-                let mut catches_any = false;
-                let mut caught_tags = fx_index_set();
+                let mut may_catch_any = false;
+                let mut may_caught_tags = fx_index_set();
+                let mut must_catch_any = false;
+                let mut must_caught_tags = fx_index_set();
                 for arm in arms {
-                    collect_caught_tags(&arm.pat, &mut catches_any, &mut caught_tags);
+                    collect_caught_tags(&arm.pat, &mut may_catch_any, &mut may_caught_tags);
+                    if arm.guard.is_none() {
+                        collect_caught_tags(&arm.pat, &mut must_catch_any, &mut must_caught_tags);
+                    }
                 }
                 self.try_stack.push(TryContext {
                     scope_base: self.active_scopes.len(),
-                    catches_any,
-                    caught_tags,
+                    may_catch_any,
+                    may_caught_tags,
+                    must_catch_any,
+                    must_caught_tags,
+                    catch_entry_states: Vec::new(),
                 });
                 let (body_exit, body_carry) = self.check_expr(body, &mut body_state);
-                self.try_stack.pop();
+                let try_ctx = self.try_stack.pop();
+
+                let mut catch_base_state = pre_try_state;
+                if let Some(ctx) = &try_ctx {
+                    for snap in &ctx.catch_entry_states {
+                        catch_base_state.merge_from(snap);
+                    }
+                }
 
                 let mut merged: Option<FlowState> = if body_exit == ControlExit::Normal {
                     Some(body_state)
@@ -899,7 +983,7 @@ impl MustUseChecker<'_> {
                 };
 
                 for arm in arms {
-                    let mut arm_state = pre_try_state.clone();
+                    let mut arm_state = catch_base_state.clone();
                     self.active_scopes.push(Vec::new());
                     self.bind_pat(
                         &arm.pat,
@@ -992,48 +1076,102 @@ impl MustUseChecker<'_> {
                 let saved_depths = std::mem::replace(&mut self.local_scope_depth, closure_depths);
                 let saved_loops = std::mem::take(&mut self.loop_stack);
                 let saved_tries = std::mem::take(&mut self.try_stack);
+                let saved_ret_carry =
+                    std::mem::replace(&mut self.current_return_carry, TaskCarry::None);
                 self.active_scopes.push(root_ids);
-                let (exit, _) = self.check_expr(body, &mut closure_state);
+                let (exit, body_carry) = self.check_expr(body, &mut closure_state);
                 let checked_root_ids = self.active_scopes.pop().unwrap_or_default();
+                let mut ret_carry =
+                    std::mem::replace(&mut self.current_return_carry, saved_ret_carry);
                 self.active_scopes = saved_scopes;
                 self.local_scope_depth = saved_depths;
                 self.loop_stack = saved_loops;
                 self.try_stack = saved_tries;
                 if exit == ControlExit::Normal {
                     self.report_unconsumed_in(&closure_state, &checked_root_ids);
+                    ret_carry = TaskCarry::merge(ret_carry, body_carry);
                 }
-                (
-                    ControlExit::Normal,
-                    if captured_unconsumed {
-                        TaskCarry::Opaque
-                    } else {
-                        TaskCarry::None
-                    },
-                )
+                let out_carry = if captured_unconsumed || ret_carry.is_non_empty() {
+                    TaskCarry::Closure(Box::new(ret_carry))
+                } else {
+                    TaskCarry::None
+                };
+                (ControlExit::Normal, out_carry)
             }
         }
     }
 
     fn check_throw(&mut self, expr: &TirExpr, state: &mut FlowState) {
         let _ = self.check_expr(expr, state);
-        // If this `throw` can be caught by an enclosing `try ... catch` in the same function,
-        // normal control flow resumes in the `catch` arm, so any unconsumed `Task` created inside
-        // that `try` body would be silently abandoned!
-        let catching_ctx = match &expr.kind {
-            TirExprKind::Variant { tag, .. } => self
-                .try_stack
-                .iter()
-                .rev()
-                .find(|ctx| ctx.catches_any || ctx.caught_tags.contains(tag))
-                .cloned(),
-            _ => self.try_stack.last().cloned(),
-        };
-        if let Some(ctx) = catching_ctx {
-            let mut try_locals = Vec::new();
-            for scope in self.active_scopes.iter().skip(ctx.scope_base) {
-                try_locals.extend(scope.iter().copied());
+        if self.try_stack.is_empty() {
+            return;
+        }
+        // Determine the set of tags this `throw` can produce (either a concrete `#Tag(...)`
+        // expression or a closed variant type). `None` means unknown/open tag set.
+        let mut remaining_tags: Option<FxIndexSet<Symbol>> = match &expr.kind {
+            TirExprKind::Variant { tag, .. } => {
+                let mut s = fx_index_set();
+                s.insert(*tag);
+                Some(s)
             }
-            self.report_unconsumed_in(state, &try_locals);
+            _ => {
+                let exp = expand_container_ty(self.tys, expr.ty);
+                match self.tys.get(exp).clone() {
+                    TyKind::Variant(row)
+                        if row.tail == RowTail::Closed && !row.cases.is_empty() =>
+                    {
+                        Some(row.cases.keys().copied().collect())
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        // Walk enclosing `try ... catch` handlers from innermost outward. For every handler that
+        // MAY catch any still-uncaught tag:
+        // 1. Report any unconsumed locals created inside that `try` body (`scope >= scope_base`).
+        // 2. Snapshot outer-scope locals (e.g. an outer `let mut t = work()` assigned before
+        //    `throw`) so the `catch` arms see the newly unconsumed obligation!
+        // Stop walking outward only when all remaining tags are DEFINITELY caught (unguarded arm).
+        for idx in (0..self.try_stack.len()).rev() {
+            let (scope_base, may_match, must_catch_any, must_caught_tags) = {
+                let ctx = &self.try_stack[idx];
+                let may_match = match &remaining_tags {
+                    Some(rem) => {
+                        ctx.may_catch_any || rem.iter().any(|t| ctx.may_caught_tags.contains(t))
+                    }
+                    None => true,
+                };
+                (
+                    ctx.scope_base,
+                    may_match,
+                    ctx.must_catch_any,
+                    ctx.must_caught_tags.clone(),
+                )
+            };
+            if may_match {
+                let mut try_locals = Vec::new();
+                for scope in self.active_scopes.iter().skip(scope_base) {
+                    try_locals.extend(scope.iter().copied());
+                }
+                self.report_unconsumed_in(state, &try_locals);
+                let mut outer_snapshot = state.clone();
+                for lid in &try_locals {
+                    outer_snapshot.locals.shift_remove(lid);
+                }
+                self.try_stack[idx].catch_entry_states.push(outer_snapshot);
+            }
+            if must_catch_any {
+                break;
+            }
+            if let Some(rem) = &mut remaining_tags {
+                for t in &must_caught_tags {
+                    rem.shift_remove(t);
+                }
+                if rem.is_empty() {
+                    break;
+                }
+            }
         }
     }
 
@@ -1196,27 +1334,63 @@ impl MustUseChecker<'_> {
                 for &lid in captured.read_unconsumed.keys() {
                     state.mark_consumed(lid);
                 }
+                // Mirror Closure checking: every captured unconsumed Task AND any outer `let mut`
+                // assigned a Task inside `detach` must be consumed on all normal paths of `body`,
+                // and `body`'s discarded tail result must not drop a Task!
                 let mut detach_state = FlowState::default();
-                for (lid, track) in captured.assigned_unconsumed {
+                let mut root_ids = Vec::new();
+                let mut detach_depths = fx_index_map();
+                for (lid, track) in captured.read_unconsumed {
+                    detach_depths.insert(lid, 0);
                     detach_state.locals.insert(lid, track);
+                    if !root_ids.contains(&lid) {
+                        root_ids.push(lid);
+                    }
+                }
+                for (lid, track) in captured.assigned_unconsumed {
+                    detach_depths.entry(lid).or_insert(0);
+                    detach_state.locals.entry(lid).or_insert(track);
                 }
                 let saved_scopes = std::mem::take(&mut self.active_scopes);
-                let saved_depths = std::mem::take(&mut self.local_scope_depth);
+                let saved_depths = std::mem::replace(&mut self.local_scope_depth, detach_depths);
                 let saved_loops = std::mem::take(&mut self.loop_stack);
                 let saved_tries = std::mem::take(&mut self.try_stack);
-                self.active_scopes.push(Vec::new());
-                let _ = self.check_expr(body, &mut detach_state);
+                let saved_ret_carry =
+                    std::mem::replace(&mut self.current_return_carry, TaskCarry::None);
+                self.active_scopes.push(root_ids);
+                let (exit, body_carry) = self.check_expr(body, &mut detach_state);
+                let checked_root_ids = self.active_scopes.pop().unwrap_or_default();
+                self.current_return_carry = saved_ret_carry;
                 self.active_scopes = saved_scopes;
                 self.local_scope_depth = saved_depths;
                 self.loop_stack = saved_loops;
                 self.try_stack = saved_tries;
+                if exit == ControlExit::Normal {
+                    self.report_unconsumed_in(&detach_state, &checked_root_ids);
+                    if contains_task(self.tys, body.ty) || body_carry.is_non_empty() {
+                        self.emit(
+                            Diagnostic::error(
+                                ErrorCode::E0430,
+                                "must-use `Task` value discarded by `detach` block",
+                            )
+                            .with_primary_label(
+                                body.span,
+                                "`Task` returned by `detach` body is discarded",
+                            )
+                            .with_note("await the `Task` inside the `detach { ... };` block"),
+                        );
+                    }
+                }
                 ControlExit::Normal
             }
             TirStmt::Return(expr) => {
-                if let Some(e) = expr
-                    && self.check_expr(e, state).0 == ControlExit::Diverges
-                {
-                    return ControlExit::Diverges;
+                if let Some(e) = expr {
+                    let (e_exit, e_carry) = self.check_expr(e, state);
+                    if e_exit == ControlExit::Diverges {
+                        return ControlExit::Diverges;
+                    }
+                    let prev = std::mem::take(&mut self.current_return_carry);
+                    self.current_return_carry = TaskCarry::merge(prev, e_carry);
                 }
                 // Normal early `return` must NOT silently abandon other unconsumed tasks!
                 let all_ids: Vec<LocalId> = state.locals.keys().copied().collect();
@@ -1371,15 +1545,27 @@ impl MustUseChecker<'_> {
                 self.local_names.insert(*lid, *name);
                 let local_ty = self.module.local_tys.get(lid).copied().unwrap_or(exp_ty);
                 if carry.is_non_empty() || contains_task(self.tys, local_ty) {
-                    state.locals.insert(
-                        *lid,
-                        LocalTrack {
-                            state: TaskState::Unconsumed,
-                            span,
-                            name: Some(*name),
-                            carry: carry.clone(),
-                        },
-                    );
+                    // Across `TirPat::Or` alternatives (`#A(p) | #B(p)`), the same `LocalId` is
+                    // bound multiple times in the current scope — merge carries instead of
+                    // overwriting an earlier alternative's obligation!
+                    let already_in_scope = self
+                        .active_scopes
+                        .last()
+                        .is_some_and(|scope| scope.contains(lid));
+                    if already_in_scope && let Some(existing) = state.locals.get_mut(lid) {
+                        existing.state = TaskState::Unconsumed;
+                        existing.carry = TaskCarry::merge(existing.carry.clone(), carry.clone());
+                    } else {
+                        state.locals.insert(
+                            *lid,
+                            LocalTrack {
+                                state: TaskState::Unconsumed,
+                                span,
+                                name: Some(*name),
+                                carry: carry.clone(),
+                            },
+                        );
+                    }
                     if let Some(scope) = self.active_scopes.last_mut()
                         && !scope.contains(lid)
                     {

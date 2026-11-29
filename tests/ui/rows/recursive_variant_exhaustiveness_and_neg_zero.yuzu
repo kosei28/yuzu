@@ -25,3 +25,15 @@ pub fn posZeroAfterNegZeroUnreachable(x: Float) -> Int {
     _ => 3,
   }
 }
+
+type R9 = { x: { x: { x: { x: { x: { x: { x: { x: { x: Int } } } } } } } } } };
+
+pub fn r9ValidMatch(r: R9) -> Int {
+  match r {
+    _ => 1,
+  }
+}
+
+pub fn r9EmptyMatchUnsound(r: R9) -> Int {
+  match r {} //~ ERROR E0410
+}

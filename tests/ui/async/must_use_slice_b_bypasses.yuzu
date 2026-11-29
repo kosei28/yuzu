@@ -130,3 +130,125 @@ pub async fn nestedTryOuterThrowAbandonsTask(flag: Bool) -> Int {
     #OuterErr => 0,
   }
 }
+
+// 5a. `detach` capturing Task only consumed on one branch
+pub async fn detachBranchDrop(flag: Bool) -> Unit {
+  let t = work(); //~ ERROR E0430
+  detach {
+    if flag {
+      let _ = await t;
+    }
+  };
+}
+
+// 5b. `detach` capturing Task into nested unconsumed closure
+pub async fn detachNestedClosureDrop() -> Unit {
+  let t = work();
+  detach {
+    let g = () => t; //~ ERROR E0430
+  };
+}
+
+// 5c. `detach` assigning outer `let mut` Task and leaving it unconsumed
+pub async fn detachAssignOuterMut() -> Unit {
+  let mut t = work();
+  let _ = await t;
+  detach {
+    t = work(); //~ ERROR E0430
+  };
+}
+
+// 6a. Outer `let mut` assigned inside `try` before caught `throw`
+pub async fn tryAssignOuterMutBeforeThrow() -> Int {
+  let mut t = work();
+  let _ = await t;
+  let _ = try {
+    t = work(); //~ ERROR E0430
+    throw #Boom;
+    0
+  } catch _ {
+    #Boom => 0,
+  };
+  0
+}
+
+// 6b. Non-literal `throw err` in nested `try` escaping to outer `try`
+pub async fn nestedTryThrowVar(flag: Bool) -> Int {
+  try {
+    let t = work(); //~ ERROR E0430
+    let _ = try {
+      if flag {
+        throw #InnerErr;
+      }
+      let err = #OuterErr;
+      throw err;
+      1
+    } catch _ {
+      #InnerErr => 2,
+    };
+    await t
+  } catch _ {
+    #OuterErr => 0,
+  }
+}
+
+// 6c. Guarded inner `catch` arm masking outer `try`
+pub async fn guardedInnerCatchEscape() -> Int {
+  try {
+    let t = work(); //~ ERROR E0430
+    let _ = try {
+      throw #Boom;
+      1
+    } catch _ {
+      #Boom if false => 2,
+    };
+    await t
+  } catch _ {
+    #Boom => 0,
+  }
+}
+
+// 7a. Closure returning an inner task-capturing closure dropped by Call
+pub async fn nestedClosureReturnDropped() -> Unit {
+  let t = work();
+  let make = () => () => t;
+  make(); //~ ERROR E0430
+}
+
+// 7b. Closure returning a tuple containing a task-capturing closure dropped by `_`
+pub async fn closureReturnsTupleWithClosureDropped() -> Unit {
+  let t = work();
+  let make = () => (() => t, 1);
+  let _ = make(); //~ ERROR E0430
+}
+
+// 8. Record spread with `TaskCarry::Opaque` overwriting field
+pub async fn recordSpreadOpaqueOverwrite() -> Int {
+  let t = work();
+  let arr = [{ f: () => t, x: 1 }];
+  let mut sum = 0;
+  for r in arr {
+    let r2 = { ...r, f: () => work() }; //~ ERROR E0430
+    let { f, x } = r2;
+    sum = sum + x;
+    let _ = await f();
+  }
+  sum
+}
+
+// 9. `TirPat::Or` merging structured carries instead of overwriting earlier alt
+pub async fn orPatCarryOverwrite(flag: Bool) -> Int {
+  let t1 = work();
+  let t2 = work();
+  let v = if flag {
+    #A((() => t1, () => work()))
+  } else {
+    #B((() => work(), () => t2))
+  };
+  match v {
+    #A(p) | #B(p) => {
+      let (_, f2) = p; //~ ERROR E0430
+      await f2()
+    }
+  }
+}
