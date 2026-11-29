@@ -280,6 +280,8 @@ pub fn resolve_project(
             scope_stack: vec![ScopeOwner::File(file_id)],
             local_scopes: Vec::new(),
             type_param_scopes: Vec::new(),
+            comptime_type_locals: fx_index_set(),
+            comptime_meta_locals: fx_index_set(),
         };
 
         // Pass 1: collect all module-level items recursively
@@ -334,6 +336,21 @@ pub fn resolve_project(
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct StdBinding<T> {
+    item: T,
+    visibility: Visibility,
+    span: Span,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum ResolvedTarget {
+    Def(DefKind, DefId),
+    StdMod(StdModule),
+    StdType(StdBuiltinType),
+    StdFn(StdBuiltinFn),
+}
+
 struct ProjectState {
     defs: Vec<DefInfo>,
     file_root_defs: FxIndexMap<FileId, DefId>,
@@ -341,9 +358,9 @@ struct ProjectState {
     type_params: Vec<TypeParamInfo>,
     item_type_params: FxIndexMap<DefId, Vec<TypeParamId>>,
     mod_members: ModMembersMap,
-    std_mods: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdModule>>,
-    std_types: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdBuiltinType>>,
-    std_fns: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdBuiltinFn>>,
+    std_mods: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdBinding<StdModule>>>,
+    std_types: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdBinding<StdBuiltinType>>>,
+    std_fns: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, StdBinding<StdBuiltinFn>>>,
     files: FxIndexMap<FileId, ResolvedFile>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -378,6 +395,14 @@ struct FileResolver<'a> {
     local_scopes: Vec<FxIndexMap<Symbol, LocalId>>,
     /// Stack of generic type/row parameter scopes.
     type_param_scopes: Vec<FxIndexMap<Symbol, TypeParamId>>,
+    /// Locals bound to compile-time `type` values (e.g. `let Inner = Type::inner(T);`,
+    /// `let FieldTy = f.ty;`, or `let Payload = v.payloadTy;`) that legitimately
+    /// shadow module-level types in type position.
+    comptime_type_locals: FxIndexSet<LocalId>,
+    /// Locals bound to compile-time reflection metadata entries from `comptime for f in Type::fields(T)`
+    /// or `comptime for v in Type::variants(T)` (so only their `.ty` / `.payloadTy` fields produce
+    /// compile-time type values, never runtime records).
+    comptime_meta_locals: FxIndexSet<LocalId>,
 }
 
 impl FileResolver<'_> {
@@ -623,26 +648,128 @@ impl FileResolver<'_> {
         }
     }
 
-    fn insert_use_binding(&mut self, reexport: Reexport, span: Span) {
-        let members = self
+    fn existing_binding_span(&self, owner: ScopeOwner, alias: Symbol) -> Option<Span> {
+        if let Some(m) = self
             .state
             .mod_members
-            .entry(reexport.owner)
-            .or_insert_with(fx_index_map);
-        if let Some(prev) = members.get(&reexport.alias) {
-            let prev_span = prev.span;
-            self.state.diagnostics.push(
-                Diagnostic::error(
-                    ErrorCode::E0202,
-                    format!(
-                        "duplicate binding `{}` in module scope",
-                        self.interner.resolve(reexport.alias)
-                    ),
-                )
-                .with_primary_label(span, "re-imported here")
-                .with_secondary_label(prev_span, "first defined here"),
+            .get(&owner)
+            .and_then(|m| m.get(&alias))
+        {
+            return Some(m.span);
+        }
+        if let Some(b) = self.state.std_mods.get(&owner).and_then(|m| m.get(&alias)) {
+            return Some(b.span);
+        }
+        if let Some(b) = self.state.std_types.get(&owner).and_then(|m| m.get(&alias)) {
+            return Some(b.span);
+        }
+        if let Some(b) = self.state.std_fns.get(&owner).and_then(|m| m.get(&alias)) {
+            return Some(b.span);
+        }
+        None
+    }
+
+    fn emit_duplicate_binding(&mut self, alias: Symbol, span: Span, prev_span: Span) {
+        self.state.diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0202,
+                format!(
+                    "duplicate binding `{}` in module scope",
+                    self.interner.resolve(alias)
+                ),
+            )
+            .with_primary_label(span, "re-imported here")
+            .with_secondary_label(prev_span, "first defined here"),
+        );
+    }
+
+    fn insert_std_mod(
+        &mut self,
+        owner: ScopeOwner,
+        alias: Symbol,
+        std_mod: StdModule,
+        visibility: Visibility,
+        span: Span,
+    ) {
+        if let Some(prev_span) = self.existing_binding_span(owner, alias) {
+            self.emit_duplicate_binding(alias, span, prev_span);
+            return;
+        }
+        self.state
+            .std_mods
+            .entry(owner)
+            .or_insert_with(fx_index_map)
+            .insert(
+                alias,
+                StdBinding {
+                    item: std_mod,
+                    visibility,
+                    span,
+                },
             );
+    }
+
+    fn insert_std_type(
+        &mut self,
+        owner: ScopeOwner,
+        alias: Symbol,
+        std_ty: StdBuiltinType,
+        visibility: Visibility,
+        span: Span,
+    ) {
+        if let Some(prev_span) = self.existing_binding_span(owner, alias) {
+            self.emit_duplicate_binding(alias, span, prev_span);
+            return;
+        }
+        self.state
+            .std_types
+            .entry(owner)
+            .or_insert_with(fx_index_map)
+            .insert(
+                alias,
+                StdBinding {
+                    item: std_ty,
+                    visibility,
+                    span,
+                },
+            );
+    }
+
+    fn insert_std_fn(
+        &mut self,
+        owner: ScopeOwner,
+        alias: Symbol,
+        std_fn: StdBuiltinFn,
+        visibility: Visibility,
+        span: Span,
+    ) {
+        if let Some(prev_span) = self.existing_binding_span(owner, alias) {
+            self.emit_duplicate_binding(alias, span, prev_span);
+            return;
+        }
+        self.state
+            .std_fns
+            .entry(owner)
+            .or_insert_with(fx_index_map)
+            .insert(
+                alias,
+                StdBinding {
+                    item: std_fn,
+                    visibility,
+                    span,
+                },
+            );
+    }
+
+    fn insert_use_binding(&mut self, reexport: Reexport, span: Span) {
+        if let Some(prev_span) = self.existing_binding_span(reexport.owner, reexport.alias) {
+            self.emit_duplicate_binding(reexport.alias, span, prev_span);
         } else {
+            let members = self
+                .state
+                .mod_members
+                .entry(reexport.owner)
+                .or_insert_with(fx_index_map);
             members.insert(
                 reexport.alias,
                 ModMember {
@@ -706,43 +833,53 @@ impl FileResolver<'_> {
                                         if let Some(orig) = orig_opt
                                             && let Some(ty) = StdBuiltinType::lookup(std_mod, orig)
                                         {
-                                            self.state
-                                                .std_types
-                                                .entry(owner)
-                                                .or_insert_with(fx_index_map)
-                                                .insert(binding.alias, ty);
+                                            self.insert_std_type(
+                                                owner,
+                                                binding.alias,
+                                                ty,
+                                                item.visibility,
+                                                bspan,
+                                            );
                                         } else if let Some(orig) = orig_opt
                                             && let Some(func) =
                                                 StdBuiltinFn::lookup_in_std(std_mod, orig)
                                         {
-                                            self.state
-                                                .std_fns
-                                                .entry(owner)
-                                                .or_insert_with(fx_index_map)
-                                                .insert(binding.alias, func);
+                                            self.insert_std_fn(
+                                                owner,
+                                                binding.alias,
+                                                func,
+                                                item.visibility,
+                                                bspan,
+                                            );
                                         } else {
-                                            self.state
-                                                .std_mods
-                                                .entry(owner)
-                                                .or_insert_with(fx_index_map)
-                                                .insert(binding.alias, std_mod);
+                                            self.insert_std_mod(
+                                                owner,
+                                                binding.alias,
+                                                std_mod,
+                                                item.visibility,
+                                                bspan,
+                                            );
                                         }
                                     } else if binding.path.len() == 1 {
                                         let orig = self.interner.resolve(binding.path[0]);
                                         if let Some(ty) = StdBuiltinType::lookup(std_mod, orig) {
-                                            self.state
-                                                .std_types
-                                                .entry(owner)
-                                                .or_insert_with(fx_index_map)
-                                                .insert(binding.alias, ty);
+                                            self.insert_std_type(
+                                                owner,
+                                                binding.alias,
+                                                ty,
+                                                item.visibility,
+                                                bspan,
+                                            );
                                         } else if let Some(func) =
                                             StdBuiltinFn::lookup_in_std(std_mod, orig)
                                         {
-                                            self.state
-                                                .std_fns
-                                                .entry(owner)
-                                                .or_insert_with(fx_index_map)
-                                                .insert(binding.alias, func);
+                                            self.insert_std_fn(
+                                                owner,
+                                                binding.alias,
+                                                func,
+                                                item.visibility,
+                                                bspan,
+                                            );
                                         } else {
                                             self.state.diagnostics.push(
                                                 Diagnostic::error(
@@ -757,6 +894,25 @@ impl FileResolver<'_> {
                                                 ),
                                             );
                                         }
+                                    } else {
+                                        let full: Vec<&str> = binding
+                                            .path
+                                            .iter()
+                                            .map(|s| self.interner.resolve(*s))
+                                            .collect();
+                                        self.state.diagnostics.push(
+                                            Diagnostic::error(
+                                                ErrorCode::E0200,
+                                                format!(
+                                                    "`{}` not found in `std:{mod_name}`",
+                                                    full.join("::")
+                                                ),
+                                            )
+                                            .with_primary_label(
+                                                bspan,
+                                                "unresolved standard library item",
+                                            ),
+                                        );
                                     }
                                 }
                             }
@@ -805,14 +961,101 @@ impl FileResolver<'_> {
                                                 bspan,
                                             );
                                         }
-                                    } else if let Some((kind, target_id)) = self
-                                        .resolve_in_external_file(target_file, &binding.path, bspan)
-                                    {
+                                    } else if let Some(target) = self.resolve_in_external_file(
+                                        target_file,
+                                        &binding.path,
+                                        bspan,
+                                    ) {
+                                        match target {
+                                            ResolvedTarget::Def(kind, target_id) => {
+                                                let (from_file, is_namespace) = if kind
+                                                    == DefKind::FileMod
+                                                {
+                                                    (
+                                                        Some(
+                                                            self.state.defs[target_id.0 as usize]
+                                                                .file,
+                                                        ),
+                                                        true,
+                                                    )
+                                                } else {
+                                                    (Some(target_file), false)
+                                                };
+                                                self.insert_use_binding(
+                                                    Reexport {
+                                                        owner,
+                                                        target_kind: kind,
+                                                        target_id,
+                                                        alias: binding.alias,
+                                                        visibility: item.visibility,
+                                                        from_file,
+                                                        is_namespace,
+                                                    },
+                                                    bspan,
+                                                );
+                                            }
+                                            ResolvedTarget::StdMod(m) => {
+                                                self.insert_std_mod(
+                                                    owner,
+                                                    binding.alias,
+                                                    m,
+                                                    item.visibility,
+                                                    bspan,
+                                                );
+                                            }
+                                            ResolvedTarget::StdType(t) => {
+                                                self.insert_std_type(
+                                                    owner,
+                                                    binding.alias,
+                                                    t,
+                                                    item.visibility,
+                                                    bspan,
+                                                );
+                                            }
+                                            ResolvedTarget::StdFn(f) => {
+                                                self.insert_std_fn(
+                                                    owner,
+                                                    binding.alias,
+                                                    f,
+                                                    item.visibility,
+                                                    bspan,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Local `use` / `pub use` starting from current lexical scope
+                        for binding in &u.bindings {
+                            let bspan = Span::new(self.hir.file, binding.range);
+                            if let Some((target, target_vis, def_span)) =
+                                self.resolve_use_target(&binding.path, bspan)
+                            {
+                                // Disallow `pub use` of a private item in the same scope
+                                if item.visibility == Visibility::Public
+                                    && target_vis == Visibility::Private
+                                {
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0208,
+                                            format!(
+                                                "cannot re-export private item `{}` with `pub use`",
+                                                self.interner.resolve(binding.alias)
+                                            ),
+                                        )
+                                        .with_primary_label(bspan, "private item re-exported here")
+                                        .with_secondary_label(def_span, "defined as private here"),
+                                    );
+                                }
+                                match target {
+                                    ResolvedTarget::Def(kind, target_id) => {
                                         let (from_file, is_namespace) = if kind == DefKind::FileMod
                                         {
                                             (Some(self.state.defs[target_id.0 as usize].file), true)
                                         } else {
-                                            (Some(target_file), false)
+                                            (None, false)
                                         };
                                         self.insert_use_binding(
                                             Reexport {
@@ -827,51 +1070,34 @@ impl FileResolver<'_> {
                                             bspan,
                                         );
                                     }
+                                    ResolvedTarget::StdMod(m) => {
+                                        self.insert_std_mod(
+                                            owner,
+                                            binding.alias,
+                                            m,
+                                            item.visibility,
+                                            bspan,
+                                        );
+                                    }
+                                    ResolvedTarget::StdType(t) => {
+                                        self.insert_std_type(
+                                            owner,
+                                            binding.alias,
+                                            t,
+                                            item.visibility,
+                                            bspan,
+                                        );
+                                    }
+                                    ResolvedTarget::StdFn(f) => {
+                                        self.insert_std_fn(
+                                            owner,
+                                            binding.alias,
+                                            f,
+                                            item.visibility,
+                                            bspan,
+                                        );
+                                    }
                                 }
-                            }
-                        }
-                    } else {
-                        // Local `use` / `pub use` starting from current lexical scope
-                        for binding in &u.bindings {
-                            let bspan = Span::new(self.hir.file, binding.range);
-                            if let Res::Def(kind, target_id) =
-                                self.resolve_path(&binding.path, bspan)
-                            {
-                                // Disallow `pub use` of a private item in the same scope
-                                if item.visibility == Visibility::Public
-                                    && self.state.defs[target_id.0 as usize].visibility
-                                        == Visibility::Private
-                                {
-                                    let def_span = self.state.defs[target_id.0 as usize].span;
-                                    self.state.diagnostics.push(
-                                        Diagnostic::error(
-                                            ErrorCode::E0208,
-                                            format!(
-                                                "cannot re-export private item `{}` with `pub use`",
-                                                self.interner.resolve(binding.alias)
-                                            ),
-                                        )
-                                        .with_primary_label(bspan, "private item re-exported here")
-                                        .with_secondary_label(def_span, "defined as private here"),
-                                    );
-                                }
-                                let (from_file, is_namespace) = if kind == DefKind::FileMod {
-                                    (Some(self.state.defs[target_id.0 as usize].file), true)
-                                } else {
-                                    (None, false)
-                                };
-                                self.insert_use_binding(
-                                    Reexport {
-                                        owner,
-                                        target_kind: kind,
-                                        target_id,
-                                        alias: binding.alias,
-                                        visibility: item.visibility,
-                                        from_file,
-                                        is_namespace,
-                                    },
-                                    bspan,
-                                );
                             }
                         }
                     }
@@ -881,62 +1107,210 @@ impl FileResolver<'_> {
         }
     }
 
+    fn lookup_scope_target(
+        &self,
+        scope: ScopeOwner,
+        seg: Symbol,
+    ) -> Option<(ResolvedTarget, Visibility, Span)> {
+        if let Some(&ModMember {
+            kind,
+            def_id,
+            visibility,
+            span,
+        }) = self.state.mod_members.get(&scope).and_then(|m| m.get(&seg))
+        {
+            return Some((ResolvedTarget::Def(kind, def_id), visibility, span));
+        }
+        if let Some(&b) = self.state.std_mods.get(&scope).and_then(|m| m.get(&seg)) {
+            return Some((ResolvedTarget::StdMod(b.item), b.visibility, b.span));
+        }
+        if let Some(&b) = self.state.std_types.get(&scope).and_then(|m| m.get(&seg)) {
+            return Some((ResolvedTarget::StdType(b.item), b.visibility, b.span));
+        }
+        if let Some(&b) = self.state.std_fns.get(&scope).and_then(|m| m.get(&seg)) {
+            return Some((ResolvedTarget::StdFn(b.item), b.visibility, b.span));
+        }
+        None
+    }
+
+    fn step_target_segments(
+        &mut self,
+        mut cur: ResolvedTarget,
+        mut cur_vis: Visibility,
+        mut cur_span: Span,
+        mut prev_name: Symbol,
+        rest: &[Symbol],
+        span: Span,
+    ) -> Option<(ResolvedTarget, Visibility, Span)> {
+        for (idx, &seg) in rest.iter().enumerate() {
+            match cur {
+                ResolvedTarget::Def(DefKind::Mod, id) => {
+                    let target_owner = ScopeOwner::InlineMod(id);
+                    let Some((next, vis, def_span)) = self.lookup_scope_target(target_owner, seg)
+                    else {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0200,
+                                format!(
+                                    "`{}` not found in module `{}`",
+                                    self.interner.resolve(seg),
+                                    self.interner.resolve(self.state.defs[id.0 as usize].name)
+                                ),
+                            )
+                            .with_primary_label(span, "unresolved member"),
+                        );
+                        return None;
+                    };
+                    let inside_target = self.scope_stack.contains(&target_owner);
+                    if vis == Visibility::Private && !inside_target {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0203,
+                                format!(
+                                    "`{}` is private to module `{}`",
+                                    self.interner.resolve(seg),
+                                    self.interner.resolve(self.state.defs[id.0 as usize].name)
+                                ),
+                            )
+                            .with_primary_label(span, "private item accessed here")
+                            .with_secondary_label(def_span, "defined as private here"),
+                        );
+                    }
+                    cur = next;
+                    cur_vis = vis;
+                    cur_span = def_span;
+                    prev_name = seg;
+                }
+                ResolvedTarget::Def(DefKind::FileMod, id) => {
+                    let target_owner = ScopeOwner::File(self.state.defs[id.0 as usize].file);
+                    let Some((next, vis, def_span)) = self.lookup_scope_target(target_owner, seg)
+                    else {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0200,
+                                format!(
+                                    "`{}` not found in imported module",
+                                    self.interner.resolve(seg)
+                                ),
+                            )
+                            .with_primary_label(span, "unresolved imported item"),
+                        );
+                        return None;
+                    };
+                    let inside_target = self.scope_stack.contains(&target_owner);
+                    if vis == Visibility::Private && !inside_target {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0203,
+                                format!(
+                                    "`{}` is private in imported module",
+                                    self.interner.resolve(seg)
+                                ),
+                            )
+                            .with_primary_label(span, "private item imported here")
+                            .with_secondary_label(def_span, "defined as private here"),
+                        );
+                    }
+                    cur = next;
+                    cur_vis = vis;
+                    cur_span = def_span;
+                    prev_name = seg;
+                }
+                ResolvedTarget::StdMod(std_mod) => {
+                    let name = self.interner.resolve(seg);
+                    if idx + 1 < rest.len() {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0200,
+                                format!("`{name}` is not a module"),
+                            )
+                            .with_primary_label(span, "expected module"),
+                        );
+                        return None;
+                    }
+                    if let Some(ty) = StdBuiltinType::lookup(std_mod, name) {
+                        return Some((ResolvedTarget::StdType(ty), Visibility::Public, cur_span));
+                    }
+                    if let Some(func) = StdBuiltinFn::lookup_in_std(std_mod, name) {
+                        return Some((ResolvedTarget::StdFn(func), Visibility::Public, cur_span));
+                    }
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0200,
+                            format!(
+                                "`{name}` not found in standard module `{}`",
+                                self.interner.resolve(prev_name)
+                            ),
+                        )
+                        .with_primary_label(span, "unresolved standard library item"),
+                    );
+                    return None;
+                }
+                _ => {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0200,
+                            format!("`{}` is not a module", self.interner.resolve(prev_name)),
+                        )
+                        .with_primary_label(span, "expected module"),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some((cur, cur_vis, cur_span))
+    }
+
+    fn resolve_use_target(
+        &mut self,
+        segments: &[Symbol],
+        span: Span,
+    ) -> Option<(ResolvedTarget, Visibility, Span)> {
+        let &first = segments.first()?;
+        let mut found = None;
+        for &scope in self.scope_stack.iter().rev() {
+            if let Some(entry) = self.lookup_scope_target(scope, first) {
+                found = Some(entry);
+                break;
+            }
+        }
+        let Some((cur, vis, def_span)) = found else {
+            let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0200,
+                    format!("unresolved path `{}`", full.join("::")),
+                )
+                .with_primary_label(span, "not found in this scope"),
+            );
+            return None;
+        };
+        let (target, mut target_vis, target_span) =
+            self.step_target_segments(cur, vis, def_span, first, &segments[1..], span)?;
+        if let ResolvedTarget::Def(_, id) = target {
+            target_vis = self.state.defs[id.0 as usize].visibility;
+        }
+        Some((target, target_vis, target_span))
+    }
+
     fn resolve_in_external_file(
         &mut self,
         target_file: FileId,
         segments: &[Symbol],
         span: Span,
-    ) -> Option<(DefKind, DefId)> {
-        let mut cur_scope = ScopeOwner::File(target_file);
-        let mut cur_kind = DefKind::FileMod;
-        let mut cur_id = *self.state.file_root_defs.get(&target_file)?;
-
-        for &seg in segments {
-            let members = self.state.mod_members.get(&cur_scope)?;
-            let Some(&ModMember {
-                kind: next_kind,
-                def_id: next_id,
-                visibility: vis,
-                span: def_span,
-            }) = members.get(&seg)
-            else {
-                self.state.diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0200,
-                        format!(
-                            "`{}` not found in imported module",
-                            self.interner.resolve(seg)
-                        ),
-                    )
-                    .with_primary_label(span, "unresolved imported item"),
-                );
-                return None;
-            };
-
-            if vis == Visibility::Private {
-                self.state.diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0203,
-                        format!(
-                            "`{}` is private in imported module",
-                            self.interner.resolve(seg)
-                        ),
-                    )
-                    .with_primary_label(span, "private item imported here")
-                    .with_secondary_label(def_span, "defined as private here"),
-                );
-            }
-
-            cur_kind = next_kind;
-            cur_id = next_id;
-            cur_scope = match cur_kind {
-                DefKind::Mod => ScopeOwner::InlineMod(cur_id),
-                DefKind::FileMod => ScopeOwner::File(self.state.defs[cur_id.0 as usize].file),
-                _ => cur_scope,
-            };
-        }
-
-        Some((cur_kind, cur_id))
+    ) -> Option<ResolvedTarget> {
+        let root_def = *self.state.file_root_defs.get(&target_file)?;
+        let root_name = self.state.defs[root_def.0 as usize].name;
+        let root_span = self.state.defs[root_def.0 as usize].span;
+        let (target, _, _) = self.step_target_segments(
+            ResolvedTarget::Def(DefKind::FileMod, root_def),
+            Visibility::Public,
+            root_span,
+            root_name,
+            segments,
+            span,
+        )?;
+        Some(target)
     }
 
     fn resolve_items(&mut self, items: &[ItemId]) {
@@ -993,9 +1367,25 @@ impl FileResolver<'_> {
                         }
                     }
                     self.local_scopes.push(fx_index_map());
+                    let mut seen_params: FxIndexMap<Symbol, Span> = fx_index_map();
                     for (idx, p) in f.params.iter().enumerate() {
-                        let local_id =
-                            self.alloc_local(p.name, false, Span::new(self.hir.file, p.range));
+                        let pspan = Span::new(self.hir.file, p.range);
+                        if let Some(&prev_span) = seen_params.get(&p.name) {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0202,
+                                    format!(
+                                        "duplicate parameter `{}` in function",
+                                        self.interner.resolve(p.name)
+                                    ),
+                                )
+                                .with_primary_label(pspan, "duplicate parameter")
+                                .with_secondary_label(prev_span, "first declared here"),
+                            );
+                        } else {
+                            seen_params.insert(p.name, pspan);
+                        }
+                        let local_id = self.alloc_local(p.name, false, pspan);
                         self.param_locals.insert((item_id, idx), local_id);
                     }
                     self.resolve_expr(f.body);
@@ -1012,7 +1402,24 @@ impl FileResolver<'_> {
                             .copied()
                             .is_some_and(|id| self.push_type_params(id));
                         let efn_span = Span::new(self.hir.file, efn.range);
+                        let mut seen_params: FxIndexMap<Symbol, Span> = fx_index_map();
                         for p in &efn.params {
+                            let pspan = Span::new(self.hir.file, p.range);
+                            if let Some(&prev_span) = seen_params.get(&p.name) {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0202,
+                                        format!(
+                                            "duplicate parameter `{}` in extern function",
+                                            self.interner.resolve(p.name)
+                                        ),
+                                    )
+                                    .with_primary_label(pspan, "duplicate parameter")
+                                    .with_secondary_label(prev_span, "first declared here"),
+                                );
+                            } else {
+                                seen_params.insert(p.name, pspan);
+                            }
                             self.resolve_type(p.ty);
                         }
                         self.resolve_type(efn.ret_ty);
@@ -1161,30 +1568,40 @@ impl FileResolver<'_> {
             if let Some(prim) = lookup_prim_ty(name) {
                 return Res::Prim(prim);
             }
-            for &owner in self.scope_stack.iter().rev() {
-                if let Some(tys) = self.state.std_types.get(&owner)
-                    && let Some(&std_ty) = tys.get(&segments[0])
-                {
-                    return Res::StdType(std_ty);
-                }
-            }
-            if let Some(lid) = self.lookup_local(segments[0]) {
+            // Compile-time type locals (e.g. `let Inner = Type::inner(T)`) shadow outer module types.
+            if let Some(lid) = self.lookup_local(segments[0])
+                && self.comptime_type_locals.contains(&lid)
+            {
                 return Res::Local(lid);
             }
-        }
-        if segments.len() == 2 {
+            // Check innermost enclosing lexical module binding (stopping at the first scope that
+            // defines `segments[0]` so an inner `fn Foo` properly shadows an outer `type Foo`!).
+            let mut found_in_mod = false;
             for &owner in self.scope_stack.iter().rev() {
-                if let Some(mods) = self.state.std_mods.get(&owner)
-                    && let Some(&std_mod) = mods.get(&segments[0])
-                {
-                    let member_name = self.interner.resolve(segments[1]);
-                    if let Some(std_ty) = StdBuiltinType::lookup(std_mod, member_name) {
-                        return Res::StdType(std_ty);
+                if let Some((target, _, _)) = self.lookup_scope_target(owner, segments[0]) {
+                    found_in_mod = true;
+                    match target {
+                        ResolvedTarget::StdType(st) => return Res::StdType(st),
+                        ResolvedTarget::Def(kind, def_id)
+                            if matches!(
+                                kind,
+                                DefKind::TypeAlias | DefKind::OpaqueType | DefKind::ExternType
+                            ) =>
+                        {
+                            return Res::Def(kind, def_id);
+                        }
+                        _ => break,
                     }
                 }
             }
+            // Only fall back to non-comptime runtime locals when no module binding exists (so
+            // `fn make(User: Int) -> User { let u: User = ... }` resolves `User` to `type User`,
+            // while `let x = 1; let y: x = 1;` still hits the clear type-checker diagnostic).
+            if !found_in_mod && let Some(lid) = self.lookup_local(segments[0]) {
+                return Res::Local(lid);
+            }
         }
-        let res = self.resolve_path(segments, span);
+        let res = self.resolve_path(segments, span, true);
         if let Res::Def(kind, _) = res
             && !matches!(
                 kind,
@@ -1196,6 +1613,17 @@ impl FileResolver<'_> {
                 Diagnostic::error(
                     ErrorCode::E0200,
                     format!("expected a type, found {kind:?} `{}`", full.join("::")),
+                )
+                .with_primary_label(span, "not a type"),
+            );
+            return Res::Error;
+        }
+        if let Res::StdFn(_) = res {
+            let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0200,
+                    format!("expected a type, found function `{}`", full.join("::")),
                 )
                 .with_primary_label(span, "not a type"),
             );
@@ -1280,9 +1708,16 @@ impl FileResolver<'_> {
             }
             Expr::Match { scrutinee, arms } => {
                 self.resolve_expr(*scrutinee);
+                let scrut_is_type = self.expr_may_be_comptime_type(*scrutinee);
+                let scrut_is_meta = self.expr_is_comptime_meta_local(*scrutinee);
                 for arm in arms {
                     self.local_scopes.push(fx_index_map());
                     self.bind_pat(arm.pat, false);
+                    if scrut_is_type {
+                        self.mark_pat_ident_as_comptime_type(arm.pat);
+                    } else if scrut_is_meta {
+                        self.mark_comptime_meta_pat(arm.pat);
+                    }
                     if let Some(g) = arm.guard {
                         self.resolve_expr(g);
                     }
@@ -1333,11 +1768,28 @@ impl FileResolver<'_> {
                     }
                 }
                 self.local_scopes.push(fx_index_map());
+                let mut seen_params: FxIndexMap<Symbol, Span> = fx_index_map();
                 for (idx, p) in params.iter().enumerate() {
                     if let Some(ty) = p.ty {
                         self.resolve_type(ty);
                     }
-                    let lid = self.alloc_local(p.name, false, Span::new(self.hir.file, p.range));
+                    let pspan = Span::new(self.hir.file, p.range);
+                    if let Some(&prev_span) = seen_params.get(&p.name) {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0202,
+                                format!(
+                                    "duplicate parameter `{}` in closure",
+                                    self.interner.resolve(p.name)
+                                ),
+                            )
+                            .with_primary_label(pspan, "duplicate parameter")
+                            .with_secondary_label(prev_span, "first declared here"),
+                        );
+                    } else {
+                        seen_params.insert(p.name, pspan);
+                    }
+                    let lid = self.alloc_local(p.name, false, pspan);
                     self.closure_param_locals.insert((expr_id, idx), lid);
                 }
                 self.resolve_expr(*body);
@@ -1359,6 +1811,13 @@ impl FileResolver<'_> {
                 }
                 self.resolve_expr(*value);
                 self.bind_pat(*pat, *is_mut);
+                if !*is_mut && ty.is_none() {
+                    if self.expr_may_be_comptime_type(*value) {
+                        self.mark_pat_ident_as_comptime_type(*pat);
+                    } else if self.expr_is_comptime_meta_local(*value) {
+                        self.mark_comptime_meta_pat(*pat);
+                    }
+                }
             }
             Stmt::Const(c) => {
                 self.resolve_type(c.ty);
@@ -1404,11 +1863,18 @@ impl FileResolver<'_> {
                 }
             }
             Stmt::For {
-                pat, iter, body, ..
+                is_comptime,
+                pat,
+                iter,
+                body,
             } => {
                 self.resolve_expr(*iter);
+                let is_meta_iter = *is_comptime && self.expr_is_type_reflection_iter(*iter);
                 self.local_scopes.push(fx_index_map());
                 self.bind_pat(*pat, false);
+                if is_meta_iter {
+                    self.mark_comptime_meta_pat(*pat);
+                }
                 self.resolve_expr(*body);
                 self.local_scopes.pop();
             }
@@ -1551,6 +2017,119 @@ impl FileResolver<'_> {
         None
     }
 
+    fn unwrap_transparent_block(&self, mut expr_id: ExprId) -> ExprId {
+        while let Expr::Block {
+            stmts,
+            tail: Some(t),
+        } = &self.hir.exprs[expr_id]
+        {
+            if stmts.is_empty() {
+                expr_id = *t;
+            } else {
+                break;
+            }
+        }
+        expr_id
+    }
+
+    fn expr_is_type_reflection_iter(&self, expr_id: ExprId) -> bool {
+        let inner = self.unwrap_transparent_block(expr_id);
+        matches!(
+            &self.hir.exprs[inner],
+            Expr::Call { callee, .. }
+                if matches!(
+                    self.expr_res.get(callee),
+                    Some(Res::StdFn(StdBuiltinFn::TypeFields | StdBuiltinFn::TypeVariants))
+                )
+        )
+    }
+
+    fn expr_is_comptime_meta_local(&self, expr_id: ExprId) -> bool {
+        let inner = self.unwrap_transparent_block(expr_id);
+        matches!(
+            &self.hir.exprs[inner],
+            Expr::Path(_)
+                if matches!(
+                    self.expr_res.get(&inner),
+                    Some(Res::Local(lid)) if self.comptime_meta_locals.contains(lid)
+                )
+        )
+    }
+
+    fn expr_may_be_comptime_type(&self, expr_id: ExprId) -> bool {
+        match &self.hir.exprs[expr_id] {
+            Expr::Path(_) => match self.expr_res.get(&expr_id) {
+                Some(Res::TypeParam(tp_id)) => {
+                    self.state.type_params[tp_id.0 as usize].kind == TypeParamKind::ComptimeType
+                }
+                Some(Res::Local(lid)) => self.comptime_type_locals.contains(lid),
+                _ => false,
+            },
+            Expr::Field { base, field } => {
+                matches!(self.interner.resolve(*field), "ty" | "payloadTy")
+                    && self.expr_is_comptime_meta_local(*base)
+            }
+            Expr::Call { callee, .. } => {
+                matches!(
+                    self.expr_res.get(callee),
+                    Some(Res::StdFn(StdBuiltinFn::TypeInner))
+                )
+            }
+            Expr::Block { tail: Some(t), .. } => self.expr_may_be_comptime_type(*t),
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.expr_may_be_comptime_type(*then_branch)
+                    || else_branch.is_some_and(|e| self.expr_may_be_comptime_type(e))
+            }
+            Expr::Match { arms, .. } => arms
+                .iter()
+                .any(|arm| self.expr_may_be_comptime_type(arm.body)),
+            _ => false,
+        }
+    }
+
+    fn mark_pat_ident_as_comptime_type(&mut self, pat_id: PatId) {
+        match &self.hir.pats[pat_id] {
+            Pat::Ident(_) => {
+                if let Some(&lid) = self.pat_locals.get(&pat_id) {
+                    self.comptime_type_locals.insert(lid);
+                }
+            }
+            Pat::Or(alts) => {
+                for &alt in alts {
+                    self.mark_pat_ident_as_comptime_type(alt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_comptime_meta_pat(&mut self, pat_id: PatId) {
+        match &self.hir.pats[pat_id] {
+            Pat::Ident(_) => {
+                if let Some(&lid) = self.pat_locals.get(&pat_id) {
+                    self.comptime_meta_locals.insert(lid);
+                }
+            }
+            Pat::Record { fields, .. } => {
+                for &(fname, sub) in fields {
+                    if matches!(self.interner.resolve(fname), "ty" | "payloadTy") {
+                        self.mark_pat_ident_as_comptime_type(sub);
+                    }
+                }
+            }
+            Pat::Or(alts) => {
+                for &alt in alts {
+                    self.mark_comptime_meta_pat(alt);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn resolve_value_path(&mut self, segments: &[Symbol], span: Span) -> Res {
         if segments.len() == 1
             && let Some(lid) = self.lookup_local(segments[0])
@@ -1564,36 +2143,12 @@ impl FileResolver<'_> {
         {
             return Res::TypeParam(tp_id);
         }
-        // Check explicitly imported `std:*` value functions and std module aliases
-        if segments.len() == 1 {
-            for &owner in self.scope_stack.iter().rev() {
-                if let Some(fns) = self.state.std_fns.get(&owner)
-                    && let Some(&builtin) = fns.get(&segments[0])
-                {
-                    return Res::StdFn(builtin);
-                }
-            }
-        }
-        if segments.len() == 2 {
-            for &owner in self.scope_stack.iter().rev() {
-                if let Some(mods) = self.state.std_mods.get(&owner)
-                    && let Some(&std_mod) = mods.get(&segments[0])
-                {
-                    let f = self.interner.resolve(segments[1]);
-                    if let Some(builtin) = StdBuiltinFn::lookup_in_std(std_mod, f) {
-                        return Res::StdFn(builtin);
-                    }
-                }
-            }
-        }
-        // Check lexical module chain first so local modules can shadow prelude names
+        // Check lexical module chain first so local modules/imports can shadow prelude names
         let shadowed_in_lexical = segments.first().is_some_and(|first| {
-            self.scope_stack.iter().rev().any(|owner| {
-                self.state
-                    .mod_members
-                    .get(owner)
-                    .is_some_and(|m| m.contains_key(first))
-            })
+            self.scope_stack
+                .iter()
+                .rev()
+                .any(|&owner| self.lookup_scope_target(owner, *first).is_some())
         });
         if !shadowed_in_lexical && segments.len() == 2 {
             let m = self.interner.resolve(segments[0]);
@@ -1602,7 +2157,7 @@ impl FileResolver<'_> {
                 return Res::StdFn(builtin);
             }
         }
-        let res = self.resolve_path(segments, span);
+        let res = self.resolve_path(segments, span, false);
         if let Res::Def(kind, _) = res
             && !matches!(kind, DefKind::Fn | DefKind::ExternFn | DefKind::Const)
         {
@@ -1616,27 +2171,37 @@ impl FileResolver<'_> {
             );
             return Res::Error;
         }
+        if let Res::StdType(_) = res {
+            let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0200,
+                    format!("expected a value, found type `{}`", full.join("::")),
+                )
+                .with_primary_label(span, "not a value"),
+            );
+            return Res::Error;
+        }
         res
     }
 
-    /// Resolve a possibly qualified path using lexical inline `mod` scoping and `pub` checks.
-    fn resolve_path(&mut self, segments: &[Symbol], span: Span) -> Res {
+    /// Resolve a possibly qualified path using lexical inline `mod` scoping, `pub` checks,
+    /// and re-exported `std:*` modules/types/functions.
+    fn resolve_path(&mut self, segments: &[Symbol], span: Span, prefer_type: bool) -> Res {
         let Some(&first) = segments.first() else {
             return Res::Error;
         };
 
         // Search enclosing lexical module chain from innermost to file root
-        let mut found: Option<(DefKind, DefId)> = None;
+        let mut found: Option<(ResolvedTarget, Visibility, Span)> = None;
         for &owner in self.scope_stack.iter().rev() {
-            if let Some(members) = self.state.mod_members.get(&owner)
-                && let Some(entry) = members.get(&first)
-            {
-                found = Some((entry.kind, entry.def_id));
+            if let Some(entry) = self.lookup_scope_target(owner, first) {
+                found = Some(entry);
                 break;
             }
         }
 
-        let Some((mut cur_kind, mut cur_id)) = found else {
+        let Some((cur, vis, def_span)) = found else {
             let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
             self.state.diagnostics.push(
                 Diagnostic::error(
@@ -1648,73 +2213,39 @@ impl FileResolver<'_> {
             return Res::Error;
         };
 
-        for &seg in &segments[1..] {
-            let target_owner = match cur_kind {
-                DefKind::Mod => ScopeOwner::InlineMod(cur_id),
-                DefKind::FileMod => ScopeOwner::File(self.state.defs[cur_id.0 as usize].file),
-                _ => {
-                    self.state.diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0200,
-                            format!(
-                                "`{}` is not a module",
-                                self.interner
-                                    .resolve(self.state.defs[cur_id.0 as usize].name)
-                            ),
-                        )
-                        .with_primary_label(span, "expected module"),
-                    );
-                    return Res::Error;
-                }
-            };
-            let Some(members) = self.state.mod_members.get(&target_owner) else {
-                return Res::Error;
-            };
-            let Some(&ModMember {
-                kind: next_kind,
-                def_id: next_id,
-                visibility: vis,
-                span: def_span,
-            }) = members.get(&seg)
-            else {
+        let Some((target, _, _)) =
+            self.step_target_segments(cur, vis, def_span, first, &segments[1..], span)
+        else {
+            return Res::Error;
+        };
+
+        match target {
+            ResolvedTarget::Def(kind, id) => Res::Def(kind, id),
+            ResolvedTarget::StdType(ty) => Res::StdType(ty),
+            ResolvedTarget::StdFn(f) => Res::StdFn(f),
+            ResolvedTarget::StdMod(_) => {
+                let full: Vec<&str> = segments.iter().map(|s| self.interner.resolve(*s)).collect();
                 self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0200,
                         format!(
-                            "`{}` not found in module `{}`",
-                            self.interner.resolve(seg),
-                            self.interner
-                                .resolve(self.state.defs[cur_id.0 as usize].name)
+                            "expected a {}, found standard module `{}`",
+                            if prefer_type { "type" } else { "value" },
+                            full.join("::")
                         ),
                     )
-                    .with_primary_label(span, "unresolved member"),
+                    .with_primary_label(
+                        span,
+                        if prefer_type {
+                            "not a type"
+                        } else {
+                            "not a value"
+                        },
+                    ),
                 );
-                return Res::Error;
-            };
-
-            // Enforce `pub` visibility unless we are lexically inside `target_owner`
-            let inside_target = self.scope_stack.contains(&target_owner);
-            if vis == Visibility::Private && !inside_target {
-                self.state.diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0203,
-                        format!(
-                            "`{}` is private to module `{}`",
-                            self.interner.resolve(seg),
-                            self.interner
-                                .resolve(self.state.defs[cur_id.0 as usize].name)
-                        ),
-                    )
-                    .with_primary_label(span, "private item accessed here")
-                    .with_secondary_label(def_span, "defined as private here"),
-                );
+                Res::Error
             }
-
-            cur_kind = next_kind;
-            cur_id = next_id;
         }
-
-        Res::Def(cur_kind, cur_id)
     }
 }
 

@@ -12,8 +12,10 @@ impl Parser<'_> {
         if !self.expect(SyntaxKind::L_BRACE) {
             return self.complete(m, SyntaxKind::BLOCK);
         }
-        let prev = self.allow_brace_closure;
+        let prev_brace = self.allow_brace_closure;
+        let prev_fat = self.allow_fat_arrow_closure;
         self.allow_brace_closure = true;
+        self.allow_fat_arrow_closure = true;
         while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
             let before = self.pos;
             self.parse_stmt_or_tail_expr();
@@ -24,7 +26,8 @@ impl Parser<'_> {
                 self.complete(err, SyntaxKind::ERROR_NODE);
             }
         }
-        self.allow_brace_closure = prev;
+        self.allow_brace_closure = prev_brace;
+        self.allow_fat_arrow_closure = prev_fat;
         self.expect(SyntaxKind::R_BRACE);
         self.complete(m, SyntaxKind::BLOCK)
     }

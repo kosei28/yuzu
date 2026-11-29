@@ -3453,3 +3453,360 @@ pub fn main() -> {
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn e2e_slice_d_frontend_and_resolver_correctness() -> Result<(), Box<dyn std::error::Error>> {
+    // Tests Issue #26 (Slice D) fixes end-to-end on Node.js:
+    // 1. Parser lookahead `a < b && c > (1 + 2)` parsed as comparison (not generic call).
+    // 2. Match guard `y if (y) => 1` & `y if flag && (y) => 1` parsed cleanly while still allowing
+    //    real closures inside nested calls/parens (`y if apply((z) => z, y) => 1`).
+    // 3. Runtime locals/params with same name as a type (`fn make(User: Int) -> User`) do not
+    //    shadow module-level type names in type annotations.
+    // 4. Multi-file `pub from "std:*" use ...` re-exports (module, type, fn), non-module
+    //    intermediate segment rejection (`E0200`), and private std import enforcement (`E0203`).
+    let single_src = r#"
+from "std:type" use Type;
+from "std:json" use Json;
+from "std:async" use { all };
+
+type User = { id: Int };
+type Inner = String;
+type Payload = String;
+type FieldTy = String;
+
+fn makeUser(User: Int) -> User {
+  let u: User = { id: User };
+  u
+}
+
+fn runtimeTyFieldNoShadow(r: { ty: Int }) -> Int {
+  let User = r.ty;
+  let u: User = { id: User };
+  let { ty: User } = r;
+  let u2: User = { id: User + 1 };
+  u.id + u2.id
+}
+
+fn unwrapComptimeLocalShadow<comptime T: type>(v: Int) -> Int {
+  let Inner = Type::inner(T);
+  let x: Inner = v;
+  x
+}
+
+fn variantPayloadTyShadow<comptime T: type>(v: Int) -> Int {
+  let mut out = 0;
+  comptime for variant in Type::variants(T) {
+    comptime if variant.hasPayload {
+      let Payload = variant.payloadTy;
+      let tmp: Payload = v;
+      out = out + tmp;
+    }
+  }
+  out
+}
+
+fn recordFieldTyShadow<comptime T: type>(v: Int) -> Int {
+  let mut out = 0;
+  comptime for f in Type::fields(T) {
+    let FieldTy = f.ty;
+    let tmp: FieldTy = v;
+    out = out + tmp;
+  }
+  out
+}
+
+mod InnerShadowStd {
+  pub mod Json {
+    pub type Value = Int;
+    pub fn decode(x: Int) -> Int {
+      x + 1
+    }
+  }
+  pub fn testJson(v: Json::Value) -> Int {
+    Json::decode(v)
+  }
+
+  fn all(x: Int) -> Int {
+    x + 2
+  }
+  pub fn testAll() -> Int {
+    all(40)
+  }
+}
+
+fn idGeneric<T>(x: T) -> T {
+  x
+}
+
+fn applyBool(f: (Bool) -> Bool, b: Bool) -> Bool {
+  f(b)
+}
+
+fn guardParen(x: Bool) -> Int {
+  match x {
+    y if (y) => 10,
+    _ => 20,
+  }
+}
+
+fn guardAndParen(flag: Bool, x: Bool) -> Int {
+  match x {
+    y if flag && (y) => 30,
+    _ => 40,
+  }
+}
+
+fn guardWithNestedClosure(x: Bool) -> Int {
+  match x {
+    y if applyBool((z: Bool) => z, y) => 50,
+    _ => 60,
+  }
+}
+
+fn guardNestedMatchClosure(x: Bool) -> Int {
+  match x {
+    y if match y { true => (z: Bool) => z, false => (z: Bool) => !z } |> applyBool(y) => 70,
+    _ => 80,
+  }
+}
+
+fn guardMatchScrutineeClosure(x: Bool) -> Int {
+  match x {
+    y if match (z: Bool) => z { f => f(y) } => 110,
+    _ => 120,
+  }
+}
+
+fn headerNestedMatchBraceClosure(x: Bool) -> Int {
+  if match x { true => (z: Bool) { z }, false => (z: Bool) { !z } } |> applyBool(x) {
+    90
+  } else {
+    91
+  }
+}
+
+pub fn main() -> {
+  cmpOk: Bool,
+  cmpFalse: Bool,
+  recCmpX: Bool,
+  recCmpY: Bool,
+  genCall: Int,
+  userId: Int,
+  runtimeTyNoShadow: Int,
+  comptimeLocalShadow: Int,
+  payloadTyShadow: Int,
+  fieldTyShadow: Int,
+  shadowStdJson: Int,
+  shadowStdAll: Int,
+  g1True: Int,
+  g1False: Int,
+  g2True: Int,
+  g2False: Int,
+  g3True: Int,
+  g3False: Int,
+  g4Nested: Int,
+  g5ScrutineeClosureTrue: Int,
+  g5ScrutineeClosureFalse: Int,
+  headerNested: Int,
+} {
+  let a = 1;
+  let b = 2;
+  let c = 5;
+  let cmpOk = a < b && c > (1 + 2);
+  let cmpFalse = a < b && c > (3 + 4);
+  let recCmp = { x: a < b, y: c > (1 + 2) };
+  let genCall = idGeneric<Int>(77);
+  let u = makeUser(42);
+  {
+    cmpOk,
+    cmpFalse,
+    recCmpX: recCmp.x,
+    recCmpY: recCmp.y,
+    genCall,
+    userId: u.id,
+    runtimeTyNoShadow: runtimeTyFieldNoShadow({ ty: 20 }),
+    comptimeLocalShadow: unwrapComptimeLocalShadow<Option<Int>>(55),
+    payloadTyShadow: variantPayloadTyShadow<[#None | #Some(Int)]>(33),
+    fieldTyShadow: recordFieldTyShadow<{ a: Int, b: Int }>(15),
+    shadowStdJson: InnerShadowStd::testJson(40),
+    shadowStdAll: InnerShadowStd::testAll(),
+    g1True: guardParen(true),
+    g1False: guardParen(false),
+    g2True: guardAndParen(true, true),
+    g2False: guardAndParen(false, true),
+    g3True: guardWithNestedClosure(true),
+    g3False: guardWithNestedClosure(false),
+    g4Nested: guardNestedMatchClosure(false),
+    g5ScrutineeClosureTrue: guardMatchScrutineeClosure(true),
+    g5ScrutineeClosureFalse: guardMatchScrutineeClosure(false),
+    headerNested: headerNestedMatchBraceClosure(false),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice_d_single_file", single_src)?;
+    assert_eq!(res["cmpOk"], true);
+    assert_eq!(res["cmpFalse"], false);
+    assert_eq!(res["recCmpX"], true);
+    assert_eq!(res["recCmpY"], true);
+    assert_eq!(res["genCall"], 77);
+    assert_eq!(res["userId"], 42);
+    assert_eq!(res["runtimeTyNoShadow"], 41);
+    assert_eq!(res["comptimeLocalShadow"], 55);
+    assert_eq!(res["payloadTyShadow"], 33);
+    assert_eq!(res["fieldTyShadow"], 30);
+    assert_eq!(res["shadowStdJson"], 41);
+    assert_eq!(res["shadowStdAll"], 42);
+    assert_eq!(res["g1True"], 10);
+    assert_eq!(res["g1False"], 20);
+    assert_eq!(res["g2True"], 30);
+    assert_eq!(res["g2False"], 40);
+    assert_eq!(res["g3True"], 50);
+    assert_eq!(res["g3False"], 60);
+    assert_eq!(res["g4Nested"], 70);
+    assert_eq!(res["g5ScrutineeClosureTrue"], 110);
+    assert_eq!(res["g5ScrutineeClosureFalse"], 120);
+    assert_eq!(res["headerNested"], 90);
+
+    // Multi-file tests: `pub from "std:*" use ...` re-exports, non-module segment E0200, private std E0203
+    let tmp = std::env::temp_dir().join(format!("yuzu_slice_d_multifile_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "slice_d_multi", "version": "0.1.0" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/std_reexp.yuzu"),
+        r#"
+pub from "std:json" use Json;
+pub from "std:ffi" use Unknown;
+pub from "std:async" use { all };
+from "std:json" use Json as PrivateJson;
+
+pub fn notAMod() -> Int {
+  1
+}
+
+pub mod StdBox {
+  pub from "std:json" use Json;
+  pub from "std:ffi" use Unknown;
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "./std_reexp.yuzu" use { Json, Unknown, all, StdBox };
+
+async fn work(n: Int) -> Int {
+  n * 2
+}
+
+fn acceptUnknown(_x: Unknown) -> Int {
+  9
+}
+
+pub async fn main() -> {
+  encoded: String,
+  decoded: Int,
+  allSum: Int,
+  boxDecoded: Int,
+} {
+  let encoded = Json::encode<Int>(42);
+  let decoded = try {
+    Json::decode<Int>(encoded)
+  } catch _ {
+    _ => -1,
+  };
+  let boxDecoded = try {
+    StdBox::Json::decode<Int>("99")
+  } catch _ {
+    _ => -1,
+  };
+  let xs = await all([work(3), work(4)]);
+  let mut allSum = 0;
+  for v in xs {
+    allSum = allSum + v;
+  }
+  {
+    encoded,
+    decoded,
+    allSum,
+    boxDecoded,
+  }
+}
+"#,
+    )?;
+    let out_dir = tmp.join("dist");
+    let (proj_res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !proj_res.has_errors(),
+        "unexpected errors in Slice D multi-file std reexport project: {:?}",
+        proj_res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing main.mjs")?;
+    let runner = format!(
+        "import {{ main }} from {}; const r = await main(); console.log(JSON.stringify(r));",
+        serde_json::to_string(&mjs_path.display().to_string())?
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for Slice D multi-file:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(val["encoded"], "42");
+    assert_eq!(val["decoded"], 42);
+    assert_eq!(val["allSum"], 14);
+    assert_eq!(val["boxDecoded"], 99);
+
+    // Negative test 1: `from "./std_reexp.yuzu" use notAMod::notAMod;` must reject non-module segment with E0200
+    fs::write(
+        tmp.join("src/bad_seg.yuzu"),
+        r#"
+from "./std_reexp.yuzu" use notAMod::notAMod;
+pub fn main() -> Int { 0 }
+"#,
+    )?;
+    let bad_seg_res = yuzu_driver::compile_project_entry(&tmp.join("src/bad_seg.yuzu"), false)?;
+    assert!(
+        bad_seg_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0200),
+        "expected E0200 for non-module intermediate segment in `from ... use a::b`, got: {:?}",
+        bad_seg_res.diagnostics
+    );
+
+    // Negative test 2: importing private `from "std:json" use Json as PrivateJson` must fail with E0203
+    fs::write(
+        tmp.join("src/bad_priv_std.yuzu"),
+        r#"
+from "./std_reexp.yuzu" use { PrivateJson };
+pub fn main() -> Int { 0 }
+"#,
+    )?;
+    let bad_priv_res =
+        yuzu_driver::compile_project_entry(&tmp.join("src/bad_priv_std.yuzu"), false)?;
+    assert!(
+        bad_priv_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0203),
+        "expected E0203 for private std import re-access, got: {:?}",
+        bad_priv_res.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

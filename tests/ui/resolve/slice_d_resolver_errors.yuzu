@@ -1,0 +1,34 @@
+// mode: check-fail
+
+from "std:json" use a::b; //~ ERROR E0200
+from "std:json" use Json;
+from "std:json" use Json; //~ ERROR E0202
+
+fn localClash() -> Int {
+  1
+}
+from "std:async" use { all as localClash }; //~ ERROR E0202
+
+from "./dummy.mjs" extern {
+  fn extDup(x: Int, x: Int) -> Int; //~ ERROR E0202
+}
+
+pub fn dupFn(x: Int, x: Int) -> Int { //~ ERROR E0202
+  x
+}
+
+pub fn dupClosure() -> Int {
+  let f = (a: Int, a: Int) => a; //~ ERROR E0202
+  f(1, 2)
+}
+
+type OuterFoo = Int;
+
+mod ShadowFoo {
+  fn OuterFoo() -> Int {
+    1
+  }
+  pub fn bad(x: OuterFoo) -> Int { //~ ERROR E0200
+    x
+  }
+}

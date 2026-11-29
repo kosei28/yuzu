@@ -197,9 +197,24 @@ impl Parser<'_> {
             if self.eat(SyntaxKind::DOT2) {
                 self.expect(SyntaxKind::IDENT);
             } else if self.at(SyntaxKind::IDENT) {
+                let name = self.nth_text(0).to_owned();
+                let is_known = name == "Ask" || name == "Throw";
+                if !is_known {
+                    self.error_at_current(
+                        ErrorCode::E0104,
+                        format!(
+                            "unknown effect `{name}`; expected `Ask<...>`, `Throw<...>`, or `..E`"
+                        ),
+                    );
+                }
                 self.bump();
                 if self.at(SyntaxKind::LT) {
                     self.parse_type_args();
+                } else if is_known {
+                    self.error_at_current(
+                        ErrorCode::E0104,
+                        format!("effect `{name}` requires a type argument, e.g. `{name}<...>`"),
+                    );
                 }
             } else {
                 self.abandon(item);
