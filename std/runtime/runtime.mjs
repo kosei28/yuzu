@@ -12,10 +12,18 @@ export function $yuzuThrow(variant) {
   });
 }
 
+export function $yuzuDefine(obj, key, val) {
+  Object.defineProperty(obj, key, {
+    value: val,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
 export function $yuzuEq(a, b) {
-  if (a === b) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    return false;
+    return a === b;
   }
   if (Array.isArray(a)) {
     if (!Array.isArray(b) || a.length !== b.length) return false;

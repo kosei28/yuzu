@@ -2308,18 +2308,40 @@ impl Checker<'_> {
                                 .fn_schemes
                                 .get(&def_id)
                                 .map_or(EffectAbi::Pure, |s| s.runtime_abi.abi);
-                            let wraps_js_error =
-                                self.state.def_tys.get(&def_id).copied().is_some_and(|fty| {
+                            let (wraps_js_error, throw_pass_through) = self
+                                .state
+                                .def_tys
+                                .get(&def_id)
+                                .copied()
+                                .map_or((false, ExternThrowPassThrough::DeclaredTags(Vec::new())), |fty| {
                                     match self.state.tys.get(fty) {
                                         TyKind::Fn { effects, .. } => {
                                             let norm = self.unify.normalize_effect_row(effects);
-                                            norm.throw.as_ref().is_some_and(|v| {
+                                            let eff_open = matches!(norm.tail, EffectTail::Param(_));
+                                            if let Some(v) = &norm.throw {
                                                 let flat = self.unify.normalize_variant_row(v);
-                                                flat.cases.contains_key(&js_err_sym)
-                                                    || matches!(flat.tail, RowTail::Param(_))
-                                            })
+                                                let wraps = flat.cases.contains_key(&js_err_sym)
+                                                    || matches!(flat.tail, RowTail::Param(_));
+                                                let pass = if eff_open
+                                                    || flat.tail != RowTail::Closed
+                                                {
+                                                    ExternThrowPassThrough::AnyYuzuThrow
+                                                } else {
+                                                    ExternThrowPassThrough::DeclaredTags(
+                                                        flat.cases.keys().copied().collect(),
+                                                    )
+                                                };
+                                                (wraps, pass)
+                                            } else if eff_open {
+                                                (false, ExternThrowPassThrough::AnyYuzuThrow)
+                                            } else {
+                                                (
+                                                    false,
+                                                    ExternThrowPassThrough::DeclaredTags(Vec::new()),
+                                                )
+                                            }
                                         }
-                                        _ => false,
+                                        _ => (false, ExternThrowPassThrough::DeclaredTags(Vec::new())),
                                     }
                                 });
                             fns.push(TirExternFn {
@@ -2330,6 +2352,7 @@ impl Checker<'_> {
                                 abi,
                                 param_count: ef.params.len(),
                                 wraps_js_error,
+                                throw_pass_through,
                             });
                         }
                     }
