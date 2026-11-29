@@ -6564,9 +6564,11 @@ impl Checker<'_> {
                         flat.tail = RowTail::Param(tp);
                     }
                     (RowTail::Closed, EffectTail::Infer(ev)) => {
-                        let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
-                        self.unify.link_eff_var_throw_row(ev, rv);
-                        flat.tail = RowTail::Infer(rv);
+                        if !self.unify.is_eff_var_no_throw(ev) {
+                            let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
+                            self.unify.link_eff_var_throw_row(ev, rv);
+                            flat.tail = RowTail::Infer(rv);
+                        }
                     }
                     (RowTail::Infer(rv), EffectTail::Param(tp)) => {
                         let r1 = self.state.tys.alloc(TyKind::Variant(VariantRow::open(
@@ -6581,7 +6583,9 @@ impl Checker<'_> {
                         flat = self.unify.normalize_variant_row(&flat);
                     }
                     (RowTail::Infer(rv), EffectTail::Infer(ev)) => {
-                        self.unify.link_eff_var_throw_row(ev, rv);
+                        if !self.unify.is_eff_var_no_throw(ev) {
+                            self.unify.link_eff_var_throw_row(ev, rv);
+                        }
                     }
                     (RowTail::Param(tp1), EffectTail::Param(tp2)) if tp1 != tp2 => {
                         self.state.diagnostics.push(
@@ -6608,12 +6612,16 @@ impl Checker<'_> {
                 VariantRow::open(fx_index_map(), RowTail::Param(tp)),
             )),
             (None, EffectTail::Infer(ev)) => {
-                let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
-                self.unify.link_eff_var_throw_row(ev, rv);
-                self.state.tys.alloc(TyKind::Variant(VariantRow::open(
-                    fx_index_map(),
-                    RowTail::Infer(rv),
-                )))
+                if self.unify.is_eff_var_no_throw(ev) {
+                    self.state.tys.never
+                } else {
+                    let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
+                    self.unify.link_eff_var_throw_row(ev, rv);
+                    self.state.tys.alloc(TyKind::Variant(VariantRow::open(
+                        fx_index_map(),
+                        RowTail::Infer(rv),
+                    )))
+                }
             }
             (None, EffectTail::Closed | EffectTail::Error) => self.state.tys.never,
         }

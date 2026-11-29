@@ -1856,14 +1856,24 @@ impl UnifyTable {
             (EffectTail::Param(p1), EffectTail::Param(p2)) if p1 == p2 => {}
             (other, EffectTail::Infer(ev)) => {
                 if other != EffectTail::Infer(ev) {
-                    self.link_eff_var(
-                        ev,
-                        EffectRow {
-                            ask: None,
-                            throw: None,
-                            tail: other,
-                        },
-                    );
+                    if self.is_eff_var_no_throw(ev) && matches!(other, EffectTail::Param(_)) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0402,
+                                "cannot propagate opaque polymorphic effect `..E` where `Throw` is forbidden",
+                            )
+                            .with_primary_label(span, "incompatible polymorphic effect"),
+                        );
+                    } else {
+                        self.link_eff_var(
+                            ev,
+                            EffectRow {
+                                ask: None,
+                                throw: None,
+                                tail: other,
+                            },
+                        );
+                    }
                 }
             }
             _ => {

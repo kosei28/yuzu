@@ -43,3 +43,21 @@ pub fn bypassDetachMultiTail<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
     let _ = await t;
   };
 }
+
+pub fn bypassNoThrowParam<..E>(g: () -> Int ! { ..E }) -> Task<Int, Never> ! { ..E } {
+  let hof = (cb) => {
+    let t: Task<Int, Never> = runAsync(cb);
+    let _: () -> Int ! { ..E } = cb; //~ ERROR E0402
+    t
+  };
+  hof(g) //~ ERROR E0402
+}
+
+pub fn bypassNoThrowDoubleCall() -> Task<Int, Never> ! { Throw<[#Boom]> } {
+  let hof = (cb) => {
+    let t1: Task<Int, Never> = runAsync(cb);
+    let _t2 = runAsync(cb);
+    t1
+  };
+  hof(() => { throw #Boom; 1 }) //~ ERROR E0402
+}
