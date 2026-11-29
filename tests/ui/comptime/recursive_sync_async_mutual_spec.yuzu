@@ -1,0 +1,23 @@
+// mode: check-fail
+
+fn a<comptime T: type>(n: Int) -> Int {
+  if n == 0 {
+    let t = b<T>(1); //~ ERROR E0503
+    detach {
+      let _ = await t;
+      ()
+    };
+    0
+  } else {
+    throw #Boom;
+    0
+  }
+}
+
+async fn b<comptime T: type>(n: Int) -> Int {
+  a<T>(n)
+}
+
+pub fn main() -> Int ! { Throw<[#Boom]> } {
+  a<Int>(0)
+}

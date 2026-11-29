@@ -206,6 +206,7 @@ pub fn check_project_with_comptime(
             spec_scc_stack: Vec::new(),
             effect_barrier_depth: 0,
             spec_barrier_depth: fx_index_map(),
+            spec_hit_unfinalized: false,
             same_file_item_by_def: fx_index_map(),
             checking_defs: fx_index_set(),
             checked_defs: fx_index_set(),
@@ -291,6 +292,25 @@ pub(crate) struct ProjectTypeState {
 type SpecSccEntry = (SpecializeKey, DefId, usize);
 type SpecSccFrame = (u32, u32, Vec<SpecSccEntry>);
 
+/// Heap-boxed saved checker state during recursive `fn<comptime T: type>` specialization
+/// to keep debug stack frames small at deep specialization depths.
+struct SpecSavedCtx<'a> {
+    hir: &'a ModuleHir,
+    rf: &'a ResolvedFile,
+    comptime_env: ComptimeEnv,
+    transparent_scopes: FxIndexSet<ScopeOwner>,
+    param_lacks: FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
+    ret_ty: Option<TyId>,
+    loop_depth: u32,
+    in_comptime_fn_def: bool,
+    hit_unfinalized: bool,
+    local_tys: FxIndexMap<LocalId, TyId>,
+    local_fn_abis: FxIndexMap<LocalId, FnRuntimeAbi>,
+    ambient: AmbientEffects,
+    structural_body_expr: Option<ExprId>,
+    synth_start: u32,
+}
+
 pub(crate) struct Checker<'a> {
     pub(crate) hirs: &'a FxIndexMap<FileId, &'a ModuleHir>,
     /// The file currently receiving emitted `TirItem`s and specialized helper functions.
@@ -325,6 +345,7 @@ pub(crate) struct Checker<'a> {
     spec_scc_stack: Vec<SpecSccFrame>,
     effect_barrier_depth: u32,
     spec_barrier_depth: FxIndexMap<DefId, u32>,
+    spec_hit_unfinalized: bool,
     same_file_item_by_def: FxIndexMap<DefId, ItemId>,
     pub(crate) checking_defs: FxIndexSet<DefId>,
     checked_defs: FxIndexSet<DefId>,
@@ -3854,7 +3875,6 @@ impl Checker<'_> {
                 type_args,
                 args,
             } => {
-                let mut forwarded_args: &[ExprId] = args;
                 // Intercept comptime builtins, `Json::decode`/`Json::encode`, `comptime fn`, and `fn<comptime T: type>`
                 if matches!(self.hir.exprs[*callee], Expr::Path(_)) {
                     match self.rf.expr_res.get(callee).copied() {
@@ -3864,299 +3884,8 @@ impl Checker<'_> {
                         Some(Res::StdFn(StdBuiltinFn::JsonEncode)) => {
                             return self.check_json_encode_call(type_args, args, span);
                         }
-                        Some(Res::StdFn(StdBuiltinFn::CompileError)) => {
-                            if self.in_comptime_fn_def {
-                                // Inside a `comptime fn` definition, statically typecheck the message
-                                // argument without triggering `E0502` until the function is invoked.
-                                if args.len() != 1 {
-                                    self.state.diagnostics.push(
-                                        Diagnostic::error(
-                                            ErrorCode::E0301,
-                                            format!(
-                                                "`Compile::error` expects 1 argument, found {}",
-                                                args.len()
-                                            ),
-                                        )
-                                        .with_primary_label(span, "argument count mismatch"),
-                                    );
-                                } else {
-                                    let _ = self.check_expr(args[0], self.state.tys.string);
-                                }
-                                return TirExpr {
-                                    ty: self.state.tys.never,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if args.len() != 1 {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0301,
-                                        format!(
-                                            "`Compile::error` expects 1 argument, found {}",
-                                            args.len()
-                                        ),
-                                    )
-                                    .with_primary_label(span, "argument count mismatch"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.never,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let arg0 = args[0];
-                            if self
-                                .check_pure_comptime_expr(
-                                    arg0,
-                                    self.state.tys.string,
-                                    "`Compile::error` message",
-                                )
-                                .is_none()
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.never,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let msg = match self.eval_comptime_expr(arg0, span) {
-                                Some(ComptimeValue::String(s)) => s,
-                                Some(_) => "compile error (non-string message)".to_owned(),
-                                None => {
-                                    return TirExpr {
-                                        ty: self.state.tys.never,
-                                        span,
-                                        kind: TirExprKind::Error,
-                                    };
-                                }
-                            };
-                            self.state.diagnostics.push(
-                                Diagnostic::error(ErrorCode::E0502, msg)
-                                    .with_primary_label(span, "`Compile::error` triggered here"),
-                            );
-                            return TirExpr {
-                                ty: self.state.tys.never,
-                                span,
-                                kind: TirExprKind::Error,
-                            };
-                        }
-                        Some(Res::StdFn(StdBuiltinFn::TypeCallDecl)) => {
-                            if args.len() < 2 {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0301,
-                                        "`Type::callDecl` expects at least 2 arguments: (type, declName, ...args)",
-                                    )
-                                    .with_primary_label(span, "missing arguments"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if !self.validate_comptime_type_arg(args[0], span) {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let Some(ComptimeValue::TypeVal(target_ty)) =
-                                self.eval_comptime_expr(args[0], span)
-                            else {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0510,
-                                        "`Type::callDecl` first argument must be a compile-time `type`",
-                                    )
-                                    .with_primary_label(span, "expected compile-time type"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            if self
-                                .check_pure_comptime_expr(
-                                    args[1],
-                                    self.state.tys.string,
-                                    "`Type::callDecl` declaration name",
-                                )
-                                .is_none()
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let Some(ComptimeValue::String(decl_name)) =
-                                self.eval_comptime_expr(args[1], span)
-                            else {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0511,
-                                        "`Type::callDecl` second argument must be a compile-time `String`",
-                                    )
-                                    .with_primary_label(span, "expected compile-time declaration name"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            let resolved_decl = {
-                                let mut host = ComptimeHost {
-                                    hirs: self.hirs,
-                                    resolved: self.resolved,
-                                    tys: &mut self.state.tys,
-                                    interner: self.interner,
-                                    transparent_scopes: &self.transparent_scopes,
-                                    shorthand_record_exprs: &self.state.shorthand_record_exprs,
-                                    checking_defs: &self.checking_defs,
-                                    diagnostics: &mut self.state.diagnostics,
-                                };
-                                self.comptime
-                                    .resolve_type_decl(&mut host, target_ty, &decl_name, span, true)
-                            };
-                            let Some(decl_def_id) = resolved_decl else {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            forwarded_args = &args[2..];
-                            if self.state.comptime_fns.contains(&decl_def_id) {
-                                return self.eval_comptime_fn_call(
-                                    decl_def_id,
-                                    expr_id,
-                                    &[],
-                                    forwarded_args,
-                                    span,
-                                );
-                            }
-                            if self.state.comptime_type_fns.contains_key(&decl_def_id) {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0511,
-                                        "`Type::callDecl` cannot invoke a `fn<comptime T: type>` template directly",
-                                    )
-                                    .with_primary_label(span, "comptime-type template not callable via `Type::callDecl`"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let ty = self.instantiate_fn(decl_def_id, None, span);
-                            let callee_expr = TirExpr {
-                                ty,
-                                span,
-                                kind: TirExprKind::DefRef(decl_def_id),
-                            };
-                            return self.finish_call_expr(callee_expr, forwarded_args, span);
-                        }
                         Some(Res::StdFn(b)) if b.is_comptime_only() => {
-                            let expected_arity = match b {
-                                StdBuiltinFn::TypeHasDecl => 2,
-                                StdBuiltinFn::TypeIsRecord
-                                | StdBuiltinFn::TypeFields
-                                | StdBuiltinFn::TypeIsVariant
-                                | StdBuiltinFn::TypeVariants
-                                | StdBuiltinFn::TypeIsOpaque
-                                | StdBuiltinFn::TypeIsOption
-                                | StdBuiltinFn::TypeInner
-                                | StdBuiltinFn::TypeIsArray
-                                | StdBuiltinFn::TypeIsTuple
-                                | StdBuiltinFn::TypeIsDict
-                                | StdBuiltinFn::TypeIsPrimitive => 1,
-                                _ => args.len(),
-                            };
-                            if args.len() != expected_arity {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0301,
-                                        format!(
-                                            "expected {expected_arity} argument(s), found {}",
-                                            args.len()
-                                        ),
-                                    )
-                                    .with_primary_label(span, "argument count mismatch"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if matches!(
-                                b,
-                                StdBuiltinFn::TypeInner
-                                    | StdBuiltinFn::TypeFields
-                                    | StdBuiltinFn::TypeVariants
-                            ) {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0503,
-                                        "compile-time reflection metadata or `type` builtin cannot be used as a runtime value",
-                                    )
-                                    .with_primary_label(span, "comptime-only reflection builtin"),
-                                );
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if matches!(
-                                b,
-                                StdBuiltinFn::TypeIsRecord
-                                    | StdBuiltinFn::TypeIsVariant
-                                    | StdBuiltinFn::TypeIsOpaque
-                                    | StdBuiltinFn::TypeIsOption
-                                    | StdBuiltinFn::TypeIsArray
-                                    | StdBuiltinFn::TypeIsTuple
-                                    | StdBuiltinFn::TypeIsDict
-                                    | StdBuiltinFn::TypeIsPrimitive
-                                    | StdBuiltinFn::TypeHasDecl
-                            ) && !self.validate_comptime_type_arg(args[0], span)
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            if b == StdBuiltinFn::TypeHasDecl
-                                && self
-                                    .check_pure_comptime_expr(
-                                        args[1],
-                                        self.state.tys.string,
-                                        "`Type::hasDecl` declaration name",
-                                    )
-                                    .is_none()
-                            {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            }
-                            let Some(val) = self.eval_comptime_expr(expr_id, span) else {
-                                return TirExpr {
-                                    ty: self.state.tys.error,
-                                    span,
-                                    kind: TirExprKind::Error,
-                                };
-                            };
-                            let ty = self.comptime_value_ty(&val);
-                            return self.comptime_value_to_tir(val, ty, span);
+                            return self.synth_comptime_builtin_call(expr_id, b, args, span);
                         }
                         Some(Res::Def(DefKind::Fn, def_id))
                             if self.state.comptime_fns.contains(&def_id) =>
@@ -4204,7 +3933,7 @@ impl Checker<'_> {
                     self.synth_expr(*callee)
                 };
 
-                self.finish_call_expr(callee_expr, forwarded_args, span)
+                self.finish_call_expr(callee_expr, args, span)
             }
             Expr::Block { stmts, tail } => {
                 self.state
@@ -7233,26 +6962,16 @@ impl Checker<'_> {
             SpecializeReserve::Hit(hit) => {
                 if hit.in_progress && !hit.has_explicit_effects {
                     if target_is_async {
-                        self.state.diagnostics.push(
-                            Diagnostic::error(
-                                ErrorCode::E0503,
-                                format!(
-                                    "recursive `async fn<comptime T: type>` `{orig_name}` requires an explicit effect signature"
-                                ),
-                            )
-                            .with_primary_label(
-                                span,
-                                "recursive specialized `async` call without explicit effects",
-                            )
-                            .with_note(
+                        return self.emit_spec_e0503(
+                            format!(
+                                "recursive `async fn<comptime T: type>` `{orig_name}` requires an explicit effect signature"
+                            ),
+                            "recursive specialized `async` call without explicit effects",
+                            Some(
                                 "annotate the function with explicit effects (`! { ... }`) so the `Task` error type is known at recursive call sites",
                             ),
-                        );
-                        return TirExpr {
-                            ty: self.state.tys.error,
                             span,
-                            kind: TirExprKind::Error,
-                        };
+                        );
                     }
                     let started_barrier = self
                         .spec_barrier_depth
@@ -7260,27 +6979,18 @@ impl Checker<'_> {
                         .copied()
                         .unwrap_or(0);
                     if self.effect_barrier_depth > started_barrier {
-                        self.state.diagnostics.push(
-                            Diagnostic::error(
-                                ErrorCode::E0503,
-                                format!(
-                                    "recursive specialization of `{orig_name}` across a closure, `detach`, `try`, or `provide` boundary requires an explicit effect signature"
-                                ),
-                            )
-                            .with_primary_label(
-                                span,
-                                "recursive specialized call across effect boundary",
-                            )
-                            .with_note(
+                        return self.emit_spec_e0503(
+                            format!(
+                                "recursive specialization of `{orig_name}` across a closure, `detach`, `try`, or `provide` boundary requires an explicit effect signature"
+                            ),
+                            "recursive specialized call across effect boundary",
+                            Some(
                                 "annotate the function with explicit effects (`! { ... }`) or refactor the recursion outside the boundary",
                             ),
-                        );
-                        return TirExpr {
-                            ty: self.state.tys.error,
                             span,
-                            kind: TirExprKind::Error,
-                        };
+                        );
                     }
+                    self.spec_hit_unfinalized = true;
                 }
                 hit
             }
@@ -7330,25 +7040,30 @@ impl Checker<'_> {
                     .interner
                     .intern(&format!("$spec_{orig_name}_{}", spec_def_id.0));
 
-                // Save checker context (including local_tys/local_fn_abis!) and switch into `def_id`'s defining module
-                let prev_hir = self.hir;
-                let prev_rf = self.rf;
-                let prev_comptime_env = std::mem::replace(
-                    &mut self.comptime_env,
-                    ComptimeEnv {
-                        locals: fx_index_map(),
-                        type_params: tp_bindings,
-                    },
-                );
+                // Heap-box saved checker context (including local_tys/local_fn_abis) and switch into `def_id`'s defining module
                 let def_scopes = self.collect_ancestor_scopes(def_id);
-                let prev_scopes = std::mem::replace(&mut self.transparent_scopes, def_scopes);
-                let prev_lacks = std::mem::take(&mut self.current_param_lacks);
-                let prev_ret = self.current_ret_ty;
-                let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
-                let prev_in_comptime = std::mem::replace(&mut self.in_comptime_fn_def, false);
-                let prev_local_tys = std::mem::take(&mut self.local_tys);
-                let prev_local_fn_abis = std::mem::take(&mut self.local_fn_abis);
-                let synth_start = self.next_synth_local;
+                let mut saved = Box::new(SpecSavedCtx {
+                    hir: self.hir,
+                    rf: self.rf,
+                    comptime_env: std::mem::replace(
+                        &mut self.comptime_env,
+                        ComptimeEnv {
+                            locals: fx_index_map(),
+                            type_params: tp_bindings,
+                        },
+                    ),
+                    transparent_scopes: std::mem::replace(&mut self.transparent_scopes, def_scopes),
+                    param_lacks: std::mem::take(&mut self.current_param_lacks),
+                    ret_ty: self.current_ret_ty,
+                    loop_depth: std::mem::replace(&mut self.loop_depth, 0),
+                    in_comptime_fn_def: std::mem::replace(&mut self.in_comptime_fn_def, false),
+                    hit_unfinalized: std::mem::replace(&mut self.spec_hit_unfinalized, false),
+                    local_tys: std::mem::take(&mut self.local_tys),
+                    local_fn_abis: std::mem::take(&mut self.local_fn_abis),
+                    ambient: AmbientEffects::new(false, false),
+                    structural_body_expr: None,
+                    synth_start: self.next_synth_local,
+                });
 
                 self.hir = target_hir;
                 self.rf = target_rf;
@@ -7414,13 +7129,13 @@ impl Checker<'_> {
                     fn_init_ambient.known_ask_fields =
                         self.unify.normalize_record_row(ask_row).fields;
                 }
-                let prev_ambient = std::mem::replace(&mut self.ambient, fn_init_ambient);
-                let prev_sb = self.structural_body_expr.replace(f.body);
+                saved.ambient = std::mem::replace(&mut self.ambient, fn_init_ambient);
+                saved.structural_body_expr = self.structural_body_expr.replace(f.body);
                 let mut body = self.check_expr(f.body, ret_ty);
-                self.structural_body_expr = prev_sb;
+                self.structural_body_expr = saved.structural_body_expr;
                 let _ = self.flush_ask_captures(true);
                 self.flush_throw_captures(true);
-                let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
+                let fn_ambient = std::mem::replace(&mut self.ambient, saved.ambient);
 
                 let final_effects = if has_explicit_eff {
                     self.verify_fn_effects(&fn_ambient, &decl_effects, &orig_name, fn_span, false);
@@ -7433,22 +7148,22 @@ impl Checker<'_> {
                 self.normalize_tir_expr(&mut body);
 
                 // Restore checker context and retain only newly minted synthetic LocalIds
-                let mut merged_tys = prev_local_tys;
+                let mut merged_tys = saved.local_tys;
                 for (&lid, &lty) in &self.local_tys {
-                    if lid.0 >= synth_start {
+                    if lid.0 >= saved.synth_start {
                         merged_tys.insert(lid, lty);
                     }
                 }
                 self.local_tys = merged_tys;
-                self.local_fn_abis = prev_local_fn_abis;
-                self.hir = prev_hir;
-                self.rf = prev_rf;
-                self.comptime_env = prev_comptime_env;
-                self.transparent_scopes = prev_scopes;
-                self.current_param_lacks = prev_lacks;
-                self.current_ret_ty = prev_ret;
-                self.loop_depth = prev_loop;
-                self.in_comptime_fn_def = prev_in_comptime;
+                self.local_fn_abis = saved.local_fn_abis;
+                self.hir = saved.hir;
+                self.rf = saved.rf;
+                self.comptime_env = saved.comptime_env;
+                self.transparent_scopes = saved.transparent_scopes;
+                self.current_param_lacks = saved.param_lacks;
+                self.current_ret_ty = saved.ret_ty;
+                self.loop_depth = saved.loop_depth;
+                self.in_comptime_fn_def = saved.in_comptime_fn_def;
 
                 let norm_params: Vec<TyId> = param_tys
                     .into_iter()
@@ -7484,7 +7199,27 @@ impl Checker<'_> {
                 self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
                 self.exit_specialization();
                 self.finalize_scc_if_root(span);
-                self.comptime.get_specialization(&key).unwrap_or(info)
+                let body_hit_unfinalized = self.spec_hit_unfinalized;
+                let final_cached = self.comptime.get_specialization(&key).unwrap_or(info);
+                self.spec_hit_unfinalized =
+                    saved.hit_unfinalized || (final_cached.in_progress && body_hit_unfinalized);
+                if target_is_async
+                    && !has_explicit_eff
+                    && final_cached.in_progress
+                    && body_hit_unfinalized
+                {
+                    return self.emit_spec_e0503(
+                        format!(
+                            "mutually recursive `async fn<comptime T: type>` `{orig_name}` requires an explicit effect signature"
+                        ),
+                        "mutually recursive specialized `async` call without explicit effects",
+                        Some(
+                            "annotate the function with explicit effects (`! { ... }`) so the `Task` error type is known at call sites",
+                        ),
+                        span,
+                    );
+                }
+                final_cached
             }
         };
 
@@ -7619,6 +7354,330 @@ impl Checker<'_> {
 
     pub(crate) fn exit_specialization(&mut self) {
         self.spec_depth = self.spec_depth.saturating_sub(1);
+    }
+
+    #[inline(never)]
+    fn synth_comptime_builtin_call(
+        &mut self,
+        expr_id: ExprId,
+        builtin: StdBuiltinFn,
+        args: &[ExprId],
+        span: Span,
+    ) -> TirExpr {
+        match builtin {
+            StdBuiltinFn::CompileError => {
+                if self.in_comptime_fn_def {
+                    // Inside a `comptime fn` definition, statically typecheck the message
+                    // argument without triggering `E0502` until the function is invoked.
+                    if args.len() != 1 {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0301,
+                                format!(
+                                    "`Compile::error` expects 1 argument, found {}",
+                                    args.len()
+                                ),
+                            )
+                            .with_primary_label(span, "argument count mismatch"),
+                        );
+                    } else {
+                        let _ = self.check_expr(args[0], self.state.tys.string);
+                    }
+                    return TirExpr {
+                        ty: self.state.tys.never,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if args.len() != 1 {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0301,
+                            format!("`Compile::error` expects 1 argument, found {}", args.len()),
+                        )
+                        .with_primary_label(span, "argument count mismatch"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.never,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let arg0 = args[0];
+                if self
+                    .check_pure_comptime_expr(
+                        arg0,
+                        self.state.tys.string,
+                        "`Compile::error` message",
+                    )
+                    .is_none()
+                {
+                    return TirExpr {
+                        ty: self.state.tys.never,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let msg = match self.eval_comptime_expr(arg0, span) {
+                    Some(ComptimeValue::String(s)) => s,
+                    Some(_) => "compile error (non-string message)".to_owned(),
+                    None => {
+                        return TirExpr {
+                            ty: self.state.tys.never,
+                            span,
+                            kind: TirExprKind::Error,
+                        };
+                    }
+                };
+                self.state.diagnostics.push(
+                    Diagnostic::error(ErrorCode::E0502, msg)
+                        .with_primary_label(span, "`Compile::error` triggered here"),
+                );
+                TirExpr {
+                    ty: self.state.tys.never,
+                    span,
+                    kind: TirExprKind::Error,
+                }
+            }
+            StdBuiltinFn::TypeCallDecl => {
+                if args.len() < 2 {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0301,
+                            "`Type::callDecl` expects at least 2 arguments: (type, declName, ...args)",
+                        )
+                        .with_primary_label(span, "missing arguments"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if !self.validate_comptime_type_arg(args[0], span) {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let Some(ComptimeValue::TypeVal(target_ty)) =
+                    self.eval_comptime_expr(args[0], span)
+                else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "`Type::callDecl` first argument must be a compile-time `type`",
+                        )
+                        .with_primary_label(span, "expected compile-time type"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                if self
+                    .check_pure_comptime_expr(
+                        args[1],
+                        self.state.tys.string,
+                        "`Type::callDecl` declaration name",
+                    )
+                    .is_none()
+                {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let Some(ComptimeValue::String(decl_name)) = self.eval_comptime_expr(args[1], span)
+                else {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0511,
+                            "`Type::callDecl` second argument must be a compile-time `String`",
+                        )
+                        .with_primary_label(span, "expected compile-time declaration name"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                let resolved_decl = {
+                    let mut host = ComptimeHost {
+                        hirs: self.hirs,
+                        resolved: self.resolved,
+                        tys: &mut self.state.tys,
+                        interner: self.interner,
+                        transparent_scopes: &self.transparent_scopes,
+                        shorthand_record_exprs: &self.state.shorthand_record_exprs,
+                        checking_defs: &self.checking_defs,
+                        diagnostics: &mut self.state.diagnostics,
+                    };
+                    self.comptime
+                        .resolve_type_decl(&mut host, target_ty, &decl_name, span, true)
+                };
+                let Some(decl_def_id) = resolved_decl else {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                let forwarded_args = &args[2..];
+                if self.state.comptime_fns.contains(&decl_def_id) {
+                    return self.eval_comptime_fn_call(
+                        decl_def_id,
+                        expr_id,
+                        &[],
+                        forwarded_args,
+                        span,
+                    );
+                }
+                if self.state.comptime_type_fns.contains_key(&decl_def_id) {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0511,
+                            "`Type::callDecl` cannot invoke a `fn<comptime T: type>` template directly",
+                        )
+                        .with_primary_label(
+                            span,
+                            "comptime-type template not callable via `Type::callDecl`",
+                        ),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let ty = self.instantiate_fn(decl_def_id, None, span);
+                let callee_expr = TirExpr {
+                    ty,
+                    span,
+                    kind: TirExprKind::DefRef(decl_def_id),
+                };
+                self.finish_call_expr(callee_expr, forwarded_args, span)
+            }
+            b => {
+                let expected_arity = match b {
+                    StdBuiltinFn::TypeHasDecl => 2,
+                    StdBuiltinFn::TypeIsRecord
+                    | StdBuiltinFn::TypeFields
+                    | StdBuiltinFn::TypeIsVariant
+                    | StdBuiltinFn::TypeVariants
+                    | StdBuiltinFn::TypeIsOpaque
+                    | StdBuiltinFn::TypeIsOption
+                    | StdBuiltinFn::TypeInner
+                    | StdBuiltinFn::TypeIsArray
+                    | StdBuiltinFn::TypeIsTuple
+                    | StdBuiltinFn::TypeIsDict
+                    | StdBuiltinFn::TypeIsPrimitive => 1,
+                    _ => args.len(),
+                };
+                if args.len() != expected_arity {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0301,
+                            format!(
+                                "expected {expected_arity} argument(s), found {}",
+                                args.len()
+                            ),
+                        )
+                        .with_primary_label(span, "argument count mismatch"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if matches!(
+                    b,
+                    StdBuiltinFn::TypeInner | StdBuiltinFn::TypeFields | StdBuiltinFn::TypeVariants
+                ) {
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0503,
+                            "compile-time reflection metadata or `type` builtin cannot be used as a runtime value",
+                        )
+                        .with_primary_label(span, "comptime-only reflection builtin"),
+                    );
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if matches!(
+                    b,
+                    StdBuiltinFn::TypeIsRecord
+                        | StdBuiltinFn::TypeIsVariant
+                        | StdBuiltinFn::TypeIsOpaque
+                        | StdBuiltinFn::TypeIsOption
+                        | StdBuiltinFn::TypeIsArray
+                        | StdBuiltinFn::TypeIsTuple
+                        | StdBuiltinFn::TypeIsDict
+                        | StdBuiltinFn::TypeIsPrimitive
+                        | StdBuiltinFn::TypeHasDecl
+                ) && !self.validate_comptime_type_arg(args[0], span)
+                {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                if b == StdBuiltinFn::TypeHasDecl
+                    && self
+                        .check_pure_comptime_expr(
+                            args[1],
+                            self.state.tys.string,
+                            "`Type::hasDecl` declaration name",
+                        )
+                        .is_none()
+                {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                }
+                let Some(val) = self.eval_comptime_expr(expr_id, span) else {
+                    return TirExpr {
+                        ty: self.state.tys.error,
+                        span,
+                        kind: TirExprKind::Error,
+                    };
+                };
+                let ty = self.comptime_value_ty(&val);
+                self.comptime_value_to_tir(val, ty, span)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn emit_spec_e0503(
+        &mut self,
+        msg: String,
+        label: &str,
+        note: Option<&str>,
+        span: Span,
+    ) -> TirExpr {
+        let mut diag = Diagnostic::error(ErrorCode::E0503, msg).with_primary_label(span, label);
+        if let Some(note) = note {
+            diag = diag.with_note(note);
+        }
+        self.state.diagnostics.push(diag);
+        TirExpr {
+            ty: self.state.tys.error,
+            span,
+            kind: TirExprKind::Error,
+        }
     }
 
     pub(crate) fn sorted_transparent_scopes(&self) -> Vec<ScopeOwner> {
