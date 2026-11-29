@@ -4,9 +4,9 @@ use yuzu_analysis::{AccessPath, DecisionTree, build_decision_tree};
 use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index_set};
 use yuzu_hir::{Literal, Visibility};
 use yuzu_ty::{
-    DefId, EffectAbi, FnParamAdapt, FnReturnAdapt, ResolvedBinOp, ResolvedUnaryOp, ScopeOwner,
-    StdRuntimeFile, TirConst, TirExpr, TirExprKind, TirExternBlock, TirFn, TirItem, TirMatchArm,
-    TirMod, TirModule, TirPat, TirStmt, analyze_module_consts,
+    DefId, EffectAbi, ExternThrowPassThrough, FnParamAdapt, FnReturnAdapt, ResolvedBinOp,
+    ResolvedUnaryOp, ScopeOwner, StdRuntimeFile, TirConst, TirExpr, TirExprKind, TirExternBlock,
+    TirFn, TirItem, TirMatchArm, TirMod, TirModule, TirPat, TirStmt, analyze_module_consts,
 };
 
 use crate::ast::*;
@@ -82,6 +82,9 @@ pub fn emit_module_with_context(
         import_counter: 0,
         hygiene: HygieneScope::new(),
         active_ctx: Vec::new(),
+        loop_stack: Vec::new(),
+        loop_label_counter: 0,
+        in_while_cond: 0,
     };
 
     emitter.collect_all_def_names(&module.items);
@@ -234,6 +237,12 @@ struct DecisionLowerCtx<'a> {
     on_fail_rethrow: Option<&'a str>,
 }
 
+#[derive(Clone, Debug)]
+struct LoopTarget {
+    label: String,
+    used: bool,
+}
+
 struct Emitter<'a> {
     interner: &'a Interner,
     ctx: &'a EmitContext,
@@ -250,6 +259,13 @@ struct Emitter<'a> {
     import_counter: u32,
     hygiene: HygieneScope,
     active_ctx: Vec<String>,
+    /// Active enclosing JS loops for the current function/block (used to emit labeled
+    /// `break`/`continue` when a nested `while` condition breaks/continues an outer loop).
+    loop_stack: Vec<LoopTarget>,
+    loop_label_counter: u32,
+    /// Non-zero while lowering a `while` condition (which may be emitted inside a synthetic
+    /// `while (true)` and therefore needs labeled jumps to reach enclosing loops).
+    in_while_cond: u32,
 }
 
 impl Emitter<'_> {
@@ -408,6 +424,8 @@ impl Emitter<'_> {
 
     fn emit_const(&mut self, c: &TirConst, out: &mut Vec<JsStmt>, is_root: bool) {
         let prev_ctx = std::mem::take(&mut self.active_ctx);
+        let prev_loops = std::mem::take(&mut self.loop_stack);
+        let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
         let mut init_stmts = Vec::new();
         let val = self.lower_expr_to_value(&c.value, &mut init_stmts);
         out.extend(init_stmts);
@@ -427,43 +445,101 @@ impl Emitter<'_> {
             });
         }
         self.active_ctx = prev_ctx;
+        self.loop_stack = prev_loops;
+        self.in_while_cond = prev_in_cond;
         self.hygiene.restore_locals(fx_index_map());
     }
 
+    /// Emit all inline `mod` namespace objects in two sub-phases so forward `pub use B;`,
+    /// parent `pub use A;`, and mutually cyclic `pub use` between inline `mod`s never hit
+    /// a JavaScript TDZ `ReferenceError`:
+    /// 3a. Declare empty shell objects (`export const A = {};`) for every inline `mod`.
+    /// 3b. Populate each module's properties via direct member assignment (`JsStmt::AssignProp`),
+    ///     using `$yuzuDefine` for `"__proto__"` to avoid prototype mutation and `Object` shadowing.
     fn emit_mod_objects(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>, is_root: bool) {
+        self.emit_mod_shells(items, out, is_root);
+        self.emit_mod_bodies(items, out);
+    }
+
+    fn emit_mod_shells(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>, is_root: bool) {
         for item in items {
             if let TirItem::Mod(m) = item {
-                self.emit_mod_objects(&m.items, out, false);
-                self.emit_single_mod_object(m, out, is_root);
+                self.emit_mod_shells(&m.items, out, false);
+                let raw_name = self.interner.resolve(m.name).to_owned();
+                let mod_name = self.def_name(m.def_id);
+                let direct_export =
+                    is_root && m.visibility == Visibility::Public && raw_name == mod_name;
+                out.push(JsStmt::VarDecl {
+                    is_export: direct_export,
+                    is_const: true,
+                    pat: JsPat::Ident(mod_name.clone()),
+                    init: Some(JsExpr::Object(Vec::new())),
+                });
+                if is_root && m.visibility == Visibility::Public && raw_name != mod_name {
+                    out.push(JsStmt::ExportAlias {
+                        local: mod_name,
+                        exported: raw_name,
+                    });
+                }
             }
         }
     }
 
-    fn emit_single_mod_object(&mut self, m: &TirMod, out: &mut Vec<JsStmt>, is_root: bool) {
-        let mut props = Vec::new();
+    fn emit_mod_bodies(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>) {
+        for item in items {
+            if let TirItem::Mod(m) = item {
+                self.emit_mod_bodies(&m.items, out);
+                self.emit_single_mod_body(m, out);
+            }
+        }
+    }
+
+    fn emit_single_mod_body(&mut self, m: &TirMod, out: &mut Vec<JsStmt>) {
+        let mod_name = self.def_name(m.def_id);
+        let mut emit_prop =
+            |pub_name: String, val: JsExpr, runtime_imports: &mut FxIndexSet<String>| {
+                if pub_name == "__proto__" {
+                    runtime_imports.insert("$yuzuDefine".to_owned());
+                    out.push(JsStmt::Expr(JsExpr::Call {
+                        callee: Box::new(JsExpr::Ident("$yuzuDefine".to_owned())),
+                        args: vec![
+                            JsExpr::Ident(mod_name.clone()),
+                            JsExpr::String("__proto__".to_owned()),
+                            val,
+                        ],
+                    }));
+                } else {
+                    out.push(JsStmt::AssignProp {
+                        object: mod_name.clone(),
+                        property: pub_name,
+                        value: val,
+                    });
+                }
+            };
+
         for sub in &m.items {
             match sub {
                 TirItem::Fn(f) if f.visibility == Visibility::Public => {
                     let pub_name = self.interner.resolve(f.name).to_owned();
                     let js_name = self.def_name(f.def_id);
-                    props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
+                    emit_prop(pub_name, JsExpr::Ident(js_name), &mut self.runtime_imports);
                 }
                 TirItem::Const(c) if c.visibility == Visibility::Public => {
                     let pub_name = self.interner.resolve(c.name).to_owned();
                     let js_name = self.def_name(c.def_id);
-                    props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
+                    emit_prop(pub_name, JsExpr::Ident(js_name), &mut self.runtime_imports);
                 }
                 TirItem::Mod(sub_m) if sub_m.visibility == Visibility::Public => {
                     let pub_name = self.interner.resolve(sub_m.name).to_owned();
                     let js_name = self.def_name(sub_m.def_id);
-                    props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
+                    emit_prop(pub_name, JsExpr::Ident(js_name), &mut self.runtime_imports);
                 }
                 TirItem::ExternBlock(eb) => {
                     for ef in &eb.fns {
                         if ef.visibility == Visibility::Public {
                             let pub_name = self.interner.resolve(ef.name).to_owned();
                             let js_name = self.def_name(ef.def_id);
-                            props.push(JsObjProp::KeyValue(pub_name, JsExpr::Ident(js_name)));
+                            emit_prop(pub_name, JsExpr::Ident(js_name), &mut self.runtime_imports);
                         }
                     }
                 }
@@ -488,23 +564,7 @@ impl Emitter<'_> {
             } else {
                 self.lower_def_ref_expr(reexp.target)
             };
-            props.push(JsObjProp::KeyValue(pub_name, val_expr));
-        }
-
-        let raw_name = self.interner.resolve(m.name).to_owned();
-        let mod_name = self.def_name(m.def_id);
-        let direct_export = is_root && m.visibility == Visibility::Public && raw_name == mod_name;
-        out.push(JsStmt::VarDecl {
-            is_export: direct_export,
-            is_const: true,
-            pat: JsPat::Ident(mod_name.clone()),
-            init: Some(JsExpr::Object(props)),
-        });
-        if is_root && m.visibility == Visibility::Public && raw_name != mod_name {
-            out.push(JsStmt::ExportAlias {
-                local: mod_name,
-                exported: raw_name,
-            });
+            emit_prop(pub_name, val_expr, &mut self.runtime_imports);
         }
     }
 
@@ -548,6 +608,37 @@ impl Emitter<'_> {
                         rhs: Box::new(JsExpr::Bool(true)),
                     }),
                 };
+                let pass_through_cond: Option<JsExpr> = match &ef.throw_pass_through {
+                    ExternThrowPassThrough::AnyYuzuThrow => Some(is_yuzu_throw),
+                    ExternThrowPassThrough::DeclaredTags(tags) => {
+                        let mut tag_check: Option<JsExpr> = None;
+                        for &tag in tags {
+                            let eq = JsExpr::Binary {
+                                op: "===",
+                                lhs: Box::new(JsExpr::Member {
+                                    object: Box::new(JsExpr::Ident("$e".to_owned())),
+                                    property: "type".to_owned(),
+                                }),
+                                rhs: Box::new(JsExpr::String(
+                                    self.interner.resolve(tag).to_owned(),
+                                )),
+                            };
+                            tag_check = Some(match tag_check {
+                                None => eq,
+                                Some(prev) => JsExpr::Binary {
+                                    op: "||",
+                                    lhs: Box::new(prev),
+                                    rhs: Box::new(eq),
+                                },
+                            });
+                        }
+                        tag_check.map(|tc| JsExpr::Binary {
+                            op: "&&",
+                            lhs: Box::new(is_yuzu_throw),
+                            rhs: Box::new(tc),
+                        })
+                    }
+                };
                 let throw_js_err = JsStmt::Throw(JsExpr::Call {
                     callee: Box::new(JsExpr::Ident("$yuzuThrow".to_owned())),
                     args: vec![JsExpr::Object(vec![
@@ -558,17 +649,19 @@ impl Emitter<'_> {
                         JsObjProp::KeyValue("value".to_owned(), JsExpr::Ident("$e".to_owned())),
                     ])],
                 });
+                let mut catch_body = Vec::new();
+                if let Some(cond) = pass_through_cond {
+                    catch_body.push(JsStmt::If {
+                        cond,
+                        then_body: vec![JsStmt::Throw(JsExpr::Ident("$e".to_owned()))],
+                        else_body: None,
+                    });
+                }
+                catch_body.push(throw_js_err);
                 vec![JsStmt::TryCatch {
                     try_body: vec![JsStmt::Return(Some(ret_expr))],
                     catch_param: "$e".to_owned(),
-                    catch_body: vec![
-                        JsStmt::If {
-                            cond: is_yuzu_throw,
-                            then_body: vec![JsStmt::Throw(JsExpr::Ident("$e".to_owned()))],
-                            else_body: None,
-                        },
-                        throw_js_err,
-                    ],
+                    catch_body,
                 }]
             } else {
                 vec![JsStmt::Return(Some(ret_expr))]
@@ -600,6 +693,8 @@ impl Emitter<'_> {
         let fresh = self.new_fn_hygiene();
         let prev_hygiene = std::mem::replace(&mut self.hygiene, fresh);
         let prev_ctx = std::mem::take(&mut self.active_ctx);
+        let prev_loops = std::mem::take(&mut self.loop_stack);
+        let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
         let mut params =
             Vec::with_capacity(f.params.len() + usize::from(f.abi == EffectAbi::WithCtx));
         if f.abi == EffectAbi::WithCtx {
@@ -628,6 +723,8 @@ impl Emitter<'_> {
             });
         }
         self.active_ctx = prev_ctx;
+        self.loop_stack = prev_loops;
+        self.in_while_cond = prev_in_cond;
         self.hygiene = prev_hygiene;
     }
 
@@ -999,7 +1096,7 @@ impl Emitter<'_> {
                         let mut body = Vec::new();
                         self.lower_decision_tree(subtree, ctx, &mut body);
                         if !matches!(body.last(), Some(JsStmt::Return(_) | JsStmt::Throw(_))) {
-                            body.push(JsStmt::Break);
+                            body.push(JsStmt::Break(None));
                         }
                         js_cases.push((
                             Some(JsExpr::String(self.interner.resolve(*tag).to_owned())),
@@ -1010,7 +1107,7 @@ impl Emitter<'_> {
                         let mut body = Vec::new();
                         self.lower_decision_tree(def_tree, ctx, &mut body);
                         if !matches!(body.last(), Some(JsStmt::Return(_) | JsStmt::Throw(_))) {
-                            body.push(JsStmt::Break);
+                            body.push(JsStmt::Break(None));
                         }
                         js_cases.push((None, body));
                     } else if let Some(err_var) = ctx.on_fail_rethrow {
@@ -1125,18 +1222,25 @@ impl Emitter<'_> {
                 ret_adapt,
             } => {
                 let inner_js = self.lower_expr_to_value(inner, stmts);
-                let callee = match inner_js {
-                    JsExpr::Ident(_) | JsExpr::Member { .. } => inner_js,
-                    other => {
-                        let tmp = self.hygiene.fresh_temp();
-                        stmts.push(JsStmt::VarDecl {
-                            is_export: false,
-                            is_const: true,
-                            pat: JsPat::Ident(tmp.clone()),
-                            init: Some(other),
-                        });
-                        JsExpr::Ident(tmp)
-                    }
+                // Only skip eager hoisting for immutable top-level `DefRef`/`StdBuiltin` idents.
+                // Everything else (`Local` which may be `let mut`, `Field`/`Member`, `Await`,
+                // `Call`, `Closure`, etc.) MUST be eagerly bound into `const $tmp` so it is
+                // evaluated once in the outer scope (never deferred into the wrapper arrow).
+                let is_immutable_ident = matches!(
+                    inner.kind,
+                    TirExprKind::DefRef(_) | TirExprKind::StdBuiltin(_)
+                ) && matches!(inner_js, JsExpr::Ident(_));
+                let callee = if is_immutable_ident {
+                    inner_js
+                } else {
+                    let tmp = self.hygiene.fresh_temp();
+                    stmts.push(JsStmt::VarDecl {
+                        is_export: false,
+                        is_const: true,
+                        pat: JsPat::Ident(tmp.clone()),
+                        init: Some(inner_js),
+                    });
+                    JsExpr::Ident(tmp)
                 };
                 let mut params = Vec::with_capacity(
                     param_adapts.len() + usize::from(*outer_abi == EffectAbi::WithCtx),
@@ -1234,20 +1338,29 @@ impl Emitter<'_> {
                 JsExpr::Object(props)
             }
             TirExprKind::Tuple(elems) | TirExprKind::Array(elems) => {
-                let items = elems
-                    .iter()
-                    .map(|e| JsArrayElem::Expr(self.lower_expr_to_value(e, stmts)))
-                    .collect();
+                let refs: Vec<&TirExpr> = elems.iter().collect();
+                let vals = self.lower_exprs_left_to_right(&refs, stmts);
+                let items = vals.into_iter().map(JsArrayElem::Expr).collect();
                 JsExpr::Array(items)
             }
             TirExprKind::Record { spread, fields } => {
-                let mut props = Vec::new();
+                let mut refs: Vec<&TirExpr> =
+                    Vec::with_capacity(fields.len() + usize::from(spread.is_some()));
                 if let Some(sp) = spread {
-                    props.push(JsObjProp::Spread(self.lower_expr_to_value(sp, stmts)));
+                    refs.push(sp);
                 }
-                for (name, val) in fields {
+                for (_, val) in fields {
+                    refs.push(val);
+                }
+                let mut vals = self.lower_exprs_left_to_right(&refs, stmts).into_iter();
+                let mut props = Vec::with_capacity(refs.len());
+                if spread.is_some()
+                    && let Some(sp_js) = vals.next()
+                {
+                    props.push(JsObjProp::Spread(sp_js));
+                }
+                for ((name, _), v) in fields.iter().zip(vals) {
                     let key = self.interner.resolve(*name).to_owned();
-                    let v = self.lower_expr_to_value(val, stmts);
                     props.push(JsObjProp::KeyValue(key, v));
                 }
                 JsExpr::Object(props)
@@ -1315,8 +1428,11 @@ impl Emitter<'_> {
                     });
                     return JsExpr::Ident(tmp);
                 }
-                let l = self.lower_expr_to_value(lhs, stmts);
-                let r = self.lower_expr_to_value(rhs, stmts);
+                let mut lr = self
+                    .lower_exprs_left_to_right(&[lhs.as_ref(), rhs.as_ref()], stmts)
+                    .into_iter();
+                let l = lr.next().unwrap_or(JsExpr::Undefined);
+                let r = lr.next().unwrap_or(JsExpr::Undefined);
                 match op {
                     ResolvedBinOp::ArrayConcat => {
                         JsExpr::Array(vec![JsArrayElem::Spread(l), JsArrayElem::Spread(r)])
@@ -1378,7 +1494,13 @@ impl Emitter<'_> {
                 immediate_await,
                 args,
             } => {
-                let c = self.lower_expr_to_value(callee, stmts);
+                let mut refs: Vec<&TirExpr> = Vec::with_capacity(1 + args.len());
+                refs.push(callee);
+                for a in args {
+                    refs.push(a);
+                }
+                let mut vals = self.lower_exprs_left_to_right(&refs, stmts).into_iter();
+                let c = vals.next().unwrap_or(JsExpr::Undefined);
                 let mut js_args =
                     Vec::with_capacity(args.len() + usize::from(*callee_abi == EffectAbi::WithCtx));
                 if *callee_abi == EffectAbi::WithCtx {
@@ -1388,9 +1510,7 @@ impl Emitter<'_> {
                             .map_or(JsExpr::Undefined, |ctx_var| JsExpr::Ident(ctx_var.clone())),
                     );
                 }
-                for a in args {
-                    js_args.push(self.lower_expr_to_value(a, stmts));
-                }
+                js_args.extend(vals);
                 let call = JsExpr::Call {
                     callee: Box::new(c),
                     args: js_args,
@@ -1412,6 +1532,8 @@ impl Emitter<'_> {
                 body,
             } => {
                 let prev_ctx = std::mem::take(&mut self.active_ctx);
+                let prev_loops = std::mem::take(&mut self.loop_stack);
+                let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
                 let mut js_params =
                     Vec::with_capacity(params.len() + usize::from(*abi == EffectAbi::WithCtx));
                 if *abi == EffectAbi::WithCtx {
@@ -1424,6 +1546,8 @@ impl Emitter<'_> {
                 let mut js_body = Vec::new();
                 self.lower_expr_into(body, &EmitTarget::Return, &mut js_body);
                 self.active_ctx = prev_ctx;
+                self.loop_stack = prev_loops;
+                self.in_while_cond = prev_in_cond;
                 JsExpr::Arrow {
                     is_async: *is_async,
                     params: js_params,
@@ -1496,9 +1620,19 @@ impl Emitter<'_> {
             TirStmt::For { pat, iter, body } => {
                 let iter_js = self.lower_expr_to_value(iter, out);
                 let pat_js = self.lower_pat(pat);
+                let label = format!("$L{}", self.loop_label_counter);
+                self.loop_label_counter += 1;
+                self.loop_stack.push(LoopTarget { label, used: false });
+                let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
                 let mut body_stmts = Vec::new();
                 self.lower_expr_into(body, &EmitTarget::Discard, &mut body_stmts);
+                self.in_while_cond = prev_in_cond;
+                let target_label = self
+                    .loop_stack
+                    .pop()
+                    .and_then(|t| t.used.then_some(t.label));
                 out.push(JsStmt::ForOf {
+                    label: target_label,
                     pat: pat_js,
                     iter: iter_js,
                     body: body_stmts,
@@ -1506,11 +1640,25 @@ impl Emitter<'_> {
             }
             TirStmt::While { cond, body } => {
                 let mut cond_prelude = Vec::new();
+                self.in_while_cond += 1;
                 let cond_js = self.lower_expr_to_value(cond, &mut cond_prelude);
+                self.in_while_cond -= 1;
+
+                let label = format!("$L{}", self.loop_label_counter);
+                self.loop_label_counter += 1;
+                self.loop_stack.push(LoopTarget { label, used: false });
+                let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
                 let mut body_stmts = Vec::new();
                 self.lower_expr_into(body, &EmitTarget::Discard, &mut body_stmts);
+                self.in_while_cond = prev_in_cond;
+                let target_label = self
+                    .loop_stack
+                    .pop()
+                    .and_then(|t| t.used.then_some(t.label));
+
                 if cond_prelude.is_empty() {
                     out.push(JsStmt::While {
+                        label: target_label,
                         cond: cond_js,
                         body: body_stmts,
                     });
@@ -1521,19 +1669,24 @@ impl Emitter<'_> {
                             op: "!",
                             expr: Box::new(cond_js),
                         },
-                        then_body: vec![JsStmt::Break],
+                        then_body: vec![JsStmt::Break(None)],
                         else_body: None,
                     });
                     loop_body.extend(body_stmts);
                     out.push(JsStmt::While {
+                        label: target_label,
                         cond: JsExpr::Bool(true),
                         body: loop_body,
                     });
                 }
             }
             TirStmt::Detach { body } => {
+                let prev_loops = std::mem::take(&mut self.loop_stack);
+                let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
                 let mut detach_stmts = Vec::new();
                 self.lower_expr_into(body, &EmitTarget::Discard, &mut detach_stmts);
+                self.loop_stack = prev_loops;
+                self.in_while_cond = prev_in_cond;
                 let iife = JsExpr::Call {
                     callee: Box::new(JsExpr::Arrow {
                         is_async: true,
@@ -1558,10 +1711,88 @@ impl Emitter<'_> {
                 let thrown = self.lower_throw_payload(expr, out);
                 out.push(JsStmt::Throw(thrown));
             }
-            TirStmt::Break => out.push(JsStmt::Break),
-            TirStmt::Continue => out.push(JsStmt::Continue),
+            TirStmt::Break => {
+                let label = if self.in_while_cond > 0
+                    && let Some(outer) = self.loop_stack.last_mut()
+                {
+                    outer.used = true;
+                    Some(outer.label.clone())
+                } else {
+                    None
+                };
+                out.push(JsStmt::Break(label));
+            }
+            TirStmt::Continue => {
+                let label = if self.in_while_cond > 0
+                    && let Some(outer) = self.loop_stack.last_mut()
+                {
+                    outer.used = true;
+                    Some(outer.label.clone())
+                } else {
+                    None
+                };
+                out.push(JsStmt::Continue(label));
+            }
             TirStmt::Expr(e) => self.lower_expr_into(e, &EmitTarget::Discard, out),
         }
+    }
+
+    fn is_eval_order_pure(tir: &TirExpr, js: &JsExpr) -> bool {
+        matches!(
+            (&tir.kind, js),
+            (TirExprKind::Literal(_), _)
+                | (
+                    TirExprKind::DefRef(_) | TirExprKind::StdBuiltin(_),
+                    JsExpr::Ident(_)
+                )
+                | (
+                    _,
+                    JsExpr::Undefined
+                        | JsExpr::Bool(_)
+                        | JsExpr::Number(_)
+                        | JsExpr::BigInt(_)
+                        | JsExpr::String(_)
+                )
+        )
+    }
+
+    /// Evaluates `exprs` in strict left-to-right order: whenever a later operand emits prelude
+    /// statements, every earlier non-pure operand is spilled into a `const $tmp` before those
+    /// prelude statements execute.
+    fn lower_exprs_left_to_right(
+        &mut self,
+        exprs: &[&TirExpr],
+        stmts: &mut Vec<JsStmt>,
+    ) -> Vec<JsExpr> {
+        if exprs.is_empty() {
+            return Vec::new();
+        }
+        let mut lowered: Vec<(Vec<JsStmt>, JsExpr)> = Vec::with_capacity(exprs.len());
+        for &e in exprs {
+            let mut prelude = Vec::new();
+            let val = self.lower_expr_to_value(e, &mut prelude);
+            lowered.push((prelude, val));
+        }
+        let last_with_prelude = lowered.iter().rposition(|(p, _)| !p.is_empty());
+        let mut results = Vec::with_capacity(exprs.len());
+        for (idx, (prelude, val)) in lowered.into_iter().enumerate() {
+            stmts.extend(prelude);
+            let needs_spill = last_with_prelude.is_some_and(|last| idx < last)
+                && !Self::is_eval_order_pure(exprs[idx], &val);
+            if needs_spill {
+                let tmp = self.hygiene.fresh_temp();
+                stmts.push(JsStmt::VarDecl {
+                    is_export: false,
+                    is_const: true,
+                    pat: JsPat::Ident(tmp.clone()),
+                    init: Some(val),
+                });
+                results.push(JsExpr::Ident(tmp));
+            } else {
+                results.push(val);
+            }
+        }
+        results
     }
 
     fn lower_pat(&mut self, pat: &TirPat) -> JsPat {

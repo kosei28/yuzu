@@ -18,7 +18,9 @@ use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
 use yuzu_analysis::{analyze_module, analyze_project};
-use yuzu_base::{FileId, FxIndexMap, Interner, SourceFile, Span, fx_index_map};
+use yuzu_base::{
+    FileId, FxIndexMap, FxIndexSet, Interner, SourceFile, Span, fx_index_map, fx_index_set,
+};
 use yuzu_comptime::DefaultComptimeEngine;
 use yuzu_diagnostics::{Diagnostic, DiagnosticSink, ErrorCode, Severity};
 use yuzu_hir::{ItemKind, ModuleHir, Visibility, lower_file};
@@ -664,54 +666,58 @@ fn build_export_access_table(
                 .entry(member.def_id)
                 .or_insert_with(|| (file_id, root_name.clone(), Vec::new()));
             if member.kind == DefKind::Mod {
-                collect_nested_exports(
+                let mut walker = NestedExportWalker {
                     resolved,
                     interner,
                     file_id,
-                    &root_name,
-                    member.def_id,
-                    &mut Vec::new(),
-                    &mut table,
-                );
+                    root_name: &root_name,
+                    chain: Vec::new(),
+                    visited: fx_index_set(),
+                    table: &mut table,
+                };
+                walker.visit(member.def_id);
             }
         }
     }
     table
 }
 
-fn collect_nested_exports(
-    resolved: &ResolvedProject,
-    interner: &Interner,
+struct NestedExportWalker<'a> {
+    resolved: &'a ResolvedProject,
+    interner: &'a Interner,
     file_id: FileId,
-    root_name: &str,
-    mod_def: DefId,
-    chain: &mut Vec<String>,
-    table: &mut FxIndexMap<DefId, (FileId, String, Vec<String>)>,
-) {
-    let Some(members) = resolved.mod_members.get(&ScopeOwner::InlineMod(mod_def)) else {
-        return;
-    };
-    for (&sym, member) in members {
-        if member.visibility != Visibility::Public {
-            continue;
+    root_name: &'a str,
+    chain: Vec<String>,
+    visited: FxIndexSet<DefId>,
+    table: &'a mut FxIndexMap<DefId, (FileId, String, Vec<String>)>,
+}
+
+impl NestedExportWalker<'_> {
+    fn visit(&mut self, mod_def: DefId) {
+        if !self.visited.insert(mod_def) {
+            return;
         }
-        let seg = interner.resolve(sym).to_owned();
-        chain.push(seg);
-        table
-            .entry(member.def_id)
-            .or_insert_with(|| (file_id, root_name.to_owned(), chain.clone()));
-        if member.kind == DefKind::Mod {
-            collect_nested_exports(
-                resolved,
-                interner,
-                file_id,
-                root_name,
-                member.def_id,
-                chain,
-                table,
-            );
+        let Some(members) = self
+            .resolved
+            .mod_members
+            .get(&ScopeOwner::InlineMod(mod_def))
+        else {
+            return;
+        };
+        for (&sym, member) in members {
+            if member.visibility != Visibility::Public {
+                continue;
+            }
+            let seg = self.interner.resolve(sym).to_owned();
+            self.chain.push(seg);
+            self.table
+                .entry(member.def_id)
+                .or_insert_with(|| (self.file_id, self.root_name.to_owned(), self.chain.clone()));
+            if member.kind == DefKind::Mod {
+                self.visit(member.def_id);
+            }
+            self.chain.pop();
         }
-        chain.pop();
     }
 }
 

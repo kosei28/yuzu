@@ -115,6 +115,20 @@ impl Printer {
                 self.print_expr(value);
                 self.out.push_str(";\n");
             }
+            JsStmt::AssignProp {
+                object,
+                property,
+                value,
+            } => {
+                self.write_indent();
+                self.print_expr(&JsExpr::Member {
+                    object: Box::new(JsExpr::Ident(object.clone())),
+                    property: property.clone(),
+                });
+                self.out.push_str(" = ");
+                self.print_expr(value);
+                self.out.push_str(";\n");
+            }
             JsStmt::If {
                 cond,
                 then_body,
@@ -181,8 +195,11 @@ impl Printer {
                 self.write_indent();
                 self.out.push_str("}\n");
             }
-            JsStmt::While { cond, body } => {
+            JsStmt::While { label, cond, body } => {
                 self.write_indent();
+                if let Some(lbl) = label {
+                    let _ = write!(self.out, "{lbl}: ");
+                }
                 self.out.push_str("while (");
                 self.print_expr(cond);
                 self.out.push_str(") {\n");
@@ -194,8 +211,16 @@ impl Printer {
                 self.write_indent();
                 self.out.push_str("}\n");
             }
-            JsStmt::ForOf { pat, iter, body } => {
+            JsStmt::ForOf {
+                label,
+                pat,
+                iter,
+                body,
+            } => {
                 self.write_indent();
+                if let Some(lbl) = label {
+                    let _ = write!(self.out, "{lbl}: ");
+                }
                 self.out.push_str("for (const ");
                 self.print_pat(pat);
                 self.out.push_str(" of ");
@@ -247,13 +272,21 @@ impl Printer {
                     self.out.push_str("return;\n");
                 }
             }
-            JsStmt::Break => {
+            JsStmt::Break(label) => {
                 self.write_indent();
-                self.out.push_str("break;\n");
+                if let Some(lbl) = label {
+                    let _ = writeln!(self.out, "break {lbl};");
+                } else {
+                    self.out.push_str("break;\n");
+                }
             }
-            JsStmt::Continue => {
+            JsStmt::Continue(label) => {
                 self.write_indent();
-                self.out.push_str("continue;\n");
+                if let Some(lbl) = label {
+                    let _ = writeln!(self.out, "continue {lbl};");
+                } else {
+                    self.out.push_str("continue;\n");
+                }
             }
             JsStmt::Expr(expr) => {
                 self.write_indent();

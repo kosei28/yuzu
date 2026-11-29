@@ -808,6 +808,12 @@ impl FileResolver<'_> {
                                     } else if let Some((kind, target_id)) = self
                                         .resolve_in_external_file(target_file, &binding.path, bspan)
                                     {
+                                        let (from_file, is_namespace) = if kind == DefKind::FileMod
+                                        {
+                                            (Some(self.state.defs[target_id.0 as usize].file), true)
+                                        } else {
+                                            (Some(target_file), false)
+                                        };
                                         self.insert_use_binding(
                                             Reexport {
                                                 owner,
@@ -815,8 +821,8 @@ impl FileResolver<'_> {
                                                 target_id,
                                                 alias: binding.alias,
                                                 visibility: item.visibility,
-                                                from_file: Some(target_file),
-                                                is_namespace: false,
+                                                from_file,
+                                                is_namespace,
                                             },
                                             bspan,
                                         );
@@ -849,6 +855,11 @@ impl FileResolver<'_> {
                                         .with_secondary_label(def_span, "defined as private here"),
                                     );
                                 }
+                                let (from_file, is_namespace) = if kind == DefKind::FileMod {
+                                    (Some(self.state.defs[target_id.0 as usize].file), true)
+                                } else {
+                                    (None, false)
+                                };
                                 self.insert_use_binding(
                                     Reexport {
                                         owner,
@@ -856,8 +867,8 @@ impl FileResolver<'_> {
                                         target_id,
                                         alias: binding.alias,
                                         visibility: item.visibility,
-                                        from_file: None,
-                                        is_namespace: false,
+                                        from_file,
+                                        is_namespace,
                                     },
                                     bspan,
                                 );

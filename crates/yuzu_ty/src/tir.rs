@@ -50,6 +50,16 @@ pub struct TirExternBlock {
     pub fns: Vec<TirExternFn>,
 }
 
+/// Controls which `$yuzuThrow` payloads an `extern fn` wrapper may rethrow unwrapped
+/// when `wraps_js_error` is `true` (all other throws are wrapped into `#JsError(e)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternThrowPassThrough {
+    /// Open `Throw` row (`..V` / `..E`): any `$yuzuThrow` may match the declared effect.
+    AnyYuzuThrow,
+    /// Closed `Throw` row: only `$yuzuThrow` values whose `.type` is in this list may pass through.
+    DeclaredTags(Vec<Symbol>),
+}
+
 #[derive(Clone, Debug)]
 pub struct TirExternFn {
     pub def_id: DefId,
@@ -60,6 +70,8 @@ pub struct TirExternFn {
     pub param_count: usize,
     /// `true` iff `#JsError` is declared in this `extern fn`'s `Throw` row.
     pub wraps_js_error: bool,
+    /// Which `$yuzuThrow` tags are permitted to pass through unwrapped.
+    pub throw_pass_through: ExternThrowPassThrough,
 }
 
 #[derive(Clone, Debug)]

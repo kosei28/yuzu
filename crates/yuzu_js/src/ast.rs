@@ -41,6 +41,11 @@ pub enum JsStmt {
         target: String,
         value: JsExpr,
     },
+    AssignProp {
+        object: String,
+        property: String,
+        value: JsExpr,
+    },
     If {
         cond: JsExpr,
         then_body: Vec<JsStmt>,
@@ -53,10 +58,12 @@ pub enum JsStmt {
     },
     Block(Vec<JsStmt>),
     While {
+        label: Option<String>,
         cond: JsExpr,
         body: Vec<JsStmt>,
     },
     ForOf {
+        label: Option<String>,
         pat: JsPat,
         iter: JsExpr,
         body: Vec<JsStmt>,
@@ -68,8 +75,8 @@ pub enum JsStmt {
     },
     Throw(JsExpr),
     Return(Option<JsExpr>),
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
     Expr(JsExpr),
     ExportAlias {
         local: String,

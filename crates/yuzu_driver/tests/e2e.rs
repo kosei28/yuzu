@@ -2993,3 +2993,463 @@ pub fn main() -> Int {
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn e2e_slice_c_codegen_runtime_and_driver_soundness() -> Result<(), Box<dyn std::error::Error>> {
+    // Tests all 7 Issue #25 (Slice C) fixes end-to-end on Node.js:
+    // 1. EffectAdapt eager hoisting (await Member, side-effecting Member, let mut Local, try/catch).
+    // 2. Local `pub use FileMod` (root + inline mod + transitive re-export).
+    // 3. Left-to-right evaluation order (Binary, Call, Tuple, Array, Record).
+    // 4. Nested `while` condition `break` & `continue` targeting outer `while` / `for`.
+    // 5. `extern fn` wrapper `JsError` soundness (undeclared $yuzuThrow wrapped, declared passed through).
+    // 6. Inline `mod` forward/parent/cyclic `pub use` (no driver stack overflow, no JS TDZ, no `Object` shadow).
+    // 7. `$yuzuEq` NaN referential transparency (`xs == xs` false for `[NaN]`, `{ x: NaN }`, `Dict`).
+    let single_src = r#"
+// 6. Forward, parent, and mutually cyclic inline `mod` `pub use`, plus `Object` shadowing
+pub const Object: Int = 99;
+
+pub mod FwdA {
+  pub use FwdB;
+}
+pub mod FwdB {
+  pub fn hi() -> Int {
+    11
+  }
+}
+
+pub mod Parent {
+  pub fn hi() -> Int {
+    22
+  }
+  pub mod Inner {
+    pub use Parent;
+  }
+}
+
+pub mod CycA {
+  pub use CycB;
+  pub fn a() -> Int {
+    3
+  }
+}
+pub mod CycB {
+  pub use CycA;
+  pub fn b() -> Int {
+    4
+  }
+}
+
+async fn makeFnBox() -> { f: (Int) -> Int } {
+  { f: (x: Int) => x + 5 }
+}
+
+fn failFnBox() -> { f: (Int) -> Int } ! { Throw<[#BoxErr]> } {
+  throw #BoxErr;
+}
+
+fn failFirst() -> Int ! { Throw<[#First]> } {
+  throw #First;
+}
+
+fn add2(a: Int, b: Int) -> Int {
+  a + b
+}
+
+pub async fn main() -> {
+  adaptAwait: Int,
+  adaptOnceCount: Int,
+  adaptMutLocal: Int,
+  adaptTryEager: Int,
+  evalBin: Int,
+  evalBinThrowFirst: Int,
+  evalCallArg: Int,
+  evalCallCallee: Int,
+  evalTuple: Int,
+  evalArray: Int,
+  evalRecord: Int,
+  evalSpread: Int,
+  whileCondContinue: Int,
+  whileCondBreak: Int,
+  forWhileMixed: Int,
+  nestedWhileCondBreak: Int,
+  modSum: Int,
+  nanArrSelfEq: Bool,
+  nanArrSelfNeq: Bool,
+  nanRecSelfEq: Bool,
+  nanDictSelfEq: Bool,
+  negZeroArrEq: Bool,
+} {
+  // 1a. `await` inside Member expression adapted by EffectAdapt
+  let adaptedFromAwait: (Int) -> Int ! { Ask<{ k: Int }> } = (await makeFnBox()).f;
+  let adaptAwait = provide { k: 1 } { adaptedFromAwait(10) };
+
+  // 1b. Side-effecting Member expression evaluated ONCE (not per call!)
+  let mut sideCount = 0;
+  let mkBox = () => {
+    sideCount = sideCount + 1;
+    { f: (x: Int) => x + 1 }
+  };
+  let adaptedOnce: (Int) -> Int ! { Ask<{ k: Int }> } = (mkBox()).f;
+  let _ = provide { k: 1 } { adaptedOnce(1) + adaptedOnce(2) + adaptedOnce(3) };
+  let adaptOnceCount = sideCount;
+
+  // 1c. `let mut` local hoisted eagerly before mutation
+  let mut fnVar = (x: Int) => x + 1;
+  let adaptedMut: (Int) -> Int ! { Ask<{ k: Int }> } = fnVar;
+  fnVar = (x: Int) => x + 100;
+  let adaptMutLocal = provide { k: 1 } { adaptedMut(1) };
+
+  // 1d. Throwing Member expression evaluated eagerly inside `try`
+  let adaptTryEager = try {
+    let g: (Int) -> Int ! { Ask<{ k: Int }> } = (failFnBox()).f;
+    provide { k: 1 } { g(1) }
+  } catch _ {
+    #BoxErr => 77,
+  };
+
+  // 3. Left-to-right evaluation order
+  let mut x1 = 1;
+  let evalBin = x1 + { x1 = 10; 2 };
+
+  let evalBinThrowFirst = try {
+    failFirst() + { throw #Second; 1 }
+  } catch _ {
+    #First => 1,
+    #Second => 2,
+  };
+
+  let mut x2 = 1;
+  let evalCallArg = add2(x2, { x2 = 10; 2 });
+
+  let mut cf = (v: Int) => v + 10;
+  let evalCallCallee = cf({ cf = (v: Int) => v + 100; 5 });
+
+  let mut x3 = 1;
+  let (t0, t1) = (x3, { x3 = 10; 2 });
+  let evalTuple = t0 * 10 + t1;
+
+  let mut x4 = 1;
+  let arr = [x4, { x4 = 10; 2 }];
+  let evalArray = match arr {
+    _ => {
+      let mut s = 0;
+      for v in arr {
+        s = s * 10 + v;
+      }
+      s
+    }
+  };
+
+  let mut x5 = 1;
+  let rec = { a: x5, b: { x5 = 10; 2 } };
+  let evalRecord = rec.a * 10 + rec.b;
+
+  let mut baseRec = { a: 1, b: 2 };
+  let spRec = { ...baseRec, a: { baseRec = { a: 99, b: 88 }; 5 } };
+  let evalSpread = spRec.a * 10 + spRec.b;
+
+  // 4. Nested `while` condition `break` & `continue`
+  let mut sumCont = 0;
+  let mut ic = 0;
+  while ic < 3 {
+    ic = ic + 1;
+    while {
+      if ic == 2 {
+        continue;
+      }
+      false
+    } {
+      sumCont = sumCont + 100;
+    }
+    sumCont = sumCont + ic;
+  }
+
+  let mut sumBrk = 0;
+  let mut ib = 0;
+  while ib < 5 {
+    ib = ib + 1;
+    while {
+      if ib == 2 {
+        break;
+      }
+      false
+    } {
+      sumBrk = sumBrk + 100;
+    }
+    sumBrk = sumBrk + ib;
+  }
+
+  // Mixed: outer `for`, inner `while` with outer `continue` in cond AND inner `continue` in body
+  let mut mixedAcc = 0;
+  for ox in [1, 2, 3] {
+    let mut j = 0;
+    while {
+      if ox == 2 && j == 1 {
+        continue;
+      }
+      j < 2
+    } {
+      j = j + 1;
+      if ox == 1 && j == 1 {
+        continue;
+      }
+      mixedAcc = mixedAcc + ox * 10 + j;
+    }
+    mixedAcc = mixedAcc + 1;
+  }
+  // ox=1: j=1 inner-continue, j=2 adds 12, after while adds 1 => 13
+  // ox=2: j=1 adds 21, cond on j=1 outer-continues (skips +1!) => 34
+  // ox=3: j=1 adds 31, j=2 adds 32, after while adds 1 => 98
+
+  // Doubly nested `while` cond breaking outer `for`
+  let mut dblSum = 0;
+  for dx in [1, 2, 3] {
+    while {
+      while {
+        if dx == 2 {
+          break;
+        }
+        false
+      } {}
+      false
+    } {}
+    dblSum = dblSum + dx;
+  }
+
+  // 7. `$yuzuEq` NaN referential transparency
+  let nan = 0.0 / 0.0;
+  let nanArr = [nan];
+  let nanRec = { v: nan };
+  let nanDict = Dict::set(Dict::empty(), "k", nan);
+  let zArr = [1.0, -0.0];
+
+  {
+    adaptAwait,
+    adaptOnceCount,
+    adaptMutLocal,
+    adaptTryEager,
+    evalBin,
+    evalBinThrowFirst,
+    evalCallArg,
+    evalCallCallee,
+    evalTuple,
+    evalArray,
+    evalRecord,
+    evalSpread,
+    whileCondContinue: sumCont,
+    whileCondBreak: sumBrk,
+    forWhileMixed: mixedAcc,
+    nestedWhileCondBreak: dblSum,
+    modSum: FwdA::FwdB::hi() + Parent::Inner::Parent::hi() + CycA::CycB::CycA::a() + CycB::CycA::CycB::b() + Object,
+    nanArrSelfEq: nanArr == nanArr,
+    nanArrSelfNeq: nanArr != nanArr,
+    nanRecSelfEq: nanRec == nanRec,
+    nanDictSelfEq: nanDict == nanDict,
+    negZeroArrEq: zArr == [1.0, 0.0],
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice_c_single_file", single_src)?;
+    assert_eq!(res["adaptAwait"], 15);
+    assert_eq!(res["adaptOnceCount"], 1);
+    assert_eq!(res["adaptMutLocal"], 2);
+    assert_eq!(res["adaptTryEager"], 77);
+    assert_eq!(res["evalBin"], 3);
+    assert_eq!(res["evalBinThrowFirst"], 1);
+    assert_eq!(res["evalCallArg"], 3);
+    assert_eq!(res["evalCallCallee"], 15);
+    assert_eq!(res["evalTuple"], 12);
+    assert_eq!(res["evalArray"], 12);
+    assert_eq!(res["evalRecord"], 12);
+    assert_eq!(res["evalSpread"], 52);
+    assert_eq!(res["whileCondContinue"], 4);
+    assert_eq!(res["whileCondBreak"], 1);
+    assert_eq!(res["forWhileMixed"], 98);
+    assert_eq!(res["nestedWhileCondBreak"], 1);
+    assert_eq!(res["modSum"], 139);
+    assert_eq!(res["nanArrSelfEq"], false);
+    assert_eq!(res["nanArrSelfNeq"], true);
+    assert_eq!(res["nanRecSelfEq"], false);
+    assert_eq!(res["nanDictSelfEq"], false);
+    assert_eq!(res["negZeroArrEq"], true);
+
+    // Multi-file project testing:
+    // - #2: local `pub use FileMod` (root + inline mod + transitive re-export + direct ESM import)
+    // - #5: `extern fn` wrapper JsError soundness (undeclared $yuzuThrow wrapped vs declared tag pass-through)
+    // - #6: cross-file cyclic inline `mod` export table (no stack overflow, no JS TDZ)
+    let tmp = std::env::temp_dir().join(format!("yuzu_slice_c_multifile_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "slice_c_multi", "version": "0.1.0" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/a.yuzu"),
+        r#"
+pub fn hi() -> Int {
+  7
+}
+
+pub mod CycX {
+  pub use CycY;
+  pub fn x() -> Int {
+    10
+  }
+}
+
+pub mod CycY {
+  pub use CycX;
+  pub fn y() -> Int {
+    20
+  }
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/b.yuzu"),
+        r#"
+from "./a.yuzu" use A;
+pub use A as ReA;
+
+pub mod Wrap {
+  pub use A;
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/c.yuzu"),
+        r#"
+pub from "./b.yuzu" use { ReA };
+"#,
+    )?;
+    let out_dir = tmp.join("dist");
+    fs::create_dir_all(&out_dir)?;
+    fs::write(
+        out_dir.join("ffi_helper.mjs"),
+        r#"
+export function throwUndeclaredYuzu() {
+  throw Object.defineProperty({ type: "Boom" }, "$yuzuThrow", { value: true, enumerable: false });
+}
+export function invokeCb(cb) {
+  return cb();
+}
+export function invokePolyWithJsErr(cb) {
+  return cb();
+}
+export function throwRawJsError(_cb) {
+  throw new TypeError("unexpected JS bug");
+}
+export function throwRawWithJsErr(_cb) {
+  throw new TypeError("unexpected JS bug");
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "std:ffi" use Unknown;
+from "./b.yuzu" use { ReA, Wrap };
+from "./c.yuzu" use { ReA as ReA2 };
+
+from "./ffi_helper.mjs" extern {
+  fn throwUndeclaredYuzu() -> Int ! { Throw<[#JsError(Unknown)]> };
+  fn invokeCb(cb: () -> Int ! { Throw<[#Allowed]> }) -> Int ! { Throw<[#JsError(Unknown) | #Allowed]> };
+  fn throwRawJsError<..V>(cb: () -> Int ! { Throw<[..V]> }) -> Int ! { Throw<[..V]> };
+  fn invokePolyWithJsErr<..V>(cb: () -> Int ! { Throw<[..V]> }) -> Int ! { Throw<[#JsError(Unknown) | ..V]> };
+  fn throwRawWithJsErr<..V>(cb: () -> Int ! { Throw<[..V]> }) -> Int ! { Throw<[#JsError(Unknown) | ..V]> };
+}
+
+pub fn callPolyNoJsErr() -> Int {
+  try {
+    throwRawJsError(() => { throw #MyErr; 0 })
+  } catch _ {
+    #MyErr => 42,
+  }
+}
+
+pub fn main() -> {
+  reexpSum: Int,
+  cycSum: Int,
+  undeclaredCaughtAsJsErr: Int,
+  declaredPassedThrough: Int,
+  polyWithJsErrCatchesJs: Int,
+  polyWithJsErrPassesYuzu: Int,
+} {
+  let reexpSum = ReA::hi() + Wrap::A::hi() + ReA2::hi();
+  let cycSum = ReA::CycX::x() + Wrap::A::CycY::CycX::CycY::y();
+  let undeclaredCaughtAsJsErr = try {
+    throwUndeclaredYuzu()
+  } catch _ {
+    #JsError(_) => 101,
+  };
+  let declaredPassedThrough = try {
+    invokeCb(() => { throw #Allowed; 0 })
+  } catch _ {
+    #Allowed => 202,
+    #JsError(_) => -1,
+  };
+  let polyWithJsErrCatchesJs = try {
+    throwRawWithJsErr(() => { throw #MyErr; 0 })
+  } catch _ {
+    #JsError(_) => 303,
+    #MyErr => -1,
+  };
+  let polyWithJsErrPassesYuzu = try {
+    invokePolyWithJsErr(() => { throw #MyErr; 0 })
+  } catch _ {
+    #MyErr => 404,
+    #JsError(_) => -1,
+  };
+  {
+    reexpSum,
+    cycSum,
+    undeclaredCaughtAsJsErr,
+    declaredPassedThrough,
+    polyWithJsErrCatchesJs,
+    polyWithJsErrPassesYuzu,
+  }
+}
+"#,
+    )?;
+    let (proj_res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !proj_res.has_errors(),
+        "unexpected errors in Slice C multi-file project: {:?}",
+        proj_res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing main.mjs")?;
+    let b_mjs_path = out_dir.join("b.mjs");
+    let runner = format!(
+        "import {{ main, callPolyNoJsErr }} from {}; import {{ ReA, Wrap }} from {}; let rawErrName = null; try {{ callPolyNoJsErr(); }} catch (e) {{ rawErrName = e instanceof TypeError && e.$yuzuThrow !== true ? e.name : String(e); }} console.log(JSON.stringify({{ main: main(), directReA: ReA.hi(), directWrapA: Wrap.A.hi(), rawErrName }}));",
+        serde_json::to_string(&mjs_path.display().to_string())?,
+        serde_json::to_string(&b_mjs_path.display().to_string())?,
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "node failed for Slice C multi-file:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let multi_val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim())?;
+    assert_eq!(multi_val["main"]["reexpSum"], 21);
+    assert_eq!(multi_val["main"]["cycSum"], 30);
+    assert_eq!(multi_val["main"]["undeclaredCaughtAsJsErr"], 101);
+    assert_eq!(multi_val["main"]["declaredPassedThrough"], 202);
+    assert_eq!(multi_val["main"]["polyWithJsErrCatchesJs"], 303);
+    assert_eq!(multi_val["main"]["polyWithJsErrPassesYuzu"], 404);
+    assert_eq!(multi_val["rawErrName"], "TypeError");
+    assert_eq!(multi_val["directReA"], 7);
+    assert_eq!(multi_val["directWrapA"], 7);
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
