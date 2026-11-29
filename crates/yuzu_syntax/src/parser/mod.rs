@@ -285,20 +285,20 @@ impl<'a> Parser<'a> {
                     }
                     bracket_depth -= 1;
                 }
-                // Only tokens that can legally appear inside a Yuzu type argument list are
-                // permitted; expression operators (`&&`, `||`, `+`, `==`, literals, etc.)
-                // immediately rule out `<TypeArgs>(` so comparisons like `a < b && c > (1 + 2)`
+                // Only tokens that can legally appear at the current nesting depth inside a Yuzu
+                // type argument list are permitted; expression operators (`&&`, `||`, `+`, `==`,
+                // literals, record-field `:` at depth 0, etc.) immediately rule out `<TypeArgs>(`
+                // so comparisons like `a < b && c > (1 + 2)` or `{ x: a < b, y: c > (1 + 2) }`
                 // are never misparsed as generic calls.
+                SyntaxKind::COLON if brace_depth > 0 => {}
+                SyntaxKind::PIPE | SyntaxKind::VARIANT_TAG if bracket_depth > 0 => {}
+                SyntaxKind::BANG if self.nth(i + 1) == SyntaxKind::L_BRACE => {}
+                SyntaxKind::KW_ASYNC if self.nth(i + 1) == SyntaxKind::L_PAREN => {}
                 SyntaxKind::IDENT
-                | SyntaxKind::KW_ASYNC
-                | SyntaxKind::VARIANT_TAG
                 | SyntaxKind::COMMA
-                | SyntaxKind::COLON
                 | SyntaxKind::COLON2
-                | SyntaxKind::PIPE
                 | SyntaxKind::DOT2
-                | SyntaxKind::ARROW
-                | SyntaxKind::BANG => {}
+                | SyntaxKind::ARROW => {}
                 _ => return false,
             }
             i += 1;

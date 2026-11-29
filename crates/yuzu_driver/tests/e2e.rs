@@ -3465,11 +3465,41 @@ fn e2e_slice_d_frontend_and_resolver_correctness() -> Result<(), Box<dyn std::er
     // 4. Multi-file `pub from "std:*" use ...` re-exports (module, type, fn), non-module
     //    intermediate segment rejection (`E0200`), and private std import enforcement (`E0203`).
     let single_src = r#"
+from "std:type" use Type;
+from "std:json" use Json;
+from "std:async" use { all };
+
 type User = { id: Int };
+type Inner = String;
 
 fn makeUser(User: Int) -> User {
   let u: User = { id: User };
   u
+}
+
+fn unwrapComptimeLocalShadow<comptime T: type>(v: Int) -> Int {
+  let Inner = Type::inner(T);
+  let x: Inner = v;
+  x
+}
+
+mod InnerShadowStd {
+  pub mod Json {
+    pub type Value = Int;
+    pub fn decode(x: Int) -> Int {
+      x + 1
+    }
+  }
+  pub fn testJson(v: Json::Value) -> Int {
+    Json::decode(v)
+  }
+
+  fn all(x: Int) -> Int {
+    x + 2
+  }
+  pub fn testAll() -> Int {
+    all(40)
+  }
 }
 
 fn idGeneric<T>(x: T) -> T {
@@ -3501,50 +3531,87 @@ fn guardWithNestedClosure(x: Bool) -> Int {
   }
 }
 
+fn guardNestedMatchClosure(x: Bool) -> Int {
+  match x {
+    y if match y { true => (z: Bool) => z, false => (z: Bool) => !z } |> applyBool(y) => 70,
+    _ => 80,
+  }
+}
+
+fn headerNestedMatchBraceClosure(x: Bool) -> Int {
+  if match x { true => (z: Bool) { z }, false => (z: Bool) { !z } } |> applyBool(x) {
+    90
+  } else {
+    91
+  }
+}
+
 pub fn main() -> {
   cmpOk: Bool,
   cmpFalse: Bool,
+  recCmpX: Bool,
+  recCmpY: Bool,
   genCall: Int,
   userId: Int,
+  comptimeLocalShadow: Int,
+  shadowStdJson: Int,
+  shadowStdAll: Int,
   g1True: Int,
   g1False: Int,
   g2True: Int,
   g2False: Int,
   g3True: Int,
   g3False: Int,
+  g4Nested: Int,
+  headerNested: Int,
 } {
   let a = 1;
   let b = 2;
   let c = 5;
   let cmpOk = a < b && c > (1 + 2);
   let cmpFalse = a < b && c > (3 + 4);
+  let recCmp = { x: a < b, y: c > (1 + 2) };
   let genCall = idGeneric<Int>(77);
   let u = makeUser(42);
   {
     cmpOk,
     cmpFalse,
+    recCmpX: recCmp.x,
+    recCmpY: recCmp.y,
     genCall,
     userId: u.id,
+    comptimeLocalShadow: unwrapComptimeLocalShadow<Option<Int>>(55),
+    shadowStdJson: InnerShadowStd::testJson(40),
+    shadowStdAll: InnerShadowStd::testAll(),
     g1True: guardParen(true),
     g1False: guardParen(false),
     g2True: guardAndParen(true, true),
     g2False: guardAndParen(false, true),
     g3True: guardWithNestedClosure(true),
     g3False: guardWithNestedClosure(false),
+    g4Nested: guardNestedMatchClosure(false),
+    headerNested: headerNestedMatchBraceClosure(false),
   }
 }
 "#;
     let res = run_yuzu_e2e("slice_d_single_file", single_src)?;
     assert_eq!(res["cmpOk"], true);
     assert_eq!(res["cmpFalse"], false);
+    assert_eq!(res["recCmpX"], true);
+    assert_eq!(res["recCmpY"], true);
     assert_eq!(res["genCall"], 77);
     assert_eq!(res["userId"], 42);
+    assert_eq!(res["comptimeLocalShadow"], 55);
+    assert_eq!(res["shadowStdJson"], 41);
+    assert_eq!(res["shadowStdAll"], 42);
     assert_eq!(res["g1True"], 10);
     assert_eq!(res["g1False"], 20);
     assert_eq!(res["g2True"], 30);
     assert_eq!(res["g2False"], 40);
     assert_eq!(res["g3True"], 50);
     assert_eq!(res["g3False"], 60);
+    assert_eq!(res["g4Nested"], 70);
+    assert_eq!(res["headerNested"], 90);
 
     // Multi-file tests: `pub from "std:*" use ...` re-exports, non-module segment E0200, private std E0203
     let tmp = std::env::temp_dir().join(format!("yuzu_slice_d_multifile_{}", std::process::id()));

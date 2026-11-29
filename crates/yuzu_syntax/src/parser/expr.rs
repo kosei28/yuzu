@@ -373,14 +373,17 @@ impl Parser<'_> {
             return;
         }
         if self.eat(SyntaxKind::KW_IF) {
+            let prev_brace = self.allow_brace_closure;
             let prev_fat = self.allow_fat_arrow_closure;
+            self.allow_brace_closure = true;
             self.allow_fat_arrow_closure = false;
             self.parse_expr();
+            self.allow_brace_closure = prev_brace;
             self.allow_fat_arrow_closure = prev_fat;
         }
         self.expect(SyntaxKind::FAT_ARROW);
         let is_block = self.at(SyntaxKind::L_BRACE) && !self.is_record_literal_start();
-        self.parse_expr();
+        self.parse_nested_expr();
         if is_block {
             self.eat(SyntaxKind::COMMA);
         } else if !self.at(SyntaxKind::R_BRACE) {

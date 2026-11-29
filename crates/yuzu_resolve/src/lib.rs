@@ -280,6 +280,7 @@ pub fn resolve_project(
             scope_stack: vec![ScopeOwner::File(file_id)],
             local_scopes: Vec::new(),
             type_param_scopes: Vec::new(),
+            comptime_type_locals: fx_index_set(),
         };
 
         // Pass 1: collect all module-level items recursively
@@ -393,6 +394,10 @@ struct FileResolver<'a> {
     local_scopes: Vec<FxIndexMap<Symbol, LocalId>>,
     /// Stack of generic type/row parameter scopes.
     type_param_scopes: Vec<FxIndexMap<Symbol, TypeParamId>>,
+    /// Locals bound to compile-time `type` values (e.g. `let Inner = Type::inner(T);`,
+    /// `let FieldTy = f.ty;`, or `#Some(PTy)` matching `c.payloadTy`) that legitimately
+    /// shadow module-level types in type position.
+    comptime_type_locals: FxIndexSet<LocalId>,
 }
 
 impl FileResolver<'_> {
@@ -1558,39 +1563,37 @@ impl FileResolver<'_> {
             if let Some(prim) = lookup_prim_ty(name) {
                 return Res::Prim(prim);
             }
-            // Check lexical module types (`std_types` and `mod_members`) BEFORE `lookup_local`
-            // so runtime local variables / parameters (e.g. `fn make(User: Int) -> User { let u: User = ... }`)
-            // never shadow module-level type names!
-            for &owner in self.scope_stack.iter().rev() {
-                if let Some(tys) = self.state.std_types.get(&owner)
-                    && let Some(&std_ty) = tys.get(&segments[0])
-                {
-                    return Res::StdType(std_ty.item);
-                }
-                if let Some(members) = self.state.mod_members.get(&owner)
-                    && let Some(&entry) = members.get(&segments[0])
-                    && matches!(
-                        entry.kind,
-                        DefKind::TypeAlias | DefKind::OpaqueType | DefKind::ExternType
-                    )
-                {
-                    return Res::Def(entry.kind, entry.def_id);
-                }
-            }
-            if let Some(lid) = self.lookup_local(segments[0]) {
+            // Compile-time type locals (e.g. `let Inner = Type::inner(T)`) shadow outer module types.
+            if let Some(lid) = self.lookup_local(segments[0])
+                && self.comptime_type_locals.contains(&lid)
+            {
                 return Res::Local(lid);
             }
-        }
-        if segments.len() == 2 {
+            // Check innermost enclosing lexical module binding (stopping at the first scope that
+            // defines `segments[0]` so an inner `fn Foo` properly shadows an outer `type Foo`!).
+            let mut found_in_mod = false;
             for &owner in self.scope_stack.iter().rev() {
-                if let Some(mods) = self.state.std_mods.get(&owner)
-                    && let Some(&std_mod) = mods.get(&segments[0])
-                {
-                    let member_name = self.interner.resolve(segments[1]);
-                    if let Some(std_ty) = StdBuiltinType::lookup(std_mod.item, member_name) {
-                        return Res::StdType(std_ty);
+                if let Some((target, _, _)) = self.lookup_scope_target(owner, segments[0]) {
+                    found_in_mod = true;
+                    match target {
+                        ResolvedTarget::StdType(st) => return Res::StdType(st),
+                        ResolvedTarget::Def(kind, def_id)
+                            if matches!(
+                                kind,
+                                DefKind::TypeAlias | DefKind::OpaqueType | DefKind::ExternType
+                            ) =>
+                        {
+                            return Res::Def(kind, def_id);
+                        }
+                        _ => break,
                     }
                 }
+            }
+            // Only fall back to non-comptime runtime locals when no module binding exists (so
+            // `fn make(User: Int) -> User { let u: User = ... }` resolves `User` to `type User`,
+            // while `let x = 1; let y: x = 1;` still hits the clear type-checker diagnostic).
+            if !found_in_mod && let Some(lid) = self.lookup_local(segments[0]) {
+                return Res::Local(lid);
             }
         }
         let res = self.resolve_path(segments, span, true);
@@ -1700,9 +1703,16 @@ impl FileResolver<'_> {
             }
             Expr::Match { scrutinee, arms } => {
                 self.resolve_expr(*scrutinee);
+                let scrut_is_type = self.expr_may_be_comptime_type(*scrutinee);
+                let scrut_is_opt_type = self.expr_may_be_opt_comptime_type(*scrutinee);
                 for arm in arms {
                     self.local_scopes.push(fx_index_map());
                     self.bind_pat(arm.pat, false);
+                    if scrut_is_type {
+                        self.mark_pat_ident_as_comptime_type(arm.pat);
+                    } else if scrut_is_opt_type {
+                        self.mark_some_payload_as_comptime_type(arm.pat);
+                    }
                     if let Some(g) = arm.guard {
                         self.resolve_expr(g);
                     }
@@ -1796,6 +1806,12 @@ impl FileResolver<'_> {
                 }
                 self.resolve_expr(*value);
                 self.bind_pat(*pat, *is_mut);
+                if !*is_mut && ty.is_none() {
+                    if self.expr_may_be_comptime_type(*value) {
+                        self.mark_pat_ident_as_comptime_type(*pat);
+                    }
+                    self.mark_record_ty_field_pats(*pat);
+                }
             }
             Stmt::Const(c) => {
                 self.resolve_type(c.ty);
@@ -1846,6 +1862,7 @@ impl FileResolver<'_> {
                 self.resolve_expr(*iter);
                 self.local_scopes.push(fx_index_map());
                 self.bind_pat(*pat, false);
+                self.mark_record_ty_field_pats(*pat);
                 self.resolve_expr(*body);
                 self.local_scopes.pop();
             }
@@ -1988,6 +2005,107 @@ impl FileResolver<'_> {
         None
     }
 
+    fn expr_may_be_comptime_type(&self, expr_id: ExprId) -> bool {
+        match &self.hir.exprs[expr_id] {
+            Expr::Path(_) => match self.expr_res.get(&expr_id) {
+                Some(Res::TypeParam(tp_id)) => {
+                    self.state.type_params[tp_id.0 as usize].kind == TypeParamKind::ComptimeType
+                }
+                Some(Res::Local(lid)) => self.comptime_type_locals.contains(lid),
+                _ => false,
+            },
+            Expr::Field { field, .. } => self.interner.resolve(*field) == "ty",
+            Expr::Call { callee, .. } => {
+                matches!(
+                    self.expr_res.get(callee),
+                    Some(Res::StdFn(StdBuiltinFn::TypeInner))
+                )
+            }
+            Expr::Block { tail: Some(t), .. } => self.expr_may_be_comptime_type(*t),
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.expr_may_be_comptime_type(*then_branch)
+                    || else_branch.is_some_and(|e| self.expr_may_be_comptime_type(e))
+            }
+            Expr::Match { arms, .. } => arms
+                .iter()
+                .any(|arm| self.expr_may_be_comptime_type(arm.body)),
+            _ => false,
+        }
+    }
+
+    fn expr_may_be_opt_comptime_type(&self, expr_id: ExprId) -> bool {
+        match &self.hir.exprs[expr_id] {
+            Expr::Field { field, .. } => self.interner.resolve(*field) == "payloadTy",
+            Expr::Block { tail: Some(t), .. } => self.expr_may_be_opt_comptime_type(*t),
+            _ => false,
+        }
+    }
+
+    fn mark_pat_ident_as_comptime_type(&mut self, pat_id: PatId) {
+        match &self.hir.pats[pat_id] {
+            Pat::Ident(_) => {
+                if let Some(&lid) = self.pat_locals.get(&pat_id) {
+                    self.comptime_type_locals.insert(lid);
+                }
+            }
+            Pat::Or(alts) => {
+                for &alt in alts {
+                    self.mark_pat_ident_as_comptime_type(alt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_some_payload_as_comptime_type(&mut self, pat_id: PatId) {
+        match &self.hir.pats[pat_id] {
+            Pat::Variant {
+                tag,
+                payload: Some(sub),
+            } if self.interner.resolve(*tag) == "Some" => {
+                self.mark_pat_ident_as_comptime_type(*sub);
+            }
+            Pat::Or(alts) => {
+                for &alt in alts {
+                    self.mark_some_payload_as_comptime_type(alt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_record_ty_field_pats(&mut self, pat_id: PatId) {
+        match &self.hir.pats[pat_id] {
+            Pat::Record { fields, .. } => {
+                for &(fname, sub) in fields {
+                    if self.interner.resolve(fname) == "ty" {
+                        self.mark_pat_ident_as_comptime_type(sub);
+                    } else {
+                        self.mark_record_ty_field_pats(sub);
+                    }
+                }
+            }
+            Pat::Tuple(elems) => {
+                for &e in elems {
+                    self.mark_record_ty_field_pats(e);
+                }
+            }
+            Pat::Variant {
+                payload: Some(sub), ..
+            } => self.mark_record_ty_field_pats(*sub),
+            Pat::Or(alts) => {
+                for &alt in alts {
+                    self.mark_record_ty_field_pats(alt);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn resolve_value_path(&mut self, segments: &[Symbol], span: Span) -> Res {
         if segments.len() == 1
             && let Some(lid) = self.lookup_local(segments[0])
@@ -2000,28 +2118,6 @@ impl FileResolver<'_> {
             && self.state.type_params[tp_id.0 as usize].kind == TypeParamKind::ComptimeType
         {
             return Res::TypeParam(tp_id);
-        }
-        // Check explicitly imported `std:*` value functions and std module aliases
-        if segments.len() == 1 {
-            for &owner in self.scope_stack.iter().rev() {
-                if let Some(fns) = self.state.std_fns.get(&owner)
-                    && let Some(&builtin) = fns.get(&segments[0])
-                {
-                    return Res::StdFn(builtin.item);
-                }
-            }
-        }
-        if segments.len() == 2 {
-            for &owner in self.scope_stack.iter().rev() {
-                if let Some(mods) = self.state.std_mods.get(&owner)
-                    && let Some(&std_mod) = mods.get(&segments[0])
-                {
-                    let f = self.interner.resolve(segments[1]);
-                    if let Some(builtin) = StdBuiltinFn::lookup_in_std(std_mod.item, f) {
-                        return Res::StdFn(builtin);
-                    }
-                }
-            }
         }
         // Check lexical module chain first so local modules/imports can shadow prelude names
         let shadowed_in_lexical = segments.first().is_some_and(|first| {

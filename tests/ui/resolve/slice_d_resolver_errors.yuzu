@@ -21,3 +21,14 @@ pub fn dupClosure() -> Int {
   let f = (a: Int, a: Int) => a; //~ ERROR E0202
   f(1, 2)
 }
+
+type OuterFoo = Int;
+
+mod ShadowFoo {
+  fn OuterFoo() -> Int {
+    1
+  }
+  pub fn bad(x: OuterFoo) -> Int { //~ ERROR E0200
+    x
+  }
+}
