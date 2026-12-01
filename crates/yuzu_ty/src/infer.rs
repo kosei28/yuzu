@@ -2331,41 +2331,90 @@ impl Checker<'_> {
                                 .fn_schemes
                                 .get(&def_id)
                                 .map_or(EffectAbi::Pure, |s| s.runtime_abi.abi);
-                            let (wraps_js_error, throw_pass_through) = self
-                                .state
-                                .def_tys
-                                .get(&def_id)
-                                .copied()
-                                .map_or((false, ExternThrowPassThrough::DeclaredTags(Vec::new())), |fty| {
-                                    match self.state.tys.get(fty) {
-                                        TyKind::Fn { effects, .. } => {
-                                            let norm = self.unify.normalize_effect_row(effects);
-                                            let eff_open = matches!(norm.tail, EffectTail::Param(_));
-                                            if let Some(v) = &norm.throw {
-                                                let flat = self.unify.normalize_variant_row(v);
-                                                let wraps = flat.cases.contains_key(&js_err_sym);
-                                                let pass = if eff_open
-                                                    || flat.tail != RowTail::Closed
-                                                {
-                                                    ExternThrowPassThrough::AnyYuzuThrow
-                                                } else {
-                                                    ExternThrowPassThrough::DeclaredTags(
-                                                        flat.cases.keys().copied().collect(),
-                                                    )
-                                                };
-                                                (wraps, pass)
-                                            } else if eff_open {
-                                                (false, ExternThrowPassThrough::AnyYuzuThrow)
-                                            } else {
-                                                (
-                                                    false,
-                                                    ExternThrowPassThrough::DeclaredTags(Vec::new()),
-                                                )
-                                            }
+                            let mut param_callbacks = vec![None; ef.params.len()];
+                            let mut wraps_js_error = false;
+                            let mut throw_pass_through =
+                                ExternThrowPassThrough::DeclaredTags(Vec::new());
+                            let mut returns_task = false;
+                            let mut task_wraps_js_error = false;
+                            let mut task_throw_pass_through =
+                                ExternThrowPassThrough::DeclaredTags(Vec::new());
+
+                            if let Some(&fty) = self.state.def_tys.get(&def_id)
+                                && let TyKind::Fn {
+                                    params: fn_params,
+                                    ret: fn_ret,
+                                    effects,
+                                    ..
+                                } = self.state.tys.get(fty).clone()
+                            {
+                                for (p_idx, &pty) in fn_params.iter().enumerate() {
+                                    let p_head = self.expand_head(pty);
+                                    if let TyKind::Fn {
+                                        is_async: cb_async,
+                                        params: cb_params,
+                                        effects: cb_eff,
+                                        ..
+                                    } = self.state.tys.get(p_head).clone()
+                                    {
+                                        let cb_abi = self.unify.effect_row_abi(&cb_eff);
+                                        if (cb_async || cb_abi == EffectAbi::WithCtx)
+                                            && p_idx < param_callbacks.len()
+                                        {
+                                            param_callbacks[p_idx] = Some(ExternCallbackParam {
+                                                is_async: cb_async,
+                                                abi: cb_abi,
+                                                param_count: cb_params.len(),
+                                            });
                                         }
-                                        _ => (false, ExternThrowPassThrough::DeclaredTags(Vec::new())),
                                     }
-                                });
+                                }
+                                let norm = self.unify.normalize_effect_row(&effects);
+                                let eff_open = matches!(norm.tail, EffectTail::Param(_));
+                                if let Some(v) = &norm.throw {
+                                    let flat = self.unify.normalize_variant_row(v);
+                                    wraps_js_error = flat.cases.contains_key(&js_err_sym);
+                                    throw_pass_through = if eff_open || flat.tail != RowTail::Closed
+                                    {
+                                        ExternThrowPassThrough::AnyYuzuThrow
+                                    } else {
+                                        ExternThrowPassThrough::DeclaredTags(
+                                            flat.cases.keys().copied().collect(),
+                                        )
+                                    };
+                                } else if eff_open {
+                                    throw_pass_through = ExternThrowPassThrough::AnyYuzuThrow;
+                                }
+                                if !ef.is_async {
+                                    let ret_head = self.expand_head(fn_ret);
+                                    if let TyKind::Task { err, .. } =
+                                        self.state.tys.get(ret_head).clone()
+                                    {
+                                        returns_task = true;
+                                        let err_head = self.expand_head(err);
+                                        match self.state.tys.get(err_head).clone() {
+                                            TyKind::Variant(v) => {
+                                                let flat = self.unify.normalize_variant_row(&v);
+                                                task_wraps_js_error =
+                                                    flat.cases.contains_key(&js_err_sym);
+                                                task_throw_pass_through =
+                                                    if flat.tail != RowTail::Closed {
+                                                        ExternThrowPassThrough::AnyYuzuThrow
+                                                    } else {
+                                                        ExternThrowPassThrough::DeclaredTags(
+                                                            flat.cases.keys().copied().collect(),
+                                                        )
+                                                    };
+                                            }
+                                            TyKind::Param(_) => {
+                                                task_throw_pass_through =
+                                                    ExternThrowPassThrough::AnyYuzuThrow;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
                             fns.push(TirExternFn {
                                 def_id,
                                 name: ef.name,
@@ -2373,8 +2422,12 @@ impl Checker<'_> {
                                 is_async: ef.is_async,
                                 abi,
                                 param_count: ef.params.len(),
+                                param_callbacks,
                                 wraps_js_error,
                                 throw_pass_through,
+                                returns_task,
+                                task_wraps_js_error,
+                                task_throw_pass_through,
                             });
                         }
                     }

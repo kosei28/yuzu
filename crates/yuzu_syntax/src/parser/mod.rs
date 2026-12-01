@@ -240,9 +240,23 @@ impl<'a> Parser<'a> {
             .push(Diagnostic::error(code, msg.clone()).with_primary_label(span, msg));
     }
 
+    fn has_trivia_before(&self, n: usize) -> bool {
+        let idx = self.pos + n;
+        if idx == 0 {
+            return false;
+        }
+        let Some(&cur_tok) = self.non_trivia.get(idx) else {
+            return false;
+        };
+        let Some(&prev_tok) = self.non_trivia.get(idx - 1) else {
+            return false;
+        };
+        cur_tok > prev_tok + 1
+    }
+
     /// Lookahead: check if `<` at current position starts a balanced `<TypeArgs>(` call.
     fn is_type_arg_list_before_call(&self) -> bool {
-        if !self.at(SyntaxKind::LT) {
+        if !self.at(SyntaxKind::LT) || self.has_trivia_before(0) {
             return false;
         }
         let mut i = 1usize;
@@ -258,10 +272,12 @@ impl<'a> Parser<'a> {
                 SyntaxKind::GT => {
                     angle_depth -= 1;
                     if angle_depth == 0 {
-                        return paren_depth == 0
+                        return i > 1
+                            && paren_depth == 0
                             && brace_depth == 0
                             && bracket_depth == 0
-                            && self.nth(i + 1) == SyntaxKind::L_PAREN;
+                            && self.nth(i + 1) == SyntaxKind::L_PAREN
+                            && !self.has_trivia_before(i + 1);
                     }
                 }
                 SyntaxKind::L_PAREN => paren_depth += 1,
