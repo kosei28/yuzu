@@ -40,7 +40,7 @@ fn callOpenAsk<..R>(f: () -> Int ! { Ask<{ ..R }> }) -> Int {
   f() //~ ERROR E0401
 }
 
-// 4. Unconstrained Task<T, E>, inferred await/throw closures, detach ..E, and const Ask
+// 4. Unconstrained Task<T, E>, inferred await/throw closures, and const Ask
 async fn fail() -> Int ! { Throw<[#Boom]> } {
   throw #Boom;
 }
@@ -57,12 +57,6 @@ pub async fn badInferredAwait() -> Int {
 pub fn badInferredThrow() -> Int {
   let thrower = (e) => { throw e; 0 };
   thrower(#Boom) //~ ERROR E0402
-}
-
-fn spawnPoly<..E>(f: () -> Unit ! { ..E }) -> Unit ! { ..E } {
-  detach {
-    f(); //~ ERROR E0421
-  };
 }
 
 const BAD_CONST: Int = {

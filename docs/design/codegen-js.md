@@ -90,7 +90,7 @@
 
 ---
 
-## 4. `async` / `Task` / `detach` / `extern` の変換
+## 4. `async` / `Task` / `extern` の変換
 
 ### 4.1 未処理拒否（Unhandled Rejection）防止境界
 仕様 §9：「並行開始された `Task` が早期リターン等で未待機のまま失敗した場合でも未処理拒否クラッシュを起こさないよう、`async fn` の起動境界では内部的にエラー捕捉ラッパが付与される。」
@@ -110,15 +110,7 @@ export function $yuzuSpawn(promise) {
   - `await fetchUser(id)` のように生成直後に即座に `await` される直接呼び出しでは `$yuzuSpawn` を省略し、`await fetchUser($ctx, id)` をそのまま出力する（ゼロオーバーヘッド！）。
   - 変数束縛や配列格納など `Task` ハンドルとして保持される場合のみ `$yuzuSpawn(fetchUser($ctx, id))` でラップする。
 
-### 4.2 `detach { body };` の変換
-```js
-void (async () => {
-  /* body（Throw は型検査で完全消去済み） */
-})();
-```
-※ 念のため外部からの予期せぬ非 Yuzu 例外（バグ・OOM 等）は握り潰さず実行環境に通知される。
-
-### 4.3 `extern` FFI 境界の変換
+### 4.2 `extern` FFI 境界の変換
 仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換ラッパへ落とす：
 
 ```js

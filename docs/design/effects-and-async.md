@@ -1,6 +1,6 @@
 # エフェクトシステム・非同期・静的解析設計（`yuzu_ty` / `yuzu_analysis`）
 
-本ドキュメントは、Yuzu の透過エフェクト（`Ask` / `Throw`）、非同期実行（`async` / `await` / `Task<T, E>` / `detach`）、`match` / `try ... catch` の網羅性検査と Row Narrowing、および `Task` の消費強制（Must-Use）解析の詳細設計を定義します。  
+本ドキュメントは、Yuzu の透過エフェクト（`Ask` / `Throw`）、非同期実行（`async` / `await` / `Task<T, E>`）、および `match` / `try ... catch` の網羅性検査と Row Narrowing の詳細設計を定義します。  
 対応仕様：[`language-spec.md` §3.3, §4.2, §5](../spec/language-spec.md)
 
 ---
@@ -19,7 +19,7 @@ pub struct AmbientEffects {
     pub throw_row: VariantRow,
     /// エフェクト行変数 `..E` 経由で伝播される抽象エフェクト（高階関数内）
     pub poly_tail: EffectTail,
-    /// `await` が許可されるコンテキストか（async fn / async closure / detach 内）
+    /// `await` が許可されるコンテキストか（async fn / async closure 内）
     pub is_async_ctx: bool,
 }
 ```
@@ -84,7 +84,7 @@ pub struct AmbientEffects {
 
 ---
 
-## 3. 非同期関数（`async` / `await` / `detach`）の規則
+## 3. 非同期関数（`async` / `await` / `Task<T, E>`）の規則
 
 1. **`async fn` の呼び出し型変換**:
    - 宣言：`async fn fetchUser(id: String) -> User ! { Ask<{ db: Db }>, Throw<[#NotFound | #DbDown]> }`
@@ -92,55 +92,10 @@ pub struct AmbientEffects {
      - `Ask<{ db: Db }>` は**呼び出し時点**の `ambient.ask_row` へ即座に要求・解決される（仕様 §5.2：「その場で `Ask<R>` コンテキストを解決して実行を開始」）。
      - `Throw<[#NotFound | #DbDown]>` は呼び出し時点の `ambient.throw_row` には**合流しない**。代わりに、戻り値型が **`Task<User, [#NotFound | #DbDown]>`** となる（`Throw` がない `async fn` の戻り値型は `Task<User, Never>`）。
 2. **`await expr`**:
-   - `ambient.is_async_ctx == true` でなければコンパイルエラー `E0420`（`await` は `async fn` / `async` クロージャ / `detach` ブロック内のみ）。
+   - `ambient.is_async_ctx == true` でなければコンパイルエラー `E0420`（`await` は `async fn` / `async` クロージャ内のみ）。
    - `expr` の型を `Task<?T, ?E>` と単一化する。
    - `?E` が `Never`（空バリアント）でなければ、`?E` を現在の `ambient.throw_row` へ合流させる。
    - `await expr` 全体の型は `?T` となる。
-3. **`detach { body };`**:
-   - `body` を `is_async_ctx = true`、**`inner_throw = Closed(Empty)`**（いかなる未捕捉 `Throw` も禁止）、`inner_ask = 外側共有` で型検査する。
-   - `body` 内で捕捉されない `throw` や `await` 経由のエラーが残った場合、`E0421`（「`detach` ブロック内のエラーはすべて `try ... catch` で捕捉する必要があります」）を発行する。
-   - `detach` 文の実行は `Task` 値を返さず（`Unit` 文）、背景実行の完了を待たない。
-
----
-
-## 4. `Task<T, E>` の消費強制（Must-Use）静的解析（`yuzu_analysis::must_use`）
-
-仕様 §5.2 の Must-Use 規則は、`await` 忘れによるサイレントなエラー握り潰しを防ぐ Yuzu の重要な安全装置です。これを曖昧なヒューリスティックではなく、**TIR 上の軽量 CFG に対する前方データフロー解析**として厳密に実装します。
-
-### 4.1 Must-Use 型の判定（`contains_task(ty) -> bool`）
-
-型 `ty` が消費強制対象かは以下の再帰関数（メモ化＋循環型防止付き）で判定します：
-
-- `Ty::Task { .. }` → `true`
-- `Ty::Tuple(elems)` → いずれかの要素が `contains_task`
-- `Ty::Array(elem)` → `contains_task(elem)`
-- `Ty::Dict(_, val)` → `contains_task(val)`
-- `Ty::Record(row)` → いずれかのフィールド型が `contains_task`
-- `Ty::Variant(row)` → いずれかのペイロード型が `contains_task`
-- `Ty::Opaque` → 定義モジュール内のみ基底型を検査（モジュール外で `Task` を隠蔽する不透明型を定義したい場合は、将来 `#[must_use]` 属性相当を検討。デフォルトでは基底型に `Task` を含む不透明型も `contains_task = true` とするのが最も安全！）
-- `Ty::Fn` → `false`（関数値自体は実行前のクロージャであり進行中タスクではない）
-- その他プリミティブ → `false`
-
-### 4.2 解析対象と禁止パターン（すべてコンパイルエラー `E0430`）
-
-各関数の TIR から軽量 CFG を構築し、`contains_task(ty) == true` であるローカル束縛 `LocalId` ごとに状態 `State ∈ { Unconsumed, Consumed }` を追跡します。
-
-1. **式文での直接破棄**: `fetchUser(id);` のように `contains_task(expr.ty)` な式の結果が `;` で捨てられた場合 → 即座にエラー `E0430`。
-2. **ワイルドカード `_` への束縛**: `let _ = fetchUser(id);` やパターン分解での `let (_, ok) = pairWithTask;` で `contains_task` な値が `_` に捨てられた場合 → エラー `E0430`。
-3. **消費イベント（`Unconsumed → Consumed` 遷移）**:
-   以下のいずれかに該当した時点で、その変数は `Consumed` となる：
-   - `await task` のオペランドとして使用（同一 `Task` 変数の複数回 `await` は合法）
-   - `return task;` または関数末尾式として返却
-   - 別の関数呼び出し・クロージャ呼び出しの引数として引き渡し（例：`Async::all([t1, t2])`）
-   - 別の構造（タプル・レコード・配列・バリアント）へ組み込み（※その新しい束縛へ Must-Use 義務が引き継がれる）
-   - クロージャによるキャプチャ（キャプチャ先クロージャが値として返却・引き渡しされた場合）
-4. **分岐合流（`if` / `match` / `try`）**:
-   - 制御フローの合流点では**保守的（May-Be-Unconsumed）**にマージする：`merge(s1, s2) = if s1 == Consumed && s2 == Consumed { Consumed } else { Unconsumed }`。
-   - これにより「`if cond { await t; }` のように片方の分岐でだけ `await` して `else` で忘れる」ミスを確実に検出する！
-5. **再代入（`let mut`）とスコープ終端**:
-   - `let mut t = fetchA(); t = fetchB();` のように `Unconsumed` 状態の変数へ上書き代入した場合 → エラー `E0430`。
-   - **正常スコープ終端**（ブロック末尾・ループ反復末尾・関数正常リターン）で `Unconsumed` な変数が残っている場合 → エラー `E0430`。
-6. **異常終了経路（`throw` / 早期 `return`）の扱い**:
-   - 仕様 §5.2 の `loadDashboard` のように、`userTask` と `cartTask` を並行起動したあと `await userTask` が `#NotFound` を `throw` する経路では、`cartTask` は `await` に到達しない。
-   - このように**例外送出（`throw` / `await` の潜在的エラー送出）エッジ**では `Unconsumed` をコンパイルエラーとせず、実行時の **Unhandled Rejection 防止ラッパ（`$yuzuSpawn`）** が安全に拒否を吸収する設計とする（[`codegen-js.md`](./codegen-js.md) 参照）。
-   - 一方、明示的な正常早期 `return expr;` で他の `Unconsumed` タスクを放置して戻るケースは、`await` 忘れ防止のためエラー `E0430` とする（意図的なバックグラウンド実行には `detach { ... };` を使う設計原則と完全に整合する）。
+3. **非同期タスクの自由な扱いとエントリーポイント**:
+   - `Task<T, E>` に消費強制（Must-Use）は課さず、完了を待たないバックグラウンド処理は通常の `async fn` 呼び出しや `(async () => { ... })()` で記述する。
+   - ファイル直下の公開エントリーポイント（`pub fn main` / `pub async fn main`）では未宣言の `Throw` を許容し、通常関数では引き続き `E0402` で `Throw<E>` を静的に追跡する。

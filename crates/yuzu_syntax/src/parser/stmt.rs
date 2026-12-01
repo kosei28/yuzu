@@ -71,13 +71,6 @@ impl Parser<'_> {
                 self.parse_block();
                 self.complete(m, SyntaxKind::WHILE_STMT);
             }
-            SyntaxKind::KW_DETACH => {
-                let m = self.start();
-                self.bump();
-                self.parse_block();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::DETACH_STMT);
-            }
             SyntaxKind::KW_RETURN => {
                 let m = self.start();
                 self.bump();

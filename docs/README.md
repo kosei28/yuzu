@@ -17,7 +17,7 @@ docs/
 ├── design/                          # 【How】サブシステム別の詳細設計
 │   ├── frontend.md                  # Lexer / Parser (CST) / HIR / 名前解決
 │   ├── type-system.md               # 型表現・行多相単一化・不透明型・再帰型
-│   ├── effects-and-async.md         # Ask/Throw・async/Task Must-Use・網羅性検査
+│   ├── effects-and-async.md         # Ask/Throw・async/Task・網羅性検査
 │   ├── comptime.md                  # CTFE・型リフレクション・特殊化・std:json 展開
 │   ├── codegen-js.md                # JS IR・ESM 生成・エフェクト ABI・ランタイム表現
 │   └── diagnostics-and-tooling.md   # 診断設計・CLI・yuzu.json・標準ライブラリ・LSP 展望
@@ -54,7 +54,7 @@ docs/
 | :--- | :--- | :--- |
 | [frontend.md](./design/frontend.md) | `yuzu_syntax`, `yuzu_hir`, `yuzu_resolve` | 字句規則、Lossless CST、Pratt パーサ、曖昧構文先読み、HIR 脱糖、DAG モジュール解決 |
 | [type-system.md](./design/type-system.md) | `yuzu_ty` | 型・行の内部表現、Rémy 行単一化、Lacks 制約、再帰型エイリアス、不透明型、演算子解決 |
-| [effects-and-async.md](./design/effects-and-async.md) | `yuzu_ty`, `yuzu_analysis` | `Ask`/`Throw` の合成と消去、Maranget 網羅性検査・Row Narrowing、`Task` Must-Use 解析、`detach` 検査 |
+| [effects-and-async.md](./design/effects-and-async.md) | `yuzu_ty`, `yuzu_analysis` | `Ask`/`Throw` の合成と消去、Maranget 網羅性検査・Row Narrowing、非同期規則 |
 | [comptime.md](./design/comptime.md) | `yuzu_comptime` | 決定論的 CTFE、燃料制（ステップ上限）、`comptime T: type` 特殊化、循環型展開、`std:json` 委譲 |
 | [codegen-js.md](./design/codegen-js.md) | `yuzu_js` | JS AST、予約語衛生化、エフェクト呼び出し規約、パターン決定木変換、ランタイム補助、Source Map |
 | [diagnostics-and-tooling.md](./design/diagnostics-and-tooling.md) | `yuzu_diagnostics`, `yuzu_driver`, `yuzu_cli` | エラーコード体系、`yuzu.json`、CLI サブコマンド、`std:*` 組み込み、将来の `fmt`/`lsp` |

@@ -1,5 +1,11 @@
 // Minimal Yuzu ESM runtime helpers (zero external dependencies).
 
+export function $yuzuIntDiv(a, b) {
+  if (b === 0) return 0;
+  const q = Math.trunc(a / b);
+  return q === 0 ? 0 : q;
+}
+
 export function $yuzuSpawn(promise) {
   promise.catch(() => {});
   return promise;

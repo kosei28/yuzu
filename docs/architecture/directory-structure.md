@@ -43,7 +43,7 @@ yuzu/
 │   ├── yuzu_resolve/                  # モジュール DAG 構築・循環検出・名前解決・可視性検査
 │   ├── yuzu_ty/                       # 型/行表現・Rémy 行単一化・不透明型・TIR 構築
 │   ├── yuzu_comptime/                 # CTFE 評価器・燃料管理・comptime T: type 特殊化
-│   ├── yuzu_analysis/                 # Maranget 網羅性・Row Narrowing・Task Must-Use・detach 検査
+│   ├── yuzu_analysis/                 # Maranget 網羅性・Row Narrowing・決定木構築
 │   ├── yuzu_js/                       # JS IR・パターン決定木変換・衛生化・ESM/SourceMap 出力
 │   ├── yuzu_std/                      # 組み込み標準ライブラリ（std/* の埋め込みとメタデータ）
 │   ├── yuzu_driver/                   # コンパイル統括・yuzu.json 解析・増分キャッシュ・並列実行
@@ -69,7 +69,7 @@ yuzu/
 │   │   ├── rows/
 │   │   ├── opaque/
 │   │   ├── effects/
-│   │   ├── async_must_use/
+│   │   ├── async/
 │   │   ├── comptime/
 │   │   └── ffi/
 │   ├── projects/                      # 複数ファイル・yuzu.json プロジェクト統合テスト
@@ -213,9 +213,6 @@ flowchart BT
 ### `yuzu_analysis`
 - `exhaustiveness.rs`: Maranget パターン行列アルゴリズム（網羅性・冗長性・Row Narrowing 検証）
 - `decision_tree.rs`: パターンマッチ決定木（`yuzu_js` へ受け渡し）
-- `cfg.rs`: TIR からの読み取り専用軽量 CFG 構築
-- `must_use.rs`: `Task<T, E>`（および `Task` を含む複合型）の Must-Use データフロー解析
-- `async_rules.rs`: `detach` 内の `Throw` 完全消去検査、`await` コンテキスト検査
 
 ### `yuzu_js`
 - `ast.rs`: ES Module 向け JS AST（`JsModule`, `JsStmt`, `JsExpr`, `JsPat`）

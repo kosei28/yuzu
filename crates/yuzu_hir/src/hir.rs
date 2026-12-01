@@ -213,9 +213,6 @@ pub enum Stmt {
         cond: ExprId,
         body: ExprId,
     },
-    Detach {
-        body: ExprId,
-    },
     Return(Option<ExprId>),
     Throw(ExprId),
     Break,

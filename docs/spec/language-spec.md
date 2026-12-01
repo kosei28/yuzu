@@ -4,7 +4,7 @@
 
 Yuzu（拡張子 `.yuzu`）は、[ECMAScript Modules](https://developer.mozilla.org/ja/docs/Web/JavaScript/Guide/Modules) へ直接コンパイルされる静的型付けプログラミング言語である。小さな直交する言語コアから高い静的安全性と実用的な表現力を導き出すことを目的とし、以下の基本原則に基づく。
 
-* **完全な型健全性（Soundness）**：暗黙の型変換、未検査のキャスト、暗黙の `null` / `undefined`、未追跡の例外、未処理の非同期拒否（Unhandled Rejection）を持たない。型検査を通過したプログラムは実行時に型不整合を起こさない。
+* **実用的な型健全性（Pragmatic Type Soundness）**：暗黙の型変換、未検査のキャスト、暗黙の `null` / `undefined` を持たず、すべての値・コンテキスト（`Ask`）・検査例外（`Throw`）に正確な静的型を付与する。未処理の例外（エントリーポイント）や未待機の `Task` を過剰に禁止するのではなく、値や例外をハンドリングしようとした際に常に正しい型で安全に実装できることを保証する。
 * **単一化ベースの明示的な型推論**：暗黙の部分型付け（Subtyping）を持たず、パラメトリック多相と行多相（Row Polymorphism）の単一化（Unification）によって型を決定する。モジュール境界となる関数シグネチャは型を明示し、関数本体では局所型推論を行う。
 * **単一言語によるコンパイル時計算**：型変換専用のメタ言語やマクロ構文を持たず、制限されたコンパイル時評価（`comptime`）と通常の制御構文によって型走査とコード生成を行う。
 * **ゼロコスト消去とJavaScript親和性**：型注釈、行変数、不透明型はコンパイル時に完全消去され、大規模なランタイムを必要としない人間可読なJavaScriptコードを1ファイル1モジュールで出力する。
@@ -23,15 +23,15 @@ Yuzu（拡張子 `.yuzu`）は、[ECMAScript Modules](https://developer.mozilla.
 
 ### 2.2 予約語
 
-以下の32語は予約語であり、通常の識別子として使用できない。
+以下の31語は予約語であり、通常の識別子として使用できない。
 
 ```text
 as        async     await     break     catch     comptime
-const     continue  detach    else      extern    false
-fn        for       from      if        in        let
-match     mod       mut       opaque    perform   provide
-pub       return    throw     true      try       type
-use       while
+const     continue  else      extern    false     fn
+for       from      if        in        let       match
+mod       mut       opaque    perform   provide   pub
+return    throw     true      try       type      use
+while
 ```
 
 ### 2.3 式指向ブロックと文
@@ -76,7 +76,7 @@ attempts = attempts + 1;
 | `(T1, T2, ...)` | `(1, "ok")` | 要素数2以上の固定長タプル。実行時は固定長配列 `[1, "ok"]` |
 | `Array<T>` | `[1, 2, 3]` | 同種要素のイミュータブル配列。実行時はJavaScript配列 |
 | `Dict<K, V>` | `Dict::empty()` | キー型 `K`・値型 `V` のイミュータブル辞書。実行時は `Map` ベース表現 |
-| `Task<T, E>` | `fetchUser(id)` | 結果型 `T`・エラー型 `E` の進行中非同期タスク（消費強制型）。実行時は `Promise` |
+| `Task<T, E>` | `fetchUser(id)` | 結果型 `T`・エラー型 `E` の進行中非同期タスク。実行時は `Promise` |
 
 ### 3.2 レコード型とレコード行多相
 
@@ -160,7 +160,7 @@ pub mod Email {
 | :--- | :--- | :--- | :--- |
 | 1 | `expr.field`, `fn(args)` | 左 | フィールド参照、関数呼び出し |
 | 2 | `!x`, `-x`, `await x` | 右 | 論理否定（`Bool -> Bool`）、符号反転（`Int`, `Float`）、非同期タスク待機 |
-| 3 | `*`, `/` | 左 | 乗算（`Int`, `Float`）、浮動小数点除算（`Float -> Float`） |
+| 3 | `*`, `/` | 左 | 乗算（`Int`, `Float`, `BigInt`）、除算（`Int` は 0 方向切り捨て整数除算・除数 `0` 時は `0`、`Float` は IEEE 754 浮動小数点除算） |
 | 4 | `+`, `-`, `++` | 左 | 加減算（同一数値型同士）、文字列・配列連結（`++`） |
 | 5 | `<`, `<=`, `>`, `>=` | 非結合 | 順序比較（`Int`, `Float`, `BigInt`, `String`） |
 | 6 | `==`, `!=` | 非結合 | 構造的等値比較（関数型・`Task`・モジュール外の不透明型を除く全データ型） |
@@ -168,7 +168,7 @@ pub mod Email {
 | 8 | `\|\|` | 左 | 短絡論理和（`Bool`） |
 | 9 | `\|>` | 左 | パイプ演算子。右辺は常に呼び出し形とし、`x \|> f(a, b)` は `f(x, a, b)`、`x \|> f()` は `f(x)` に脱糖される |
 
-整数同士の除算および剰余はゼロ除算（`NaN` 生成）を型安全に防ぐため、標準ライブラリの `Int::div(a, b) -> Option<Int>` および `Int::rem(a, b) -> Option<Int>` を使用する。配列の添字アクセスも境界外参照を防ぐため `Array::get(xs, index) -> Option<T>` を使用する。構造的等値比較（`==`, `!=`）は、不透明型の定義モジュール（および子孫インライン `mod`）内では基底型が比較可能であれば許可され、`Float` の等値比較は IEEE 754（JavaScript の `===`）に従う。
+整数同士の `/` は 0 方向切り捨て整数除算を行い、除数が `0` の場合は `0` を返す（`Int` 型に `NaN` や非整数が混入しない）。ゼロ除算を明示的に分岐したい場合は標準ライブラリの `Int::div(a, b) -> Option<Int>` および `Int::rem(a, b) -> Option<Int>` を使用できる。配列の添字アクセスは境界外参照を防ぐため `Array::get(xs, index) -> Option<T>` を使用する。構造的等値比較（`==`, `!=`）は、不透明型の定義モジュール（および子孫インライン `mod`）内では基底型が比較可能であれば許可され、`Float` の等値比較は IEEE 754（JavaScript の `===`）に従う。
 
 ### 4.2 分岐・パターンマッチ・反復
 
@@ -216,14 +216,13 @@ Yuzuは呼び出し時にそのまま透過伝播するエフェクト（環境�
 * **自動合流**：関数内で複数のエフェクト付き関数を呼び出すと、要求されるエフェクトが自動的に合成される。`Ask<{ db: Db }>` と `Ask<{ clock: Clock }>` を呼ぶ関数は `Ask<{ db: Db, clock: Clock }>` を要求する。
 * **エラーの部分捕捉**：`try ... catch` で捕捉されたタグだけが `Throw` のバリアント型から除去され、すべてのタグを捕捉すると `Throw` エフェクト自体が消去される。
 * **コンテキストの提供**：`provide { db: realDb } { expr }` により、提供されたフィールドが `Ask` のレコード行から消去され、すべて満たされた時点で `Ask` エフェクト自体が消去される。
-* **上限宣言**：関数シグネチャの `Ask<R>` および `Throw<E>` は上限宣言（本体から推論されるエフェクト ⊆ 宣言エフェクト）として許容される。到達不能な `catch` 腕および明らかに不要な宣言タグは警告として報告される。
+* **上限宣言とエントリーポイント**：関数シグネチャの `Ask<R>` および `Throw<E>` は上限宣言（本体から推論されるエフェクト ⊆ 宣言エフェクト）として許容される。到達不能な `catch` 腕および明らかに不要な宣言タグは警告として報告される。また、ファイル直下の公開エントリーポイント（`pub fn main` / `pub async fn main`）では未宣言の `Throw` を許容する（通常関数では引き続き `Throw<E>` を静的に追跡し、呼び出し側の `try ... catch` に正確なエラー型を提供する）。
 
-### 5.2 非同期関数（`async fn`）・`Task<T, E>`・`detach`
+### 5.2 非同期関数（`async fn`）・`Task<T, E>`
 
 * **非同期関数の定義と呼び出し**：`async fn name(...) -> T ! { Ask<R>, Throw<E> }`（無名クロージャは `async (x) => ...`）を呼び出すと、その場で `Ask<R>` コンテキストを解決して実行を開始し、完了を待たずに `Task<T, E>` 型のハンドルを返す（`Throw` を持たない場合は `Task<T, Never>` となる）。
-* **待機（`await`）**：`await task` は `Task<T, E>` の完了まで処理を中断して結果 `T` を取り出し、`E` が `Never` でない場合は現在のスコープの `Throw` エフェクトへ `E` を合流させる。`await` は `async fn`（または `async` クロージャ）および `detach` ブロックの内部でのみ使用できる。
-* **`Task` の消費強制（Must-Use 規則）**：生成された `Task<T, E>` 値（およびそれを含むタプルや配列・レコード・バリアント）は、正常完了経路上で少なくとも 1 回消費（`await`・戻り値としての返却・他関数への引き渡し）される必要がある。同一 `Task` 変数を複数回 `await` することは合法だが、未消費のままスコープ終端で破棄すること、`_` に束縛すること、式文で破棄すること、および未消費状態の `let mut` 変数を上書きすることはコンパイルエラーとなる。これにより `await` の書き忘れによるエラー握り潰しを静的に防止する。複数のタスクを一括待機する関数として `std:async` が `Async::all<T, E>(tasks: Array<Task<T, E>>) -> Task<Array<T>, E>` 等を提供する。
-* **バックグラウンド分離（`detach`）**：完了を待たずに非同期処理を実行する場合は `detach { ... };` 文を用いる。未処理エラーによる実行時クラッシュを防ぐため、`detach` ブロック内部の `Throw` エフェクトは完全に消去されていなければならない。
+* **待機（`await`）**：`await task` は `Task<T, E>` の完了まで処理を中断して結果 `T` を取り出し、`E` が `Never` でない場合は現在のスコープの `Throw` エフェクトへ `E` を合流させる。`await` は `async fn` または `async` クロージャの内部でのみ使用できる。
+* **並行実行とバックグラウンド実行**：`Task<T, E>` 値は通常の第一級値として扱え、未消費のまま破棄してもコンパイルエラーにはならない（完了を待たないバックグラウンド処理は `async fn` の直接呼び出しや `(async () => { ... })()` で記述する）。同一 `Task` 変数を複数回 `await` することも合法である。複数のタスクを一括待機する関数として `std:async` が `Async::all<T, E>(tasks: Array<Task<T, E>>) -> Task<Array<T>, E>` 等を提供する。
 
 ```rust
 pub async fn fetchUser(id: String) -> User
@@ -246,18 +245,12 @@ pub async fn loadDashboard(id: String) -> Dashboard
   let userTask: Task<User, [#NotFound | #DbDown]> = fetchUser(session.userId);
   let cartTask: Task<Cart, [#DbDown]>             = fetchCart(session.userId);
 
-  // 必要な時点で待機（どちらかを await し忘れるとコンパイルエラー）
+  // 必要な時点で待機
   let user = await userTask;
   let cart = await cartTask;
 
-  // ③ 完了を待たないバックグラウンド処理（エラーの全捕捉が必須）
-  detach {
-    try {
-      await recordAccessLog(user.id);
-    } catch _ {
-      _ => (),
-    }
-  };
+  // ③ 完了を待たないバックグラウンド処理はそのまま起動できる
+  recordAccessLog(user.id);
 
   { user, cart }
 }
@@ -393,7 +386,7 @@ from "npm:pg" extern {
 [RFC 8259 (JSON)](https://datatracker.ietf.org/doc/html/rfc8259) との相互変換を担う `std:json` は、設定オプションを一切持たない `Json::decode<comptime T: type>(raw: String)` と `Json::encode<comptime T: type>(val: T) -> String` を提供する。
 
 1. **不透明型の委譲規則**：対象型 `T` が不透明型であり、その定義モジュールが `pub fn parseJson(v: Json::Value) -> T ! { Throw<[..E]> }`（エンコード時は `pub fn toJson(v: T) -> Json::Value`）を公開している場合、`Json::decode` / `Json::encode` はその関数へ処理を委譲する。外部API固有の命名規則や特殊な判別構造はすべてこのパーサー関数内で吸収する。
-2. **構造型の機械展開規則**：上記以外の型は、`comptime` 展開によって標準表現と1対1に相互変換される。ただし、[RFC 8259 (JSON)](https://datatracker.ietf.org/doc/html/rfc8259) 上で `null` 表現が衝突する `Option<Option<T>>` や `Option<Json::Value>` 等の直接 `Json::encode` / `Json::decode` は `comptime` エラーとして禁止する（多段階欠損やパッチ更新が必要な場合は明示的なバリアントまたは不透明型の `parseJson` / `toJson` を用いる）。
+2. **構造型の機械展開規則**：上記以外の型は、`comptime` 展開によって標準 JSON 表現と相互変換される。`Json::decode<T>` は入力 JSON が静的型 `T` の構造・値域に完全に適合することを実行時に検証し、不適合時は `#TypeMismatch(String)` を送出する。なお、`Option<Option<T>>`・`Option<Json::Value>` 等の `null` 表現が重なる型や、`Float` の非有限数（`NaN`, `Infinity`, `-Infinity` が JavaScript の `JSON.stringify` 準拠で JSON `null` に変換されるケース）も型安全性を損なわないためコンパイルエラーとはしない（往復の厳密な可逆性が必要な場合は明示的なバリアントまたは不透明型の `parseJson` / `toJson` を用いる）。
 
 ```rust
 // std:json が公開する生のJSON値型
@@ -419,11 +412,11 @@ Yuzuコンパイラは型検査と `comptime` 展開の後、すべての型情�
 | レコード `{ a: 1, b: "x" }` | `{ a: 1, b: "x" }` | `{"a": 1, "b": "x"}` |
 | 引数なしバリアント `#Idle` | `{ type: "Idle" }` | `{"type": "Idle"}` |
 | 引数付きバリアント `#Loaded(u)` | `{ type: "Loaded", value: u }` | `{"type": "Loaded", "value": ...}` |
-| `Option<T>` (`#Some(x)` / `#None`) | `{ type: "Some", value: x }` / `{ type: "None" }` | `x` または `null`（`Option<Option<T>>`・`Option<Json::Value>` 等 `null` が衝突する型の直接 JSON 変換は `comptime` エラーとして禁止） |
+| `Option<T>` (`#Some(x)` / `#None`) | `{ type: "Some", value: x }` / `{ type: "None" }` | `x` または `null` |
 | 不透明型 `Email::T`（基底 `String`） | 基底型の値そのまま（`"a@b.com"`） | `Email::toJson` の結果（未定義時はコンパイルエラー） |
 | `fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { ... }` | （対象外） |
 | `async fn f(x) -> R ! { Ask<C>, Throw<E> }` | `async function f(ctx, x) { ... }` | （対象外） |
-| `await task` / `detach { body };` | `await task` / `void (async () => { ... })()` | （対象外） |
+| `await task` | `await task` | （対象外） |
 | `throw #BadReq(msg)` | `throw { $yuzuThrow: true, type: "BadReq", value: msg }` | （対象外） |
 | `from "./a.yuzu" use { foo };` | `import { foo } from "./a.mjs";` | （対象外） |
 
@@ -508,13 +501,7 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
 
     await db.saveOrder(order.id, Email::toStr(order.email), Payment::detail(order.payment), order.note);
 
-    detach {
-      try {
-        await metrics.increment("order.created");
-      } catch _ {
-        _ => (),
-      }
-    };
+    metrics.increment("order.created");
 
     Http::json(201, { orderId: order.id })
   } catch err {
@@ -582,7 +569,6 @@ Stmt            = "let" [ "mut" ] Pattern [ ":" Type ] "=" Expr ";"
                 | Ident "=" Expr ";"
                 | [ "comptime" ] "for" Pattern "in" Expr Block
                 | "while" Expr Block
-                | "detach" Block ";"
                 | "return" [ Expr ] ";"
                 | "throw" Expr ";"
                 | "break" ";"

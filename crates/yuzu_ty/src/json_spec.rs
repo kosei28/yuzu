@@ -599,22 +599,8 @@ impl Checker<'_> {
             });
         }
 
-        // 4. `Option<U>` -> null-collision check (Spec §8.2) + `#Null => #None | other => #Some(dec(other))`
+        // 4. `Option<U>` -> `#Null => #None | other => #Some(dec(other))`
         if let Some(inner_ty) = self.extract_option_inner(target_ty) {
-            if self.is_json_null_colliding(inner_ty) {
-                let ty_str = self.state.tys.display(target_ty, self.interner);
-                self.state.diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0502,
-                        format!(
-                            "cannot directly `Json::decode` `{ty_str}`: inner type collides with JSON `null`"
-                        ),
-                    )
-                    .with_primary_label(span, "ambiguous JSON `null` representation")
-                    .with_note("use an explicit tagged variant or an opaque type with `parseJson`"),
-                );
-                return None;
-            }
             let inner_worker = self.specialize_json_decode_value(inner_ty, span)?;
             self.merge_into_effect_row(acc_effects, &inner_worker.effects, span);
 
@@ -1708,19 +1694,6 @@ impl Checker<'_> {
         }
 
         if let Some(inner_ty) = self.extract_option_inner(target_ty) {
-            if self.is_json_null_colliding(inner_ty) {
-                let ty_str = self.state.tys.display(target_ty, self.interner);
-                self.state.diagnostics.push(
-                    Diagnostic::error(
-                        ErrorCode::E0502,
-                        format!(
-                            "cannot directly `Json::encode` `{ty_str}`: inner type collides with JSON `null`"
-                        ),
-                    )
-                    .with_primary_label(span, "ambiguous JSON `null` representation"),
-                );
-                return None;
-            }
             let iw = self.specialize_json_encode_value(inner_ty, span)?;
             self.merge_into_effect_row(acc_effects, &iw.effects, span);
             let some_sym = self.interner.intern("Some");
@@ -2270,27 +2243,6 @@ impl Checker<'_> {
             Some(Some(inner)) => Some(*inner),
             _ => None,
         }
-    }
-
-    fn is_json_null_colliding(&mut self, mut ty: TyId) -> bool {
-        for _ in 0..64 {
-            match self.state.tys.get(ty).clone() {
-                TyKind::Alias { def_id, .. } if def_id == JSON_VALUE_DEF_ID => return true,
-                TyKind::Alias { def_id, args } => {
-                    if let Some(info) = self.state.tys.alias_defs.get(&def_id).cloned() {
-                        ty = self
-                            .state
-                            .tys
-                            .substitute(info.target, &info.type_params, &args);
-                    } else {
-                        return false;
-                    }
-                }
-                TyKind::Unit => return true,
-                _ => return self.extract_option_inner(ty).is_some(),
-            }
-        }
-        false
     }
 
     fn add_type_mismatch_throw(&mut self, eff: &mut EffectRow, span: Span) {

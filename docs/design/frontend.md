@@ -82,7 +82,7 @@ Yuzu には LR パーサが苦手とする 4 つの局所曖昧性があるた�
 
 ### エラー回復戦略
 - **Item レベル同期点**: `pub`, `mod`, `type`, `opaque`, `const`, `fn`, `async`, `comptime`, `from`, `use`, `extern`, `}`
-- **Stmt レベル同期点**: `;`, `}`, `let`, `const`, `for`, `while`, `detach`, `return`, `throw`, `break`, `continue`
+- **Stmt レベル同期点**: `;`, `}`, `let`, `const`, `for`, `while`, `return`, `throw`, `break`, `continue`
 - **区切りリスト（引数・フィールド・要素）**: 要素パース失敗時は次の `,` または閉じ括弧までスキップして `Error` ノードで包み、残りの要素を継続解析する。
 
 ---
@@ -123,7 +123,7 @@ pub enum ExprOrigin {
 5. **数値・文字列リテラルの検証と正規化**: エスケープ解決、アンダースコア除去、`Int` の安全整数範囲検査（単項 `-` 付きリテラルを特別扱いして `-9007199254740991` を正しく受理）。
 6. **Doc コメントのアイテム紐付け**: 宣言直前の `DOC_COMMENT` を連結し `ItemDoc` として保持。
 
-> **重要**: `match`, `try ... catch`, `provide`, `perform Ask()`, `comptime if/for`, `async`/`await`, `detach` は HIR では脱糖せず**第一級ノードとして保持**する。型検査・網羅性検査・エラーメッセージの正確性を損なわないためである。
+> **重要**: `match`, `try ... catch`, `provide`, `perform Ask()`, `comptime if/for`, `async`/`await` は HIR では脱糖せず**第一級ノードとして保持**する。型検査・網羅性検査・エラーメッセージの正確性を損なわないためである。
 
 ---
 

@@ -53,7 +53,7 @@ pub(crate) struct FnScheme {
     pub(crate) runtime_abi: FnRuntimeAbi,
 }
 
-/// Ambient effect & async context tracked per function / closure / `provide` / `try` / `detach` scope.
+/// Ambient effect & async context tracked per function / closure / `provide` / `try` scope.
 #[derive(Clone, Debug)]
 struct AmbientEffects {
     /// Required `Ask` record fields accumulated in the current scope.
@@ -75,7 +75,7 @@ struct AmbientEffects {
     throw_ty_params: Vec<(TypeParamId, Span)>,
     /// Abstract effect row tails (`..E` / `..?e`) propagated from called functions.
     poly_tails: Vec<(EffectTail, Span)>,
-    /// Whether `await` is allowed in this scope (`async fn`, `async` closure, `detach`).
+    /// Whether `await` is allowed in this scope (`async fn`, `async` closure).
     is_async_ctx: bool,
     /// Whether `$ctx` is bound at runtime in this scope.
     has_runtime_ctx: bool,
@@ -1975,9 +1975,6 @@ impl Checker<'_> {
                 Self::collect_expr_def_refs(hir, rf, *iter, out);
                 Self::collect_expr_def_refs(hir, rf, *body, out);
             }
-            Stmt::Detach { body } => {
-                Self::collect_expr_def_refs(hir, rf, *body, out);
-            }
             Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
         }
     }
@@ -2148,6 +2145,7 @@ impl Checker<'_> {
             &cname,
             const_span,
             false,
+            false,
         );
         self.normalize_tir_expr(&mut value);
         TirConst {
@@ -2225,7 +2223,18 @@ impl Checker<'_> {
         let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
         self.in_comptime_fn_def = prev_in_comptime;
         let fn_name = self.interner.resolve(f.name).to_owned();
-        self.verify_fn_effects(&fn_ambient, &decl_effects, &fn_name, fn_span, true);
+        let def_info = &self.resolved.defs[def_id.0 as usize];
+        let is_entrypoint_main = matches!(def_info.owner, ScopeOwner::File(_))
+            && def_info.visibility == Visibility::Public
+            && fn_name == "main";
+        self.verify_fn_effects(
+            &fn_ambient,
+            &decl_effects,
+            &fn_name,
+            fn_span,
+            true,
+            is_entrypoint_main,
+        );
         self.normalize_tir_expr(&mut body);
         self.loop_depth = prev_loop;
         self.current_ret_ty = prev_ret;
@@ -2554,6 +2563,7 @@ impl Checker<'_> {
         fn_name: &str,
         fn_span: Span,
         emit_unused_warnings: bool,
+        allow_unhandled_throw: bool,
     ) {
         let decl = self.unify.normalize_effect_row(decl_effects);
         if decl.tail == EffectTail::Error {
@@ -2711,7 +2721,7 @@ impl Checker<'_> {
                         );
                     }
                 }
-            } else {
+            } else if !allow_unhandled_throw {
                 let tname = self.interner.resolve(*tag).to_owned();
                 self.state.diagnostics.push(
                     Diagnostic::error(
@@ -2728,7 +2738,7 @@ impl Checker<'_> {
         for (tail, tspan) in &req_open_throw {
             let covered_by_decl = decl_throw.as_ref().is_some_and(|dt| dt.tail == *tail)
                 || matches!(*tail, RowTail::Param(tp) if decl.tail == EffectTail::Param(tp));
-            if !covered_by_decl {
+            if !covered_by_decl && !allow_unhandled_throw {
                 self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0402,
@@ -2738,21 +2748,23 @@ impl Checker<'_> {
                 );
             }
         }
-        for &(tp, tspan) in &ambient.throw_ty_params {
-            let tp_name = self
-                .interner
-                .resolve(self.resolved.type_params[tp.0 as usize].name)
-                .to_owned();
-            self.state.diagnostics.push(
-                Diagnostic::error(
-                    ErrorCode::E0402,
-                    format!(
-                        "cannot propagate unconstrained error type parameter `{tp_name}` in `{fn_name}`"
-                    ),
-                )
-                .with_primary_label(tspan, "unconstrained `Task` error awaited here")
-                .with_note("use a variant row parameter `Task<T, [..E]>` with `Throw<[..E]>`, or catch all errors with `try ... catch`"),
-            );
+        if !allow_unhandled_throw {
+            for &(tp, tspan) in &ambient.throw_ty_params {
+                let tp_name = self
+                    .interner
+                    .resolve(self.resolved.type_params[tp.0 as usize].name)
+                    .to_owned();
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0402,
+                        format!(
+                            "cannot propagate unconstrained error type parameter `{tp_name}` in `{fn_name}`"
+                        ),
+                    )
+                    .with_primary_label(tspan, "unconstrained `Task` error awaited here")
+                    .with_note("use a variant row parameter `Task<T, [..E]>` with `Throw<[..E]>`, or catch all errors with `try ... catch`"),
+                );
+            }
         }
         if emit_unused_warnings
             && decl.tail == EffectTail::Closed
@@ -3033,8 +3045,7 @@ impl Checker<'_> {
             TirStmt::Let { value, .. }
             | TirStmt::Assign { value, .. }
             | TirStmt::Expr(value)
-            | TirStmt::Throw(value)
-            | TirStmt::Detach { body: value } => {
+            | TirStmt::Throw(value) => {
                 self.normalize_tir_expr(value);
             }
             TirStmt::For { iter, body, .. } => {
@@ -4072,7 +4083,7 @@ impl Checker<'_> {
                             self.state.diagnostics.push(
                                 Diagnostic::error(
                                     ErrorCode::E0420,
-                                    "`await` can only be used inside an `async` function, `async` closure, or `detach` block",
+                                    "`await` can only be used inside an `async` function or `async` closure",
                                 )
                                 .with_primary_label(span, "`await` outside async context"),
                             );
@@ -4415,7 +4426,14 @@ impl Checker<'_> {
         self.current_ret_ty = prev_ret;
 
         if has_explicit_eff {
-            self.verify_fn_effects(&closure_ambient, &decl_effects, "<closure>", span, false);
+            self.verify_fn_effects(
+                &closure_ambient,
+                &decl_effects,
+                "<closure>",
+                span,
+                false,
+                false,
+            );
             (tir_body, decl_effects)
         } else {
             // Unconstrained `Task<T, E>` error type parameters cannot be silently dropped by closures
@@ -5418,9 +5436,35 @@ impl Checker<'_> {
                 (rop, norm)
             }
             BinaryOp::Div => {
-                self.unify(self.state.tys.float, lty, lhs.span);
-                self.unify(self.state.tys.float, rty, rhs.span);
-                (ResolvedBinOp::FloatDiv, self.state.tys.float)
+                self.unify(lty, rty, span);
+                let norm = self.expand_head(lty);
+                let rop = match self.state.tys.get(norm) {
+                    TyKind::Int => ResolvedBinOp::IntDiv,
+                    TyKind::Float => ResolvedBinOp::FloatDiv,
+                    TyKind::Error => ResolvedBinOp::FloatDiv,
+                    TyKind::Infer(_) => {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0340,
+                                "type annotation needed to resolve `/` operator",
+                            )
+                            .with_primary_label(span, "ambiguous operand type"),
+                        );
+                        ResolvedBinOp::FloatDiv
+                    }
+                    _ => {
+                        let found = self.state.tys.display(norm, self.interner);
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0341,
+                                format!("division operator `/` cannot be applied to `{found}`"),
+                            )
+                            .with_primary_label(span, "expected `Int` or `Float`"),
+                        );
+                        ResolvedBinOp::FloatDiv
+                    }
+                };
+                (rop, norm)
             }
             BinaryOp::Concat => {
                 self.unify(lty, rty, span);
@@ -5835,6 +5879,7 @@ impl Checker<'_> {
                     &cname,
                     const_span,
                     false,
+                    false,
                 );
                 if let Some(&lid) = self.rf.stmt_locals.get(&stmt_id) {
                     self.local_tys.insert(lid, exp);
@@ -5938,102 +5983,6 @@ impl Checker<'_> {
             Stmt::Throw(e) => {
                 let span = self.hir.source_map.stmt_span(stmt_id);
                 TirStmt::Throw(self.check_throw_expr(*e, span))
-            }
-            Stmt::Detach { body } => {
-                let span = self.hir.source_map.stmt_span(stmt_id);
-                let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
-                let prev_ret = self.current_ret_ty.replace(self.state.tys.unit);
-                let outer_has_ctx = self.ambient.has_runtime_ctx;
-                let mut detach_ambient = AmbientEffects::new(true, outer_has_ctx);
-                detach_ambient.known_ask_fields = self.ambient.known_ask_fields.clone();
-                let prev_ambient = std::mem::replace(&mut self.ambient, detach_ambient);
-                self.effect_barrier_depth += 1;
-                self.push_scc_frame();
-                let tir_body = self.check_expr(*body, self.state.tys.unit);
-                self.pop_and_finalize_scc_frame(span);
-                self.effect_barrier_depth -= 1;
-                let open_asks = self.flush_ask_captures(false);
-                self.flush_throw_captures(true);
-                let inner = std::mem::replace(&mut self.ambient, prev_ambient);
-                self.current_ret_ty = prev_ret;
-                self.loop_depth = prev_loop;
-
-                // Propagate `Ask` requirements to outer scope
-                for (field, (req_ty, req_span)) in inner.ask_fields {
-                    self.record_ask_field(field, req_ty, req_span);
-                }
-                self.ambient.ask_open_tails.extend(inner.ask_open_tails);
-                self.ambient.ask_capture_vars.extend(open_asks);
-                if inner.has_runtime_ctx {
-                    self.ambient.has_runtime_ctx = true;
-                }
-
-                // E0421: `detach` blocks must not leak ANY uncaught `Throw` effects (including via `..E` or `Task<T, E>`)
-                let mut emitted_detach_err = false;
-                for (tag, (_, tspan)) in inner.throw_cases {
-                    emitted_detach_err = true;
-                    let tname = self.interner.resolve(tag).to_owned();
-                    self.state.diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0421,
-                            format!("unhandled `Throw` variant `#{tname}` inside `detach` block"),
-                        )
-                        .with_primary_label(tspan, "unhandled error inside `detach`")
-                        .with_note(
-                            "all errors inside `detach` must be caught with `try ... catch`",
-                        ),
-                    );
-                }
-                for (pt, pspan) in inner.poly_tails {
-                    let resolved = self.unify.normalize_effect_row(&EffectRow {
-                        ask: None,
-                        throw: None,
-                        tail: pt,
-                    });
-                    if let Some(ar) = resolved.ask {
-                        let rec = self.unify.normalize_record_row(&ar);
-                        for (k, v) in rec.fields {
-                            self.record_ask_field(k, v, pspan);
-                        }
-                        if let RowTail::Param(tp) = rec.tail {
-                            self.ambient
-                                .ask_open_tails
-                                .push((RowTail::Param(tp), pspan));
-                        }
-                    }
-                    let poly_can_throw = resolved.throw.is_some()
-                        || matches!(resolved.tail, EffectTail::Param(_) | EffectTail::Infer(_));
-                    if poly_can_throw {
-                        emitted_detach_err = true;
-                        self.state.diagnostics.push(
-                            Diagnostic::error(
-                                ErrorCode::E0421,
-                                "unhandled polymorphic effect (`..E`) that may throw inside `detach` block",
-                            )
-                            .with_primary_label(pspan, "effect may throw inside `detach`")
-                            .with_note("catch all errors inside `detach` using `try { ... } catch _ { _ => () }`"),
-                        );
-                    }
-                    if matches!(resolved.tail, EffectTail::Param(_)) {
-                        self.ambient.poly_tails.push((resolved.tail, pspan));
-                    }
-                }
-                if !emitted_detach_err
-                    && (!inner.throw_open_tails.is_empty() || !inner.throw_ty_params.is_empty())
-                {
-                    self.state.diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0421,
-                            "unhandled polymorphic `Throw` effect inside `detach` block",
-                        )
-                        .with_primary_label(span, "unhandled error inside `detach`")
-                        .with_note(
-                            "all errors inside `detach` must be caught with `try ... catch`",
-                        ),
-                    );
-                }
-
-                TirStmt::Detach { body: tir_body }
             }
         }
     }
@@ -7482,7 +7431,14 @@ impl Checker<'_> {
         let _ = self.flush_ask_captures(true);
         self.flush_throw_captures(true);
         let cond_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
-        self.verify_fn_effects(&cond_ambient, &EffectRow::pure(), context, expr_span, false);
+        self.verify_fn_effects(
+            &cond_ambient,
+            &EffectRow::pure(),
+            context,
+            expr_span,
+            false,
+            false,
+        );
 
         if self.state.diagnostics.len() > diag_before {
             None
@@ -8219,7 +8175,14 @@ impl Checker<'_> {
                 let fn_ambient = std::mem::replace(&mut self.ambient, saved.ambient);
 
                 let final_effects = if has_explicit_eff {
-                    self.verify_fn_effects(&fn_ambient, &decl_effects, &orig_name, fn_span, false);
+                    self.verify_fn_effects(
+                        &fn_ambient,
+                        &decl_effects,
+                        &orig_name,
+                        fn_span,
+                        false,
+                        false,
+                    );
                     decl_effects
                 } else {
                     self.effect_row_from_ambient(&fn_ambient)
@@ -9343,7 +9306,7 @@ impl Checker<'_> {
                     self.remap_expr_locals(expr, map);
                 }
             }
-            TirStmt::Expr(e) | TirStmt::Throw(e) | TirStmt::Detach { body: e } => {
+            TirStmt::Expr(e) | TirStmt::Throw(e) => {
                 self.remap_expr_locals(e, map);
             }
             TirStmt::Break | TirStmt::Continue => {}
@@ -9454,8 +9417,7 @@ fn collect_spec_stmt_callees(stmt: &TirStmt, inside_catch_all: bool, out: &mut V
         TirStmt::Let { value, .. }
         | TirStmt::Assign { value, .. }
         | TirStmt::Expr(value)
-        | TirStmt::Throw(value)
-        | TirStmt::Detach { body: value } => collect_spec_callees(value, inside_catch_all, out),
+        | TirStmt::Throw(value) => collect_spec_callees(value, inside_catch_all, out),
         TirStmt::For { iter, body, .. } => {
             collect_spec_callees(iter, inside_catch_all, out);
             collect_spec_callees(body, inside_catch_all, out);
@@ -9595,8 +9557,7 @@ fn patch_scc_stmt(
         TirStmt::Let { value, .. }
         | TirStmt::Assign { value, .. }
         | TirStmt::Expr(value)
-        | TirStmt::Throw(value)
-        | TirStmt::Detach { body: value } => {
+        | TirStmt::Throw(value) => {
             patch_scc_expr(value, final_abis, enclosing_has_ctx);
         }
         TirStmt::For { iter, body, .. } => {

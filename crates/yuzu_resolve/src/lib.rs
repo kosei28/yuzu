@@ -1882,7 +1882,6 @@ impl FileResolver<'_> {
                 self.resolve_expr(*cond);
                 self.resolve_expr(*body);
             }
-            Stmt::Detach { body } => self.resolve_expr(*body),
             Stmt::Return(expr) => {
                 if let Some(e) = expr {
                     self.resolve_expr(*e);

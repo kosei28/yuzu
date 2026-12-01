@@ -176,22 +176,22 @@ mod tests {
 
     #[test]
     fn parses_and_verifies_check_fail_fixture() {
-        let src = "// mode: check-fail\n// expect-error: E0430\nlet t = work(); //~ ERROR E0430: must be consumed\n";
+        let src = "// mode: check-fail\n// expect-error: E0410\nmatch x { #A => 1 } //~ ERROR E0410: non-exhaustive\n";
         let spec = parse_ui_spec(src).unwrap();
         assert_eq!(spec.mode, UiTestMode::CheckFail);
-        assert_eq!(spec.expected_codes, vec![ErrorCode::E0430]);
+        assert_eq!(spec.expected_codes, vec![ErrorCode::E0410]);
         assert_eq!(spec.line_expectations.len(), 1);
         assert_eq!(spec.line_expectations[0].line, 3);
 
         let file = SourceFile::new(FileId::new(0), "test.yuzu", src);
         let line3_offset = file.line_index().line_start(2).unwrap();
-        let diag = Diagnostic::error(ErrorCode::E0430, "Task value must be consumed")
+        let diag = Diagnostic::error(ErrorCode::E0410, "non-exhaustive match expression")
             .with_primary_label(
                 Span::new(
                     file.id(),
                     TextRange::new(line3_offset, line3_offset + TextSize::from(5)),
                 ),
-                "unconsumed",
+                "missing arm",
             );
 
         verify_ui_diagnostics(&spec, &file, &[diag]).unwrap();

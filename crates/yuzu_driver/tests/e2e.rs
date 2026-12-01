@@ -787,13 +787,15 @@ pub async fn main() -> {
 
     let allNums = await Async::all([fetchNum(10), fetchNum(20), fetchNum(12)]);
 
-    detach {
+    // Fire-and-forget background task without `detach` or Must-Use restriction
+    (async () => {
       try {
         let _ = await fetchUser("bad");
       } catch _ {
         _ => (),
       };
-    };
+    })();
+    fetchNum(99);
 
     {
       okUser: ok.user,
@@ -3808,5 +3810,133 @@ pub fn main() -> Int { 0 }
     );
 
     let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn e2e_slice_e_pragmatic_type_safety_and_int_div() -> Result<(), Box<dyn std::error::Error>> {
+    // Tests Issue #31 (Slice E):
+    // 1. Gleam-style `Int / Int` (truncating toward zero, division by 0 yields 0) in both CTFE & runtime.
+    // 2. `detach` keyword removed (usable as an ordinary identifier).
+    // 3. `Task<T, E>` Must-Use (`E0430`) removed (unawaited tasks compile & run safely).
+    // 4. `pub fn main` / `pub async fn main` allows unhandled `Throw` (while helper fns still require E0402).
+    // 5. JSON `null` collision ban removed (`Option<Option<Int>>`, `Option<Json::Value>`, `Option<Float>` with NaN).
+    let src = r#"
+from "std:json" use Json;
+
+const CT_POS: Int = 7 / 2;
+const CT_NEG_A: Int = -7 / 2;
+const CT_NEG_B: Int = 7 / -2;
+const CT_NEG_BOTH: Int = -7 / -2;
+const CT_NEG_ZERO: Int = -1 / 2;
+const CT_DIV_ZERO: Int = 42 / 0;
+
+async fn bgWork(x: Int) -> Int ! { Throw<[#BgFail]> } {
+  if x < 0 {
+    throw #BgFail;
+  }
+  x + 1
+}
+
+fn divRt(a: Int, b: Int) -> Int {
+  a / b
+}
+
+pub async fn main() -> {
+  ctPos: Int,
+  ctNegA: Int,
+  ctNegB: Int,
+  ctNegBoth: Int,
+  ctNegZero: Int,
+  ctDivZero: Int,
+  rtPos: Int,
+  rtNegA: Int,
+  rtNegB: Int,
+  rtNegBoth: Int,
+  rtNegZero: Int,
+  rtDivZero: Int,
+  detachIdent: Int,
+  optOptJson: String,
+  optOptDecodedSome: Int,
+  optOptDecodedNull: Bool,
+  optJsonValEnc: String,
+  optFloatNanIsNone: Bool,
+  mainUnhandledDecode: Int,
+} {
+  // Unawaited tasks (including throwing background tasks) do not trigger E0430 or crash Node.js
+  bgWork(1);
+  let _ = bgWork(-1);
+  let _unawaited = bgWork(2);
+
+  // `detach` is now an ordinary identifier
+  let detach = 123;
+
+  // `Option<Option<Int>>` and `Option<Json::Value>` JSON encode/decode work without null-collision error
+  let optOptJson = Json::encode<Option<Option<Int>>>(#Some(#Some(9)));
+  let decodedSome = Json::decode<Option<Option<Int>>>("9");
+  let optOptDecodedSome = match decodedSome {
+    #Some(#Some(n)) => n,
+    _ => -1,
+  };
+  let decodedNull = Json::decode<Option<Option<Int>>>("null");
+  let optOptDecodedNull = match decodedNull {
+    #None => true,
+    _ => false,
+  };
+  let optJsonValEnc = Json::encode<Option<Json::Value>>(#Some(#Num(3.5)));
+
+  // Non-finite Float encodes to JSON `null` per JS JSON.stringify
+  let nanEnc = Json::encode<Option<Float>>(#Some(0.0 / 0.0));
+  let optFloatNanIsNone = match Json::decode<Option<Float>>(nanEnc) {
+    #None => true,
+    #Some(_) => false,
+  };
+
+  // Unhandled Throw in `pub async fn main` without `! { Throw<...> }`
+  let mainUnhandledDecode = Json::decode<Int>("77");
+
+  {
+    ctPos: CT_POS,
+    ctNegA: CT_NEG_A,
+    ctNegB: CT_NEG_B,
+    ctNegBoth: CT_NEG_BOTH,
+    ctNegZero: CT_NEG_ZERO,
+    ctDivZero: CT_DIV_ZERO,
+    rtPos: divRt(7, 2),
+    rtNegA: divRt(-7, 2),
+    rtNegB: divRt(7, -2),
+    rtNegBoth: divRt(-7, -2),
+    rtNegZero: divRt(-1, 2),
+    rtDivZero: divRt(42, 0),
+    detachIdent: detach,
+    optOptJson,
+    optOptDecodedSome,
+    optOptDecodedNull,
+    optJsonValEnc,
+    optFloatNanIsNone,
+    mainUnhandledDecode,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice_e_pragmatic_type_safety", src)?;
+    assert_eq!(res["ctPos"], 3);
+    assert_eq!(res["ctNegA"], -3);
+    assert_eq!(res["ctNegB"], -3);
+    assert_eq!(res["ctNegBoth"], 3);
+    assert_eq!(res["ctNegZero"], 0);
+    assert_eq!(res["ctDivZero"], 0);
+    assert_eq!(res["rtPos"], 3);
+    assert_eq!(res["rtNegA"], -3);
+    assert_eq!(res["rtNegB"], -3);
+    assert_eq!(res["rtNegBoth"], 3);
+    assert_eq!(res["rtNegZero"], 0);
+    assert_eq!(res["rtDivZero"], 0);
+    assert_eq!(res["detachIdent"], 123);
+    assert_eq!(res["optOptJson"], "9");
+    assert_eq!(res["optOptDecodedSome"], 9);
+    assert_eq!(res["optOptDecodedNull"], true);
+    assert_eq!(res["optJsonValEnc"], "3.5");
+    assert_eq!(res["optFloatNanIsNone"], true);
+    assert_eq!(res["mainUnhandledDecode"], 77);
     Ok(())
 }

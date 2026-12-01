@@ -4,18 +4,8 @@ async fn runAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
   f()
 }
 
-pub fn bypassDetachTyped<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
-  let t: Task<Int, Never> = runAsync(f); //~ ERROR E0300
-  detach {
-    let _ = await t;
-  };
-}
-
-pub fn bypassDetachInferred<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
-  let t = runAsync(f);
-  detach { //~ ERROR E0421
-    let _ = await t;
-  };
+pub fn bypassTypedNeverTask<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
+  let _t: Task<Int, Never> = runAsync(f); //~ ERROR E0300
 }
 
 pub fn makePoison<..E>(f: () -> Int ! { ..E }) -> Task<Int, Never> ! { ..E } {
@@ -28,20 +18,6 @@ pub fn makePoisonedNeverTask() -> Task<Int, Never> ! { Throw<[#Boom]> } {
     t
   };
   hof(() => { throw #Boom; 1 }) //~ ERROR E0402
-}
-
-async fn runAsyncWithOpenThrow<..V, ..E>(
-  _w: () -> Unit ! { Throw<[..V]> },
-  f: () -> Int ! { Throw<[..V]>, ..E },
-) -> Int ! { Throw<[..V]>, ..E } {
-  f()
-}
-
-pub fn bypassDetachMultiTail<..E>(f: () -> Int ! { ..E }) -> Unit ! { ..E } {
-  let t = runAsyncWithOpenThrow(() => (), f);
-  detach { //~ ERROR E0421
-    let _ = await t;
-  };
 }
 
 pub fn bypassNoThrowParam<..E>(g: () -> Int ! { ..E }) -> Task<Int, Never> ! { ..E } {

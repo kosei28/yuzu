@@ -10,13 +10,10 @@ fn leakClosure<comptime T: type>(n: Int) -> Int {
   }
 }
 
-async fn bypassDetach<comptime T: type>(n: Int) -> Int {
+async fn bypassAsyncClosure<comptime T: type>(n: Int) -> Int {
   if n == 0 {
-    detach {
-      let _ = await bypassDetach<T>(1); //~ ERROR E0503
-      ()
-    };
-    0
+    let f = async () => await bypassAsyncClosure<T>(1); //~ ERROR E0503
+    await f()
   } else {
     throw #Boom;
     0
@@ -25,6 +22,6 @@ async fn bypassDetach<comptime T: type>(n: Int) -> Int {
 
 pub async fn main() -> Int ! { Throw<[#Boom]> } {
   let a = leakClosure<Int>(0);
-  let b = await bypassDetach<Int>(0);
+  let b = await bypassAsyncClosure<Int>(0);
   a + b
 }

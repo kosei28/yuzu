@@ -122,6 +122,7 @@ pub enum ResolvedBinOp {
     IntAdd,
     IntSub,
     IntMul,
+    IntDiv,
     FloatAdd,
     FloatSub,
     FloatMul,
@@ -282,9 +283,6 @@ pub enum TirStmt {
     },
     While {
         cond: TirExpr,
-        body: TirExpr,
-    },
-    Detach {
         body: TirExpr,
     },
     Return(Option<TirExpr>),

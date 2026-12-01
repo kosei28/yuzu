@@ -1434,6 +1434,13 @@ impl Emitter<'_> {
                 let l = lr.next().unwrap_or(JsExpr::Undefined);
                 let r = lr.next().unwrap_or(JsExpr::Undefined);
                 match op {
+                    ResolvedBinOp::IntDiv => {
+                        self.runtime_imports.insert("$yuzuIntDiv".to_owned());
+                        JsExpr::Call {
+                            callee: Box::new(JsExpr::Ident("$yuzuIntDiv".to_owned())),
+                            args: vec![l, r],
+                        }
+                    }
                     ResolvedBinOp::ArrayConcat => {
                         JsExpr::Array(vec![JsArrayElem::Spread(l), JsArrayElem::Spread(r)])
                     }
@@ -1475,7 +1482,8 @@ impl Emitter<'_> {
                             ResolvedBinOp::GtEq => ">=",
                             ResolvedBinOp::BoolAnd => "&&",
                             ResolvedBinOp::BoolOr => "||",
-                            ResolvedBinOp::ArrayConcat
+                            ResolvedBinOp::IntDiv
+                            | ResolvedBinOp::ArrayConcat
                             | ResolvedBinOp::StructEq
                             | ResolvedBinOp::StructNeq => "===",
                         };
@@ -1680,26 +1688,6 @@ impl Emitter<'_> {
                     });
                 }
             }
-            TirStmt::Detach { body } => {
-                let prev_loops = std::mem::take(&mut self.loop_stack);
-                let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
-                let mut detach_stmts = Vec::new();
-                self.lower_expr_into(body, &EmitTarget::Discard, &mut detach_stmts);
-                self.loop_stack = prev_loops;
-                self.in_while_cond = prev_in_cond;
-                let iife = JsExpr::Call {
-                    callee: Box::new(JsExpr::Arrow {
-                        is_async: true,
-                        params: Vec::new(),
-                        body: detach_stmts,
-                    }),
-                    args: Vec::new(),
-                };
-                out.push(JsStmt::Expr(JsExpr::Unary {
-                    op: "void ",
-                    expr: Box::new(iife),
-                }));
-            }
             TirStmt::Return(expr) => {
                 if let Some(e) = expr {
                     self.lower_expr_into(e, &EmitTarget::Return, out);
@@ -1891,6 +1879,6 @@ fn stmt_contains_outer_break(stmt: &TirStmt) -> bool {
         | TirStmt::Expr(value)
         | TirStmt::Throw(value) => expr_contains_outer_break(value),
         TirStmt::Return(e) => e.as_ref().is_some_and(expr_contains_outer_break),
-        TirStmt::Detach { .. } | TirStmt::Continue => false,
+        TirStmt::Continue => false,
     }
 }
