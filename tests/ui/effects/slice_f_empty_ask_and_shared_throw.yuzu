@@ -31,6 +31,15 @@ fn forgeEmptyAsk<..E>() -> {} ! { ..E } {
   perform Ask() //~ ERROR E0401
 }
 
+// Round 2 Finding #1: empty Ask<{}> must not be dropped when exp has Throw + EffectTail::Infer
+fn idThrowPoly<..E>(f: () -> {} ! { Throw<[#A]>, ..E }) -> {} ! { Throw<[#A]>, ..E } {
+  f()
+}
+
+fn dropEmptyAskViaThrowPoly() -> {} ! { Throw<[#A]> } {
+  idThrowPoly(declaresEmptyAsk) //~ ERROR E0401
+}
+
 // Bug #3: shared [..E] + ! { ..E } preserves Throw into Task<Int, [#Boom]>
 fn shareParam<..E>(
   _f: () -> Int ! { ..E },

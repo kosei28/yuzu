@@ -52,3 +52,16 @@ fn triggerStaleAskTail(
 ) -> Int {
   staleAskTail(bad) //~ ERROR E0300
 }
+
+// Round 2 Finding #2: stale exp.tail must not overwrite EffVarId linked during Ask overlap unification
+fn staleEffTail<..E>(
+  f: () -> Int ! { Ask<{ takeCb: (() -> Int ! { ..E }) -> Int }>, ..E },
+) -> Int ! { Ask<{ takeCb: (() -> Int ! { ..E }) -> Int }>, ..E } {
+  f()
+}
+
+fn triggerStaleEffTail(
+  act: () -> Int ! { Ask<{ takeCb: (() -> Int ! { Throw<[#Boom]> }) -> Int }> },
+) -> Int ! { Ask<{ takeCb: (() -> Int ! { Throw<[#Boom]> }) -> Int }> } {
+  staleEffTail(act) //~ ERROR E0402
+}

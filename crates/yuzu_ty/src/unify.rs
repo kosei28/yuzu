@@ -1875,6 +1875,7 @@ impl UnifyTable {
             && exp.ask.is_none()
             && exp.throw.is_none()
             && !self.is_eff_var_no_throw(ev)
+            && (act.tail != EffectTail::Infer(ev) || (act.ask.is_none() && act.throw.is_none()))
         {
             if act.tail != EffectTail::Infer(ev) {
                 if self.occurs_eff_in_row(tys, ev, &act) {
@@ -1912,6 +1913,7 @@ impl UnifyTable {
             return;
         }
 
+        let mut extra_ask_present = false;
         let mut extra_ask_fields: FxIndexMap<Symbol, TyId> = fx_index_map();
         let mut extra_ask_tail: RowTail = RowTail::Closed;
         let mut extra_throw_cases: FxIndexMap<Symbol, Option<TyId>> = fx_index_map();
@@ -2104,6 +2106,7 @@ impl UnifyTable {
             (None, Some(ar)) => {
                 let ar_flat = self.normalize_record_row(ar);
                 if matches!(exp.tail, EffectTail::Infer(_)) {
+                    extra_ask_present = true;
                     for (&k, &v) in &ar_flat.fields {
                         extra_ask_fields.insert(k, v);
                     }
@@ -2392,10 +2395,34 @@ impl UnifyTable {
         }
 
         // Effect tail compatibility
-        let extra_ask = (!extra_ask_fields.is_empty() || extra_ask_tail != RowTail::Closed)
+        let extra_ask = (extra_ask_present
+            || !extra_ask_fields.is_empty()
+            || extra_ask_tail != RowTail::Closed)
             .then(|| RecordRow::open(extra_ask_fields, extra_ask_tail));
         let extra_throw = (!extra_throw_cases.is_empty() || extra_throw_tail != RowTail::Closed)
             .then(|| VariantRow::open(extra_throw_cases, extra_throw_tail));
+
+        // Re-check tails in case Ask/Throw overlap unification linked `exp.tail` or `act.tail`.
+        let exp_tail_now = self.normalize_effect_row(&EffectRow::new(None, None, exp.tail));
+        let act_tail_now = self.normalize_effect_row(&EffectRow::new(None, None, act.tail));
+        let exp_tail_changed = exp_tail_now.tail != exp.tail
+            || exp_tail_now.ask.is_some()
+            || exp_tail_now.throw.is_some();
+        let act_tail_changed = act_tail_now.tail != act.tail
+            || act_tail_now.ask.is_some()
+            || act_tail_now.throw.is_some();
+        if exp_tail_changed || act_tail_changed {
+            self.unify_effect_rows(
+                tys,
+                ctx,
+                &EffectRow::new(exp.ask, exp.throw, exp.tail),
+                &EffectRow::new(extra_ask, extra_throw, act.tail),
+                span,
+                diagnostics,
+            );
+            return;
+        }
+
         match (exp.tail, act.tail) {
             (EffectTail::Infer(ev), other) => {
                 if self.is_eff_var_no_throw(ev) {
@@ -3344,6 +3371,35 @@ mod tests {
             u.canonical_ty(&tys, fn_pure, 32),
             u.canonical_ty(&tys, fn_pinned, 32),
             "CanonTy::Fn must distinguish Pure ABI from pinned WithCtx ABI"
+        );
+
+        // Round 2 Finding #3: fast-path must not drop act's effects when exp = ..?ev and act = { Throw<[#Dup]>, ..?ev }
+        let ev_same = u.fresh_eff_var();
+        let exp_same = EffectRow::new(None, None, EffectTail::Infer(ev_same));
+        let mut boom_cases = fx_index_map();
+        boom_cases.insert(dup_sym, None);
+        let act_same = EffectRow::new(
+            None,
+            Some(VariantRow::closed(boom_cases)),
+            EffectTail::Infer(ev_same),
+        );
+        let mut diags2 = Vec::new();
+        u.unify_effect_rows(
+            &mut tys,
+            ctx,
+            &exp_same,
+            &act_same,
+            dummy_span(),
+            &mut diags2,
+        );
+        assert!(diags2.is_empty(), "unexpected diagnostics: {diags2:?}");
+        let norm_same = u.normalize_effect_row(&exp_same);
+        assert!(
+            norm_same
+                .throw
+                .as_ref()
+                .is_some_and(|v| v.cases.contains_key(&dup_sym)),
+            "expected #Dup to be preserved when unifying `..?ev` with `Throw<[#Dup]>, ..?ev`"
         );
     }
 }
