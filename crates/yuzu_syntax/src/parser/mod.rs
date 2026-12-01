@@ -597,13 +597,9 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
     let order = input |> withId();
     let { db, metrics } = perform Ask();
     await db.saveOrder(order.id, Email::toStr(order.email), order.note);
-    detach {
-      try {
-        await metrics.increment("order.created");
-      } catch _ {
-        _ => (),
-      }
-    };
+    (async () => {
+      await metrics.increment("order.created");
+    })();
     Http::json(201, { orderId: order.id })
   } catch err {
     #InvalidJson | #TypeMismatch(_) | #ExpectedString => Http::json(400, { error: "malformed_json" }),

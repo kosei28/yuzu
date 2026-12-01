@@ -681,12 +681,6 @@ impl LowerCtx<'_> {
                     .unwrap_or_else(|| self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range)));
                 Stmt::While { cond, body }
             }
-            SyntaxKind::DETACH_STMT => {
-                let body = ast::first_child(node, SyntaxKind::BLOCK)
-                    .map(|b| self.lower_block(&b))
-                    .unwrap_or_else(|| self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range)));
-                Stmt::Detach { body }
-            }
             SyntaxKind::RETURN_STMT => {
                 let expr = ast::child_nodes(node)
                     .find(|n| is_expr_node(n.kind()))
@@ -1296,7 +1290,6 @@ fn is_stmt_node(kind: SyntaxKind) -> bool {
             | SyntaxKind::ASSIGN_STMT
             | SyntaxKind::FOR_STMT
             | SyntaxKind::WHILE_STMT
-            | SyntaxKind::DETACH_STMT
             | SyntaxKind::RETURN_STMT
             | SyntaxKind::THROW_STMT
             | SyntaxKind::BREAK_STMT

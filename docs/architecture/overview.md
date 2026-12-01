@@ -42,7 +42,7 @@ flowchart TD
     TypeCheck --> TIR["Typed & Specialized IR (TIR)"]
 
     TIR --> Analysis["7. 静的検証パス (yuzu_analysis)"]
-    Analysis -->|"網羅性 / Task Must-Use / detach / await"| VerifiedTIR["Verified TIR + Pattern Decision Trees"]
+    Analysis -->|"網羅性 / 決定木構築"| VerifiedTIR["Verified TIR + Pattern Decision Trees"]
 
     VerifiedTIR --> JsLower["8. JS ローワリング & 衛生化 (yuzu_js)"]
     JsLower --> JsAST["JS IR (ESM AST)"]
@@ -67,13 +67,13 @@ flowchart TD
 | :--- | :--- | :--- | :--- | :--- |
 | **1. CST / AST** | `yuzu_syntax` | `rowan::GreenNode` / `SyntaxNode` + Typed AST ラッパ | トークン列からの構文構造復元、エラー回復、コメント・空白の完全保持 | 任意入力に対してパニックせず、`tree.text() == source` が常に成立 |
 | **2. HIR** | `yuzu_hir` | `Arena<Expr>`, `Arena<Pat>`, `Arena<TypeExpr>`, `SourceMap` | `\|>` 脱糖、レコード省略記法、暗黙 `-> Unit`、`use` ツリー平坦化、識別子の `Res` 解決 | 構文糖衣・空白・コメントが消去され、すべての識別子が定義元 `DefId`/`LocalId` に紐づく |
-| **3. TIR** | `yuzu_ty` | `TirModule`, `TirBody`, `Ty`, `EffectRow`, `SpecializedFn` | 行多相単一化、`comptime` 評価・特殊化、演算子多重定義解決、不透明型境界検査、エフェクト ABI 適合 | 未解決型変数 `?T` が存在しない。全 `comptime` が展開済み。網羅性・`Task` Must-Use・`detach` が検証済み |
+| **3. TIR** | `yuzu_ty` | `TirModule`, `TirBody`, `Ty`, `EffectRow`, `SpecializedFn` | 行多相単一化、`comptime` 評価・特殊化、演算子多重定義解決、不透明型境界検査、エフェクト ABI 適合 | 未解決型変数 `?T` が存在しない。全 `comptime` が展開済み。網羅性・エフェクト・`await` が検証済み |
 | **4. JS IR** | `yuzu_js` | `JsModule`, `JsStmt`, `JsExpr`, `JsIdent` | 型・不透明型の完全消去、パターン決定木変換、式指向ブロックの文展開、`Ask`/`Throw`/`extern` 変換、JS 予約語エスケープ | 構文的に妥当な ES Module であり、JS 予約語衝突や括弧優先順位ミスが構造上起きない |
 
 ### なぜ LLVM/rustc のような SSA ベースの MIR を置かないのか？
 
 - Yuzu のターゲットは機械語ではなく高水準な **ES Modules（JavaScript）** であり、メモリレイアウト計算・レジスタ割当・借用検査（ライフタイム解析）を持たない。
-- 制御フロー解析が必要なのは **「`Task<T, E>` の Must-Use 解析」** と **「到達不能コード警告」** に限られるため、TIR から読み取り専用の軽量 CFG（`yuzu_analysis::cfg`）をオンデマンド構築するだけで十分である。
+- 静的解析は Maranget パターン網羅性検査と決定木構築（`yuzu_analysis`）に集中しており、TIR を直接走査するだけで十分に簡潔かつ保守しやすく実装できる。
 - 不要な IR 層（SSA 構築・最適化パス・再構造化デコンパイラ）を省くことで、生成 JS の人間可読性を高めつつコンパイラのコード量と保守コストを大幅に抑える。
 
 ---

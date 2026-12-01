@@ -7,7 +7,7 @@
 ## 1. テスト設計の基本方針
 
 1. **「仕様の各項目 = テスト群」のトレーサビリティ**: [`language-spec.md`](../spec/language-spec.md) のすべての規則・エッジケースに対し、対応する自動テストが存在する状態を維持する。
-2. **健全性（Soundness）の負のテストを同等に重視**: 「正しいプログラムが通る」だけでなく、「不正なプログラム（不透明型漏れ、Lacks 違反、未捕捉 `Throw`、未消費 `Task`、`detach` 内エラー、循環参照）が**確実に適切なエラーコードで拒否される**」ことを網羅検証する。
+2. **健全性（Soundness）の負のテストを同等に重視**: 「正しいプログラムが通る」だけでなく、「不正なプログラム（不透明型漏れ、Lacks 違反、未捕捉 `Throw`、非網羅 `match`、循環参照）が**確実に適切なエラーコードで拒否される**」ことを網羅検証する。
 3. **リファクタリング耐性**: 内部データ構造の細部に過剰結合したテストを避け、各クレートの公開契約（CST、診断、TIR 性質、出力 `.mjs`、Node.js 実行結果）に対してテストを書く。
 4. **高速・決定的・I/O 最小**: 下位レイヤー（Unit / Snapshot / Property）はインメモリ実行とし、手元で数秒以内に回せるフィードバックループを保つ。
 
@@ -40,7 +40,7 @@ flowchart TD
   - 再帰型エイリアスの収縮性検査（`Json::Value` 許可、`type A = B; type B = A;` 拒否）
   - 不透明型の定義モジュール内外での透過/不透明切替
 - **`yuzu_comptime`**: 燃料切れ停止、再帰深度制限、`BigInt` 演算、Tie-the-knot 再帰特殊化。
-- **`yuzu_analysis`**: Maranget 行列（OR パターン、ガード非絞り込み、開いたバリアントの Row Narrowing）、`Task` Must-Use の分岐合流・`let mut` 再代入・ネスト構造体。
+- **`yuzu_analysis`**: Maranget 行列（OR パターン、ガード非絞り込み、開いたバリアントの Row Narrowing、再帰バリアント・タプル inhabitedness）。
 - **`yuzu_js`**: JS 予約語（`class`, `default`, `switch`, `eval`）の無衝突リネーム、ローカルシャドーイング連番化、VLQ Source Map エンコード。
 
 ### Layer 2: フェーズ別 Snapshot テスト（`insta`）
@@ -53,18 +53,13 @@ flowchart TD
 `crates/yuzu_test_harness` が `tests/ui/**/*.yuzu` を自動検出し、ファイル内ディレクティブで期待動作を検証する。
 
 ```rust
-// tests/ui/async_must_use/unawaited_branch.yuzu
+// tests/ui/rows/non_exhaustive_match.yuzu
 // mode: check-fail
-// expect-error: E0430
+// expect-error: E0410
 
-async fn work() -> Int { 1 }
-
-pub async fn bad(flag: Bool) -> Int {
-  let t = work(); //~ ERROR E0430: `Task<Int, Never>` はすべての正常終了経路で消費される必要があります
-  if flag {
-    await t
-  } else {
-    0
+pub fn bad(x: [#A | #B]) -> Int {
+  match x { //~ ERROR E0410: non-exhaustive match expression
+    #A => 1,
   }
 }
 ```
@@ -110,12 +105,12 @@ pub async fn bad(flag: Bool) -> Int {
 | §3.2 レコード行多相 | 閉/開レコード、スプレッド上書き・拡張、Lacks 制約 | `tests/ui/rows/`, `proptest` |
 | §3.3 多相バリアント | `#Tag` 推論、`Option`/`Result`、`match` Row Narrowing | `tests/ui/rows/`, `tests/e2e/cases/variants/` |
 | §3.4 不透明型 | モジュール内透過性、モジュール外不透明性、ゼロコスト消去 | `tests/ui/opaque/`, `tests/projects/opaque_boundary/` |
-| §4 式・演算子・制御構文 | 優先順位・非結合、`Int::div`/`Int::rem`、`|>` 呼び出し形必須、`++`、`==`、網羅性検査、ガード、クロージャ | `tests/ui/types/`, `tests/e2e/cases/control_flow/` |
-| §5.1 透過エフェクト | `Ask` 自動合流、`provide` 部分消去、`Throw` 部分捕捉、`..E` 高階伝播 | `tests/ui/effects/`, `tests/e2e/cases/effects/` |
-| §5.2 非同期・`Task`・`detach` | `async`/`await`、並行 `Task`、Must-Use 全禁止パターン、`detach` 純粋エラー | `tests/ui/async_must_use/`, `tests/e2e/cases/async/` |
+| §4 式・演算子・制御構文 | 優先順位・非結合、`Int` 除算 `/`・`Int::div`/`Int::rem`、`|>` 呼び出し形必須、`++`、`==`、網羅性検査、ガード、クロージャ | `tests/ui/types/`, `tests/e2e/cases/control_flow/` |
+| §5.1 透過エフェクト | `Ask` 自動合流、`provide` 部分消去、`Throw` 部分捕捉、`..E` 高階伝播、`main` 未処理 `Throw` 許容 | `tests/ui/effects/`, `tests/e2e/cases/effects/` |
+| §5.2 非同期・`Task` | `async`/`await`、並行 `Task`、バックグラウンド起動 | `tests/ui/async/`, `tests/e2e/cases/async/` |
 | §6 モジュール・名前解決 | インライン `mod` レキシカルスコープ、`pub`/`pub use`、`from` 指定子、`srcDir`、循環禁止 | `tests/ui/resolve/`, `tests/projects/cycle_error/` |
 | §7 `comptime` | `comptime fn`、`Compile::error`、ステップ上限、`std:type` 特殊化、再帰型 | `tests/ui/comptime/`, `tests/e2e/cases/comptime/` |
-| §8 FFI・`std:json` | `extern` 例外ラップ、`Json::decode`/`encode`、不透明型委譲、`Option<Option<T>>`/`Option<Json::Value>` 禁止 | `tests/ui/ffi/`, `tests/e2e/cases/json/` |
+| §8 FFI・`std:json` | `extern` 例外ラップ、`Json::decode`/`encode`、不透明型委譲、構造型展開 | `tests/ui/ffi/`, `tests/e2e/cases/json/` |
 | §9 JS 生成・§10 サンプル | ESM 出力形式、予約語衛生化、`order_api` 完全動作 | `tests/projects/order_api/`, `tests/e2e/` |
 
 ---

@@ -1,0 +1,5 @@
+// mode: check-fail
+
+pub comptime fn main() -> Int {
+  throw #ComptimeFail; //~ ERROR E0402
+}

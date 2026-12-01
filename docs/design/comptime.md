@@ -152,6 +152,6 @@ sequenceDiagram
 2. `comptime if Type::isRecord(CreateOrderInput)` が選択され、`Type::fields` で 3 フィールドをアンロール：
    - `email`: `Type::isOpaque(Email::T) == true` → `Type::hasDecl(Email::T, "parseJson") == true` → `Email::parseJson(fieldVal)` へ展開（`Throw` に `#InvalidEmail(String) | #ExpectedString` が合流）。
    - `payment`: `Type::isOpaque(Payment::T) == true` → `Type::hasDecl(Payment::T, "parseJson") == true` → `Payment::parseJson(fieldVal)` へ展開（`Throw` に `#InvalidPayment` が合流）。
-   - `note`: `Type::isOption(Option<String>) == true` → まず内部型が `Option<_>` や `Json::Value` のような `null` 衝突型でないことを検証し（該当すれば `Compile::error` で即エラー）、問題なければ `#Null => #None`、その他は `String` としてデコード（`#Some(s)`）。
+   - `note`: `Type::isOption(Option<String>) == true` → `#Null => #None`、その他は `String` としてデコード（`#Some(s)`）へ展開（`Option<Option<T>>`・`Option<Json::Value>` や非有限 `Float` も型安全性を損なわないためコンパイルエラーとしない）。
 3. `Email::T` に `parseJson` が未定義だった場合は、`comptime` 内の `Compile::error("Opaque type Email::T does not define pub fn parseJson")` が発火し、仕様 §9 の「未定義時はコンパイルエラー」を宣言的に満たす！
 4. 最終的に `create_order.mjs` 内へ、`CreateOrderInput` 専用の高速・人間可読なデコード関数が 1 つ生成される。

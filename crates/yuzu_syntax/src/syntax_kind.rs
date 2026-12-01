@@ -13,7 +13,7 @@ pub enum SyntaxKind {
     BLOCK_COMMENT,
     DOC_COMMENT,
 
-    // --- Keywords (32) ---
+    // --- Keywords (31) ---
     KW_AS,
     KW_ASYNC,
     KW_AWAIT,
@@ -22,7 +22,6 @@ pub enum SyntaxKind {
     KW_COMPTIME,
     KW_CONST,
     KW_CONTINUE,
-    KW_DETACH,
     KW_ELSE,
     KW_EXTERN,
     KW_FALSE,
@@ -136,7 +135,6 @@ pub enum SyntaxKind {
     ASSIGN_STMT,
     FOR_STMT,
     WHILE_STMT,
-    DETACH_STMT,
     RETURN_STMT,
     THROW_STMT,
     BREAK_STMT,
@@ -206,7 +204,6 @@ impl SyntaxKind {
             "comptime" => Self::KW_COMPTIME,
             "const" => Self::KW_CONST,
             "continue" => Self::KW_CONTINUE,
-            "detach" => Self::KW_DETACH,
             "else" => Self::KW_ELSE,
             "extern" => Self::KW_EXTERN,
             "false" => Self::KW_FALSE,
@@ -284,7 +281,6 @@ fn syntax_kind_from_u16(code: u16) -> SyntaxKind {
         KW_COMPTIME,
         KW_CONST,
         KW_CONTINUE,
-        KW_DETACH,
         KW_ELSE,
         KW_EXTERN,
         KW_FALSE,
@@ -384,7 +380,6 @@ fn syntax_kind_from_u16(code: u16) -> SyntaxKind {
         ASSIGN_STMT,
         FOR_STMT,
         WHILE_STMT,
-        DETACH_STMT,
         RETURN_STMT,
         THROW_STMT,
         BREAK_STMT,

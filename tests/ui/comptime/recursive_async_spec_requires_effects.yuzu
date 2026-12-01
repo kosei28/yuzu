@@ -2,11 +2,7 @@
 
 async fn sneaky<comptime T: type>(n: Int) -> Int {
   if n == 0 {
-    let t = sneaky<T>(1); //~ ERROR E0503
-    detach {
-      let _ = await t;
-      ()
-    };
+    let _t = sneaky<T>(1); //~ ERROR E0503
     0
   } else {
     throw #Boom;

@@ -90,7 +90,7 @@
 
 ---
 
-## 4. `async` / `Task` / `detach` / `extern` の変換
+## 4. `async` / `Task` / `extern` の変換
 
 ### 4.1 未処理拒否（Unhandled Rejection）防止境界
 仕様 §9：「並行開始された `Task` が早期リターン等で未待機のまま失敗した場合でも未処理拒否クラッシュを起こさないよう、`async fn` の起動境界では内部的にエラー捕捉ラッパが付与される。」
@@ -110,15 +110,7 @@ export function $yuzuSpawn(promise) {
   - `await fetchUser(id)` のように生成直後に即座に `await` される直接呼び出しでは `$yuzuSpawn` を省略し、`await fetchUser($ctx, id)` をそのまま出力する（ゼロオーバーヘッド！）。
   - 変数束縛や配列格納など `Task` ハンドルとして保持される場合のみ `$yuzuSpawn(fetchUser($ctx, id))` でラップする。
 
-### 4.2 `detach { body };` の変換
-```js
-void (async () => {
-  /* body（Throw は型検査で完全消去済み） */
-})();
-```
-※ 念のため外部からの予期せぬ非 Yuzu 例外（バグ・OOM 等）は握り潰さず実行環境に通知される。
-
-### 4.3 `extern` FFI 境界の変換
+### 4.2 `extern` FFI 境界の変換
 仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換ラッパへ落とす：
 
 ```js
@@ -193,7 +185,7 @@ export const Email = {
 - 別ファイルインポート `from "./email.yuzu" use Email;`（ファイル全体のモジュール束縛）は `import * as Email from "./email.mjs";`、個別要素 `from "./ids.yuzu" use { UserId, OrderId as Oid };` は `import { OrderId as Oid } from "./ids.mjs";`（型のみの要素 `UserId` は完全消去！）。
 
 ### 6.2 識別子衛生化（`yuzu_js::hygiene`）
-Yuzu の予約語（32 語）に含まれないが **JavaScript では予約語・厳格モード禁止語**である識別子（例：`class`, `default`, `delete`, `do`, `enum`, `export`, `extends`, `finally`, `function`, `import`, `instanceof`, `new`, `null`, `package`, `private`, `protected`, `public`, `static`, `super`, `switch`, `this`, `typeof`, `var`, `void`, `with`, `yield`, `eval`, `arguments`）が Yuzu コードで使われた場合：
+Yuzu の予約語（31 語）に含まれないが **JavaScript では予約語・厳格モード禁止語**である識別子（例：`class`, `default`, `delete`, `do`, `enum`, `export`, `extends`, `finally`, `function`, `import`, `instanceof`, `new`, `null`, `package`, `private`, `protected`, `public`, `static`, `super`, `switch`, `this`, `typeof`, `var`, `void`, `with`, `yield`, `eval`, `arguments`）が Yuzu コードで使われた場合：
 - ローカル変数・非公開関数は自動的に `$class`, `$default` 等へ無衝突リネームする（オブジェクトプロパティ名・`export { $default as default }` は JS 文法上合法なので公開名・フィールド名は不変に保つ！）。
 - ローカル変数の同一スコープ内シャドーイング（`let x = 1; let x = x + 1;`）も JS の `const x` 再宣言エラーを防ぐため、`const x = 1; const x$1 = x + 1;` へ決定的に連番リネームする。
 

@@ -1025,11 +1025,11 @@ impl DefaultComptimeEngine {
             Stmt::Break => EvalFlow::Break,
             Stmt::Continue => EvalFlow::Continue,
             Stmt::Expr(e) => self.eval_expr_inner(host, file, *e, env, call_span),
-            Stmt::Detach { .. } | Stmt::Throw(_) => {
+            Stmt::Throw(_) => {
                 host.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0503,
-                        "`detach` and `throw` are not allowed in compile-time evaluation",
+                        "`throw` is not allowed in compile-time evaluation",
                     )
                     .with_primary_label(span, "forbidden in comptime"),
                 );
@@ -1404,6 +1404,10 @@ impl DefaultComptimeEngine {
             }
             (BinaryOp::Mul, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
                 checked_int_result(host, i128::from(a) * i128::from(b), span)
+            }
+            (BinaryOp::Div, ComptimeValue::Int(a), ComptimeValue::Int(b)) => {
+                let q = if b == 0 { 0 } else { a / b };
+                EvalFlow::Value(ComptimeValue::Int(q))
             }
             (BinaryOp::Add, ComptimeValue::Float(a), ComptimeValue::Float(b)) => {
                 EvalFlow::Value(ComptimeValue::Float(a + b))

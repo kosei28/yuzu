@@ -1,0 +1,17 @@
+// mode: check-pass
+
+async fn work() -> Int ! { Throw<[#Boom]> } {
+  throw #Boom;
+}
+
+pub fn main() -> Int {
+  let detach = 10;
+  work();
+  let _ = work();
+  let _t = work();
+  let x = detach / 0;
+  if x == 0 {
+    throw #TopLevelAllowed;
+  }
+  x
+}

@@ -192,8 +192,7 @@ impl Analyzer<'_> {
             TirStmt::Let { value, .. }
             | TirStmt::Assign { value, .. }
             | TirStmt::Expr(value)
-            | TirStmt::Throw(value)
-            | TirStmt::Detach { body: value } => {
+            | TirStmt::Throw(value) => {
                 self.walk_expr(value);
             }
             TirStmt::For { iter, body, .. } => {

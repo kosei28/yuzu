@@ -1,0 +1,5 @@
+// mode: check-fail
+
+fn main() -> Int {
+  throw #PrivateMainFail; //~ ERROR E0402
+}

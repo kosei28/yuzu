@@ -106,14 +106,12 @@ define_error_codes! {
     E0340 => ("E0340", Type, "Ambiguous operator operand type"),
     E0341 => ("E0341", Type, "Type does not support operator"),
 
-    // E0400-E0499: Effects / Async / Exhaustiveness / Must-Use
+    // E0400-E0499: Effects / Async / Exhaustiveness
     E0401 => ("E0401", Analysis, "Undeclared Ask context requirement"),
     E0402 => ("E0402", Analysis, "Undeclared Throw error variant"),
     E0410 => ("E0410", Analysis, "Non-exhaustive match expression"),
     E0411 => ("E0411", Analysis, "Catch arm handles variant tag never thrown by try body"),
-    E0420 => ("E0420", Analysis, "await used outside async or detach context"),
-    E0421 => ("E0421", Analysis, "Unhandled Throw effect inside detach block"),
-    E0430 => ("E0430", Analysis, "Must-use Task value discarded without consumption"),
+    E0420 => ("E0420", Analysis, "await used outside async context"),
 
     // E0500-E0599: Comptime / Reflection
     E0501 => ("E0501", Comptime, "Comptime evaluation step limit exceeded"),

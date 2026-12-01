@@ -55,13 +55,7 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
 
     await db.saveOrder(order.id, Email::toStr(order.email), Payment::detail(order.payment), order.note);
 
-    detach {
-      try {
-        await metrics.increment("order.created");
-      } catch _ {
-        _ => (),
-      }
-    };
+    metrics.increment("order.created");
 
     Http::json(201, { orderId: order.id })
   } catch err {

@@ -628,8 +628,7 @@ fn collect_def_refs_in_stmt(stmt: &yuzu_ty::TirStmt, out: &mut Vec<DefId>) {
         yuzu_ty::TirStmt::Let { value, .. }
         | yuzu_ty::TirStmt::Assign { value, .. }
         | yuzu_ty::TirStmt::Expr(value)
-        | yuzu_ty::TirStmt::Throw(value)
-        | yuzu_ty::TirStmt::Detach { body: value } => collect_def_refs_in_expr(value, out),
+        | yuzu_ty::TirStmt::Throw(value) => collect_def_refs_in_expr(value, out),
         yuzu_ty::TirStmt::For { iter, body, .. } => {
             collect_def_refs_in_expr(iter, out);
             collect_def_refs_in_expr(body, out);
