@@ -5930,6 +5930,7 @@ impl Checker<'_> {
             Stmt::Const(c) => {
                 let const_span = self.hir.source_map.stmt_span(stmt_id);
                 let exp = self.lower_type_expr(c.ty);
+                let diag_before = self.state.diagnostics.len();
                 let prev_ret = self.current_ret_ty.take();
                 let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
                 let prev_sb = self.structural_body_expr.take();
@@ -5954,18 +5955,9 @@ impl Checker<'_> {
                 if let Some(&lid) = self.rf.stmt_locals.get(&stmt_id) {
                     self.local_tys.insert(lid, exp);
                     if !self.in_comptime_fn_def
-                        && let Some(mut cv) =
-                            self.try_eval_comptime_expr_silent(c.value, const_span)
+                        && self.state.diagnostics.len() == diag_before
+                        && let Some(cv) = self.try_eval_comptime_expr_silent(c.value, const_span)
                     {
-                        let resolved_exp = self.unify.resolve(&self.state.tys, exp);
-                        if let TyKind::Opaque { def_id, .. } = self.state.tys.get(resolved_exp)
-                            && !matches!(&cv, ComptimeValue::Opaque { def_id: d, .. } if d == def_id)
-                        {
-                            cv = ComptimeValue::Opaque {
-                                def_id: *def_id,
-                                inner: Box::new(cv),
-                            };
-                        }
                         self.comptime_env.locals.insert(lid, cv);
                     }
                     TirStmt::Let {
@@ -7038,7 +7030,7 @@ impl Checker<'_> {
             checking_defs: &self.checking_defs,
             diagnostics: &mut scratch_diags,
         };
-        let val = self.comptime.eval_expr(
+        let val = self.comptime.eval_expr_speculative(
             &mut host,
             self.hir.file,
             expr_id,
@@ -8715,7 +8707,10 @@ impl Checker<'_> {
                     };
                 };
                 let forwarded_args = &args[2..];
-                if self.state.comptime_fns.contains(&decl_def_id) {
+                if self.in_comptime_fn_def {
+                    self.ensure_ctfe_deps_checked_for_def(decl_def_id);
+                }
+                if !self.in_comptime_fn_def && self.state.comptime_fns.contains(&decl_def_id) {
                     return self.eval_comptime_fn_call(
                         decl_def_id,
                         expr_id,

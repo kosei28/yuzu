@@ -26,6 +26,7 @@ use yuzu_ty::{
 const MAX_SAFE_INT: i128 = 9_007_199_254_740_991;
 const MAX_COMPTIME_VALUE_NODES: usize = 65_536;
 const MAX_COMPTIME_TOTAL_NODES: usize = 524_288;
+const SPECULATIVE_STEP_CAP: u64 = 10_000;
 
 fn count_value_nodes(val: &ComptimeValue, limit: usize) -> Option<usize> {
     let mut count = 0usize;
@@ -155,6 +156,46 @@ impl ComptimeEngine for DefaultComptimeEngine {
             }
             EvalFlow::Error => None,
         }
+    }
+
+    fn eval_expr_speculative(
+        &mut self,
+        host: &mut ComptimeHost<'_>,
+        file: FileId,
+        expr_id: ExprId,
+        env: &ComptimeEnv,
+        call_span: Span,
+    ) -> Option<ComptimeValue> {
+        let saved_steps = self.budget.remaining_steps;
+        let saved_nodes = self.allocated_nodes;
+        let cap = saved_steps.min(SPECULATIVE_STEP_CAP);
+        self.budget.remaining_steps = cap;
+        let mut scratch_diags = Vec::new();
+        let mut scratch_host = ComptimeHost {
+            hirs: host.hirs,
+            resolved: host.resolved,
+            tys: host.tys,
+            interner: host.interner,
+            transparent_scopes: host.transparent_scopes,
+            shorthand_record_exprs: host.shorthand_record_exprs,
+            checking_defs: host.checking_defs,
+            diagnostics: &mut scratch_diags,
+        };
+        let mut local_env = env.clone();
+        let res =
+            match self.eval_expr_inner(&mut scratch_host, file, expr_id, &mut local_env, call_span)
+            {
+                EvalFlow::Value(v) if scratch_diags.is_empty() => Some(v),
+                _ => None,
+            };
+        if res.is_some() {
+            let used = cap.saturating_sub(self.budget.remaining_steps);
+            self.budget.remaining_steps = saved_steps.saturating_sub(used);
+        } else {
+            self.budget.remaining_steps = saved_steps;
+            self.allocated_nodes = saved_nodes;
+        }
+        res
     }
 
     fn reserve_specialization(

@@ -186,6 +186,19 @@ pub trait ComptimeEngine {
         call_span: Span,
     ) -> Option<ComptimeValue>;
 
+    /// Speculatively evaluate an expression (e.g. local `Stmt::Const`) without emitting diagnostics
+    /// or permanently draining global fuel/node budgets if evaluation fails.
+    fn eval_expr_speculative(
+        &mut self,
+        host: &mut ComptimeHost<'_>,
+        file: FileId,
+        expr_id: ExprId,
+        env: &ComptimeEnv,
+        call_span: Span,
+    ) -> Option<ComptimeValue> {
+        self.eval_expr(host, file, expr_id, env, call_span)
+    }
+
     /// Check specialization cache & reserve a slot (enforcing `max_specializations` -> `E0504`).
     fn reserve_specialization(
         &mut self,

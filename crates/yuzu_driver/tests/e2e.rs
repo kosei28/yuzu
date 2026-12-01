@@ -4189,6 +4189,40 @@ fn rtStrLt(a: String, b: String) -> Bool {
   a < b
 }
 
+// Round 1 Finding #1: transparent local `const` of opaque type inside defining module
+pub mod LocalConstOpaque {
+  pub opaque type Secret = Int;
+
+  pub fn testTransparentConst() -> Int {
+    const S: Secret = 42;
+    const N: Int = S;
+    comptime if S == 42 { N + 1 } else { 0 }
+  }
+}
+
+// Round 1 Finding #2: dead-branch infinite-loop local `const` must not starve comptime fuel
+fn spinForever() -> Int {
+  let mut k = 0;
+  while true {
+    k = k + 1;
+  }
+  k
+}
+
+// Round 1 Finding #3: forward-declared normal `fn` with 1-field `{ x }` shorthand + block-local `Type::callDecl`
+fn inspectForward<comptime T: type>() -> Int {
+  comptime if Type::callDecl(T, "makeRec") == { x: 1 }
+    && {
+      let y = 1 + 1;
+      Type::callDecl(T, "add1", y) == 3
+    }
+  {
+    777
+  } else {
+    0
+  }
+}
+
 pub fn main() -> {
   inferredOpaque: Bool,
   inferredEncoded: String,
@@ -4200,6 +4234,9 @@ pub fn main() -> {
   rtUtf16Lt: Bool,
   localConstBranch: Int,
   localConstCtfe: Int,
+  opaqueLocalConst: Int,
+  afterDeadSpin: Int,
+  forwardCallDecl: Int,
   arrLen: Int,
   arrSum: Int,
   dictHit: Int,
@@ -4212,6 +4249,15 @@ pub fn main() -> {
   const SCALED: Int = BASE + 3;
   let localConstBranch = comptime if SCALED == 8 { 80 } else { 0 };
   let localConstCtfe = doubleCt(SCALED);
+
+  // Round 1 Finding #1 & #2 & #3
+  let opaqueLocalConst = LocalConstOpaque::testTransparentConst();
+  if false {
+    const DEAD: Int = spinForever();
+    let _ = DEAD;
+  }
+  let afterDeadSpin = comptime if 1 + 1 == 2 { 99 } else { 0 };
+  let forwardCallDecl = inspectForward<ForwardMeta::T>();
 
   // Bug #9: O(N) Array & Dict JSON decode/encode (N = 2000)
   let mut i = 0;
@@ -4258,9 +4304,25 @@ pub fn main() -> {
     rtUtf16Lt: rtStrLt("😀", "Ａ"),
     localConstBranch,
     localConstCtfe,
+    opaqueLocalConst,
+    afterDeadSpin,
+    forwardCallDecl,
     arrLen: Array::len(decodedArr2),
     arrSum,
     dictHit,
+  }
+}
+
+pub mod ForwardMeta {
+  pub opaque type T = String;
+
+  pub fn makeRec() -> { x: Int } {
+    let x = 1;
+    { x }
+  }
+
+  pub comptime fn add1(n: Int) -> Int {
+    n + 1
   }
 }
 "#;
@@ -4275,6 +4337,9 @@ pub fn main() -> {
     assert_eq!(res["rtUtf16Lt"], true);
     assert_eq!(res["localConstBranch"], 80);
     assert_eq!(res["localConstCtfe"], 16);
+    assert_eq!(res["opaqueLocalConst"], 43);
+    assert_eq!(res["afterDeadSpin"], 99);
+    assert_eq!(res["forwardCallDecl"], 777);
     assert_eq!(res["arrLen"], 2000);
     assert_eq!(res["arrSum"], 1_999_000);
     assert_eq!(res["dictHit"], 1999);

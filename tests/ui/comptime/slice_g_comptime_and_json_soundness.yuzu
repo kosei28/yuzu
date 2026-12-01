@@ -52,3 +52,9 @@ mod InlineComptimeMatch {
     }
   }
 }
+
+// Round 1 Finding #2: ill-typed local `const` must not poison `comptime_env.locals` with cascading E0503
+fn badLocalConstNoCascade() -> Int {
+  const BAD: Int = "not_int"; //~ ERROR E0300
+  BAD + 1
+}
