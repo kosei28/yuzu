@@ -222,8 +222,9 @@ Yuzu はユーザー定義型クラスを持たない一方、標準演算子（
 
 | 制約種別 | 対象演算子 | 許可される型 |
 | :--- | :--- | :--- |
-| `Numeric` | `+`, `-`（二項） | `Int`, `Float`, `BigInt` |
-| `SignedNum` | `-`（単項）, `*` | `Int`, `Float`（※`BigInt` 対応有無は仕様準拠で切替容易） |
+| `Numeric` | `+`, `-`（二項）, `*` | `Int`, `Float`, `BigInt` |
+| `Div` | `/` | `Int`（0 方向切り捨て・除数 0 時は `0`）, `Float` |
+| `SignedNum` | `-`（単項） | `Int`, `Float`, `BigInt` |
 | `Ordered` | `<`, `<=`, `>`, `>=` | `Int`, `Float`, `BigInt`, `String` |
 | `Concat` | `++` | `String`, `Array<T>` |
 | `Eq` | `==`, `!=` | `Unit`, `Bool`, `Int`, `Float`, `BigInt`, `String`, タプル/配列/レコード/バリアント/Dict（構成要素が再帰的に `Eq`）。`Fn`, `Task`, 外部 `Opaque`, `Extern` は不可 |

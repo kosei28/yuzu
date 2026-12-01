@@ -1,0 +1,21 @@
+// mode: check-fail
+
+mod Inner {
+  pub fn main() -> Int {
+    throw #InnerMain; //~ ERROR E0402
+  }
+}
+
+pub fn main() -> Int ! { Throw<[#Bad(String)]> } {
+  let { missing } = perform Ask(); //~ ERROR E0401
+  let f: () -> Int = () => { //~ ERROR E0402
+    throw #ClosureFail;
+  };
+  let g = () -> Int ! { Throw<[#Allowed]> } => {
+    throw #OtherFail; //~ ERROR E0402
+  };
+  if missing > 0 {
+    throw #Bad; //~ ERROR E0312
+  }
+  f() + g()
+}

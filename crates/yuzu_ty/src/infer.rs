@@ -2226,6 +2226,7 @@ impl Checker<'_> {
         let def_info = &self.resolved.defs[def_id.0 as usize];
         let is_entrypoint_main = matches!(def_info.owner, ScopeOwner::File(_))
             && def_info.visibility == Visibility::Public
+            && matches!(f.kind, FnKind::Normal | FnKind::Async)
             && fn_name == "main";
         self.verify_fn_effects(
             &fn_ambient,

@@ -185,7 +185,7 @@ export const Email = {
 - 別ファイルインポート `from "./email.yuzu" use Email;`（ファイル全体のモジュール束縛）は `import * as Email from "./email.mjs";`、個別要素 `from "./ids.yuzu" use { UserId, OrderId as Oid };` は `import { OrderId as Oid } from "./ids.mjs";`（型のみの要素 `UserId` は完全消去！）。
 
 ### 6.2 識別子衛生化（`yuzu_js::hygiene`）
-Yuzu の予約語（32 語）に含まれないが **JavaScript では予約語・厳格モード禁止語**である識別子（例：`class`, `default`, `delete`, `do`, `enum`, `export`, `extends`, `finally`, `function`, `import`, `instanceof`, `new`, `null`, `package`, `private`, `protected`, `public`, `static`, `super`, `switch`, `this`, `typeof`, `var`, `void`, `with`, `yield`, `eval`, `arguments`）が Yuzu コードで使われた場合：
+Yuzu の予約語（31 語）に含まれないが **JavaScript では予約語・厳格モード禁止語**である識別子（例：`class`, `default`, `delete`, `do`, `enum`, `export`, `extends`, `finally`, `function`, `import`, `instanceof`, `new`, `null`, `package`, `private`, `protected`, `public`, `static`, `super`, `switch`, `this`, `typeof`, `var`, `void`, `with`, `yield`, `eval`, `arguments`）が Yuzu コードで使われた場合：
 - ローカル変数・非公開関数は自動的に `$class`, `$default` 等へ無衝突リネームする（オブジェクトプロパティ名・`export { $default as default }` は JS 文法上合法なので公開名・フィールド名は不変に保つ！）。
 - ローカル変数の同一スコープ内シャドーイング（`let x = 1; let x = x + 1;`）も JS の `const x` 再宣言エラーを防ぐため、`const x = 1; const x$1 = x + 1;` へ決定的に連番リネームする。
 
