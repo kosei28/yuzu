@@ -1,0 +1,35 @@
+// mode: check-fail
+
+// Bug #1: flush_ask_captures must not drop polymorphic RowTail::Param
+fn forgeAsk<..R>(f: () -> Int ! { Ask<{ a: Int, ..R }> }) -> Int ! { Ask<{ a: Int }> } {
+  let g = () => f();
+  g() //~ ERROR E0401
+}
+
+// Bug #2: unify_effect_rows must not drop RowTail::Infer against non-Closed expected Ask tail
+fn passToPolyAsk<..R>(
+  accept: (() -> Int ! { Ask<{ a: Int, ..R }> }) -> Int,
+  needExtra: () -> Int ! { Ask<{ a: Int, secret: String }> },
+) -> Int {
+  let wrapped = () => needExtra();
+  accept(wrapped) //~ ERROR E0401
+}
+
+// Bug #5: Lacks constraint on merged open Throw tail / async_task_err_ty
+async fn mergeThrowLacks<..E>(
+  f: () -> Int ! { Throw<[..E]> },
+) -> Int ! { Throw<[#Dup(Int) | ..E]> } {
+  if false {
+    throw #Dup(1);
+  }
+  f()
+}
+
+fn triggerLacksConflict() -> Int {
+  let bad = () -> Int ! { Throw<[#Dup(String)]> } => {
+    throw #Dup("oops");
+    1
+  };
+  let _ = mergeThrowLacks(bad); //~ ERROR E0311
+  0
+}

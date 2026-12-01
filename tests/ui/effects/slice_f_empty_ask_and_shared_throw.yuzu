@@ -1,0 +1,50 @@
+// mode: check-fail
+
+// Bug #7: empty perform Ask() requires Ask<{}> (not pure)
+fn emptyAskDirect() -> {} {
+  perform Ask() //~ ERROR E0401
+}
+
+fn declaresEmptyAsk() -> {} ! { Ask<{}> } {
+  perform Ask()
+}
+
+fn callsEmptyAskFromPure() -> {} {
+  declaresEmptyAsk() //~ ERROR E0401
+}
+
+// Bug #3: shared [..E] + ! { ..E } preserves Throw into Task<Int, [#Boom]>
+fn shareParam<..E>(
+  _f: () -> Int ! { ..E },
+  mk: () -> Task<Int, [..E]>,
+) -> Task<Int, [..E]> {
+  mk()
+}
+
+async fn pureTask() -> Int {
+  1
+}
+
+async fn mustHandleSharedThrow() -> Int {
+  let task = shareParam(
+    () => {
+      throw #Boom;
+      1
+    },
+    pureTask,
+  );
+  await task //~ ERROR E0402
+}
+
+// Bug #9: poly_tails Throw with RowTail::Infer must be closed & checked
+fn applyPoly<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f()
+}
+
+fn leakViaPolyTail() -> Int {
+  let thrower = () => {
+    throw #Leaked;
+    1
+  };
+  applyPoly(thrower) //~ ERROR E0402
+}

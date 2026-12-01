@@ -165,6 +165,9 @@ pub struct EffectRow {
     pub ask: Option<RecordRow>,
     pub throw: Option<VariantRow>,
     pub tail: EffectTail,
+    /// Preserves `WithCtx` runtime ABI when a pinned effect variable resolves to a pure row,
+    /// without injecting a synthetic `Ask<{}>` capability requirement.
+    pub pinned_with_ctx: bool,
 }
 
 impl EffectRow {
@@ -174,13 +177,27 @@ impl EffectRow {
             ask: None,
             throw: None,
             tail: EffectTail::Closed,
+            pinned_with_ctx: false,
         }
     }
 
-    /// Determine the JS Effect ABI (ADR-0005): `WithCtx` iff `Ask` or effect row tail is present.
+    #[must_use]
+    pub const fn new(ask: Option<RecordRow>, throw: Option<VariantRow>, tail: EffectTail) -> Self {
+        Self {
+            ask,
+            throw,
+            tail,
+            pinned_with_ctx: false,
+        }
+    }
+
+    /// Determine the JS Effect ABI (ADR-0005): `WithCtx` iff `Ask`, pinned ABI, or effect row tail is present.
     #[must_use]
     pub const fn abi(&self) -> EffectAbi {
-        if self.ask.is_some() || matches!(self.tail, EffectTail::Param(_) | EffectTail::Infer(_)) {
+        if self.pinned_with_ctx
+            || self.ask.is_some()
+            || matches!(self.tail, EffectTail::Param(_) | EffectTail::Infer(_))
+        {
             EffectAbi::WithCtx
         } else {
             EffectAbi::Pure
@@ -509,9 +526,11 @@ impl TyInterner {
         let mut throw = effects
             .throw
             .map(|v| self.substitute_variant_row(v, ty_map, rec_map, var_map, eff_map));
+        let mut pinned_with_ctx = effects.pinned_with_ctx;
         let tail = match effects.tail {
             EffectTail::Param(tp) => {
                 if let Some(sub) = eff_map.get(&tp) {
+                    pinned_with_ctx |= sub.pinned_with_ctx;
                     if let Some(sub_ask) = &sub.ask {
                         match &mut ask {
                             Some(cur) => {
@@ -545,7 +564,12 @@ impl TyInterner {
             }
             other => other,
         };
-        EffectRow { ask, throw, tail }
+        EffectRow {
+            ask,
+            throw,
+            tail,
+            pinned_with_ctx,
+        }
     }
 
     fn substitute_generic_args(

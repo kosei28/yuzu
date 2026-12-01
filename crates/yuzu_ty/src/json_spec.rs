@@ -390,11 +390,11 @@ impl Checker<'_> {
             name: fn_name,
             params: vec![json_val_ty],
             ret: target_ty,
-            effects: EffectRow {
-                ask: None,
-                throw: Some(VariantRow::closed(init_throw)),
-                tail: EffectTail::Closed,
-            },
+            effects: EffectRow::new(
+                None,
+                Some(VariantRow::closed(init_throw)),
+                EffectTail::Closed,
+            ),
             abi: EffectAbi::Pure,
             in_progress: true,
             has_explicit_effects: false,
