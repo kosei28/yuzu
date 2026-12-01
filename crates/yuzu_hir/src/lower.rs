@@ -778,10 +778,13 @@ impl LowerCtx<'_> {
                 self.alloc_expr(Expr::Array(elems), ExprOrigin::Direct(range))
             }
             SyntaxKind::TUPLE_EXPR => {
-                let elems = ast::child_nodes(node)
+                let elems: Vec<ExprId> = ast::child_nodes(node)
                     .filter(|n| is_expr_node(n.kind()))
                     .map(|n| self.lower_expr(&n))
                     .collect();
+                if elems.len() == 1 {
+                    return elems[0];
+                }
                 self.alloc_expr(Expr::Tuple(elems), ExprOrigin::Direct(range))
             }
             SyntaxKind::UNARY_EXPR => {
@@ -915,28 +918,7 @@ impl LowerCtx<'_> {
                 )
             }
             SyntaxKind::BLOCK => self.lower_block(node),
-            SyntaxKind::IF_EXPR => {
-                let is_comptime = ast::has_token(node, SyntaxKind::KW_COMPTIME);
-                let mut exprs = ast::child_nodes(node).filter(|n| is_expr_node(n.kind()));
-                let cond = exprs
-                    .next()
-                    .map(|n| self.lower_expr(&n))
-                    .unwrap_or_else(|| self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range)));
-                let then_branch = exprs
-                    .next()
-                    .map(|n| self.lower_expr(&n))
-                    .unwrap_or_else(|| self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range)));
-                let else_branch = exprs.next().map(|n| self.lower_expr(&n));
-                self.alloc_expr(
-                    Expr::If {
-                        is_comptime,
-                        cond,
-                        then_branch,
-                        else_branch,
-                    },
-                    ExprOrigin::Direct(range),
-                )
-            }
+            SyntaxKind::IF_EXPR => self.lower_if_expr(node, false),
             SyntaxKind::MATCH_EXPR => {
                 let scrutinee = ast::child_nodes(node)
                     .find(|n| is_expr_node(n.kind()))
@@ -1031,6 +1013,36 @@ impl LowerCtx<'_> {
             }
             _ => self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range)),
         }
+    }
+
+    fn lower_if_expr(&mut self, node: &SyntaxNode, inherited_comptime: bool) -> ExprId {
+        let range = ast::node_range(node);
+        let is_comptime = inherited_comptime || ast::has_token(node, SyntaxKind::KW_COMPTIME);
+        let mut exprs = ast::child_nodes(node).filter(|n| is_expr_node(n.kind()));
+        let cond = exprs
+            .next()
+            .map(|n| self.lower_expr(&n))
+            .unwrap_or_else(|| self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range)));
+        let then_branch = exprs
+            .next()
+            .map(|n| self.lower_expr(&n))
+            .unwrap_or_else(|| self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range)));
+        let else_branch = exprs.next().map(|n| {
+            if n.kind() == SyntaxKind::IF_EXPR {
+                self.lower_if_expr(&n, is_comptime)
+            } else {
+                self.lower_expr(&n)
+            }
+        });
+        self.alloc_expr(
+            Expr::If {
+                is_comptime,
+                cond,
+                then_branch,
+                else_branch,
+            },
+            ExprOrigin::Direct(range),
+        )
     }
 
     fn lower_match_arm(&mut self, node: &SyntaxNode) -> MatchArm {

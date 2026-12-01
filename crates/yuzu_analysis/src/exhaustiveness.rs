@@ -351,6 +351,9 @@ impl Analyzer<'_> {
                 _ => None,
             },
             TyKind::Tuple(elem_tys) => {
+                if !self.is_inhabited_root(col_tys[0]) {
+                    return None;
+                }
                 let arity = elem_tys.len();
                 let mut new_tys = elem_tys;
                 new_tys.extend_from_slice(rest_tys);

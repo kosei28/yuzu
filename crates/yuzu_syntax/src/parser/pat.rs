@@ -68,11 +68,21 @@ impl Parser<'_> {
                     return Some(self.complete(m, SyntaxKind::LITERAL_PAT));
                 }
                 self.parse_pat();
+                let mut saw_comma = false;
+                let mut count = 1usize;
                 while self.eat(SyntaxKind::COMMA) {
+                    saw_comma = true;
                     if self.at(SyntaxKind::R_PAREN) {
                         break;
                     }
                     self.parse_pat();
+                    count += 1;
+                }
+                if saw_comma && count == 1 {
+                    self.error_at_current(
+                        ErrorCode::E0104,
+                        "1-element tuple pattern is not supported in Yuzu; tuples require at least 2 elements",
+                    );
                 }
                 self.expect(SyntaxKind::R_PAREN);
                 Some(self.complete(m, SyntaxKind::TUPLE_PAT))

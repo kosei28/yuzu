@@ -227,15 +227,23 @@ impl Parser<'_> {
                 }
                 self.parse_nested_expr();
                 if self.eat(SyntaxKind::COMMA) {
+                    let mut count = 1usize;
                     while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
                         let before = self.pos;
                         self.parse_nested_expr();
+                        count += 1;
                         if !self.eat(SyntaxKind::COMMA) {
                             break;
                         }
                         if self.pos == before {
                             self.bump();
                         }
+                    }
+                    if count == 1 {
+                        self.error_at_current(
+                            ErrorCode::E0104,
+                            "1-element tuple is not supported in Yuzu; tuples require at least 2 elements",
+                        );
                     }
                     self.expect(SyntaxKind::R_PAREN);
                     Some(self.complete(m, SyntaxKind::TUPLE_EXPR))

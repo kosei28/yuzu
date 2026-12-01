@@ -1,13 +1,36 @@
 // Minimal Yuzu ESM runtime helpers (zero external dependencies).
 
+const $YUZU_BOX = Symbol("yuzuBox");
+const $YUZU_TASK = Symbol("yuzuTask");
+
 export function $yuzuIntDiv(a, b) {
   if (b === 0) return 0;
   const q = Math.trunc(a / b);
   return q === 0 ? 0 : q;
 }
 
-export function $yuzuSpawn(promise) {
+export function $yuzuBox(v) {
+  return { [$YUZU_BOX]: true, v };
+}
+
+export function $yuzuTask(promise) {
   promise.catch(() => {});
+  return { [$YUZU_TASK]: true, p: promise };
+}
+
+export function $yuzuPromise(x) {
+  return x && x[$YUZU_TASK] === true ? x.p : x;
+}
+
+export function $yuzuUnbox(res) {
+  return res && res[$YUZU_BOX] === true ? res.v : res;
+}
+
+export function $yuzuSpawn(promise) {
+  if (promise && promise[$YUZU_TASK] === true) return promise;
+  if (promise && typeof promise.catch === "function") {
+    promise.catch(() => {});
+  }
   return promise;
 }
 

@@ -85,6 +85,7 @@ pub fn emit_module_with_context(
         loop_stack: Vec::new(),
         loop_label_counter: 0,
         in_while_cond: 0,
+        in_async_fn: false,
     };
 
     emitter.collect_all_def_names(&module.items);
@@ -266,6 +267,9 @@ struct Emitter<'a> {
     /// Non-zero while lowering a `while` condition (which may be emitted inside a synthetic
     /// `while (true)` and therefore needs labeled jumps to reach enclosing loops).
     in_while_cond: u32,
+    /// `true` while lowering the body of an `async fn` or `async` closure so `return` statements
+    /// box values with `$yuzuBox(...)` to prevent ECMAScript Promise/Thenable assimilation.
+    in_async_fn: bool,
 }
 
 impl Emitter<'_> {
@@ -337,8 +341,17 @@ impl Emitter<'_> {
                 }
                 TirItem::Fn(f) => {
                     let seg = sanitize_ident(self.interner.resolve(f.name));
-                    let name = Self::alloc_unique_def_name(&mut used, seg);
-                    self.def_names.insert(f.def_id, name);
+                    if f.visibility == Visibility::Public && f.is_async {
+                        used.insert(seg);
+                        let internal = Self::alloc_unique_def_name(
+                            &mut used,
+                            format!("$yuzu_async_{}", f.def_id.0),
+                        );
+                        self.def_names.insert(f.def_id, internal);
+                    } else {
+                        let name = Self::alloc_unique_def_name(&mut used, seg);
+                        self.def_names.insert(f.def_id, name);
+                    }
                 }
                 TirItem::Const(c) => {
                     let seg = sanitize_ident(self.interner.resolve(c.name));
@@ -348,8 +361,17 @@ impl Emitter<'_> {
                 TirItem::ExternBlock(eb) => {
                     for ef in &eb.fns {
                         let seg = sanitize_ident(self.interner.resolve(ef.name));
-                        let name = Self::alloc_unique_def_name(&mut used, seg);
-                        self.def_names.insert(ef.def_id, name);
+                        if ef.visibility == Visibility::Public && (ef.is_async || ef.returns_task) {
+                            used.insert(seg);
+                            let internal = Self::alloc_unique_def_name(
+                                &mut used,
+                                format!("$yuzu_async_{}", ef.def_id.0),
+                            );
+                            self.def_names.insert(ef.def_id, internal);
+                        } else {
+                            let name = Self::alloc_unique_def_name(&mut used, seg);
+                            self.def_names.insert(ef.def_id, name);
+                        }
                     }
                 }
             }
@@ -568,6 +590,148 @@ impl Emitter<'_> {
         }
     }
 
+    fn emit_return(&mut self, val: Option<JsExpr>, out: &mut Vec<JsStmt>) {
+        if self.in_async_fn {
+            self.runtime_imports.insert("$yuzuBox".to_owned());
+            let boxed = JsExpr::Call {
+                callee: Box::new(JsExpr::Ident("$yuzuBox".to_owned())),
+                args: vec![val.unwrap_or(JsExpr::Undefined)],
+            };
+            out.push(JsStmt::Return(Some(boxed)));
+        } else {
+            out.push(JsStmt::Return(val));
+        }
+    }
+
+    fn wrap_async_task_body(&mut self, body: Vec<JsStmt>) -> Vec<JsStmt> {
+        self.runtime_imports.insert("$yuzuTask".to_owned());
+        let iife = JsExpr::Call {
+            callee: Box::new(JsExpr::Arrow {
+                is_async: true,
+                params: Vec::new(),
+                body,
+            }),
+            args: Vec::new(),
+        };
+        vec![JsStmt::Return(Some(JsExpr::Call {
+            callee: Box::new(JsExpr::Ident("$yuzuTask".to_owned())),
+            args: vec![iife],
+        }))]
+    }
+
+    fn emit_await_task(&mut self, task_expr: JsExpr) -> JsExpr {
+        self.runtime_imports.insert("$yuzuPromise".to_owned());
+        self.runtime_imports.insert("$yuzuUnbox".to_owned());
+        JsExpr::Call {
+            callee: Box::new(JsExpr::Ident("$yuzuUnbox".to_owned())),
+            args: vec![JsExpr::Await(Box::new(JsExpr::Call {
+                callee: Box::new(JsExpr::Ident("$yuzuPromise".to_owned())),
+                args: vec![task_expr],
+            }))],
+        }
+    }
+
+    fn emit_public_js_async_wrapper(
+        &mut self,
+        def_id: DefId,
+        raw_name: String,
+        internal_name: String,
+        params: Vec<String>,
+        out: &mut Vec<JsStmt>,
+    ) {
+        let forward_args: Vec<JsExpr> = params.iter().cloned().map(JsExpr::Ident).collect();
+        let awaited = self.emit_await_task(JsExpr::Call {
+            callee: Box::new(JsExpr::Ident(internal_name)),
+            args: forward_args,
+        });
+        let wrapper_body = vec![JsStmt::Return(Some(awaited))];
+        let safe_raw = sanitize_ident(&raw_name);
+        if safe_raw == raw_name {
+            out.push(JsStmt::FnDecl {
+                is_export: true,
+                is_async: true,
+                name: raw_name,
+                params,
+                body: wrapper_body,
+            });
+        } else {
+            let local_wrap = format!("$js_exp_{}", def_id.0);
+            out.push(JsStmt::FnDecl {
+                is_export: false,
+                is_async: true,
+                name: local_wrap.clone(),
+                params,
+                body: wrapper_body,
+            });
+            out.push(JsStmt::ExportAlias {
+                local: local_wrap,
+                exported: raw_name,
+            });
+        }
+    }
+
+    fn build_js_error_catch_body(&mut self, pass_through: &ExternThrowPassThrough) -> Vec<JsStmt> {
+        self.runtime_imports.insert("$yuzuThrow".to_owned());
+        let is_yuzu_throw = JsExpr::Binary {
+            op: "&&",
+            lhs: Box::new(JsExpr::Ident("$e".to_owned())),
+            rhs: Box::new(JsExpr::Binary {
+                op: "===",
+                lhs: Box::new(JsExpr::Member {
+                    object: Box::new(JsExpr::Ident("$e".to_owned())),
+                    property: "$yuzuThrow".to_owned(),
+                }),
+                rhs: Box::new(JsExpr::Bool(true)),
+            }),
+        };
+        let pass_through_cond: Option<JsExpr> = match pass_through {
+            ExternThrowPassThrough::AnyYuzuThrow => Some(is_yuzu_throw),
+            ExternThrowPassThrough::DeclaredTags(tags) => {
+                let mut tag_check: Option<JsExpr> = None;
+                for &tag in tags {
+                    let eq = JsExpr::Binary {
+                        op: "===",
+                        lhs: Box::new(JsExpr::Member {
+                            object: Box::new(JsExpr::Ident("$e".to_owned())),
+                            property: "type".to_owned(),
+                        }),
+                        rhs: Box::new(JsExpr::String(self.interner.resolve(tag).to_owned())),
+                    };
+                    tag_check = Some(match tag_check {
+                        None => eq,
+                        Some(prev) => JsExpr::Binary {
+                            op: "||",
+                            lhs: Box::new(prev),
+                            rhs: Box::new(eq),
+                        },
+                    });
+                }
+                tag_check.map(|tc| JsExpr::Binary {
+                    op: "&&",
+                    lhs: Box::new(is_yuzu_throw),
+                    rhs: Box::new(tc),
+                })
+            }
+        };
+        let throw_js_err = JsStmt::Throw(JsExpr::Call {
+            callee: Box::new(JsExpr::Ident("$yuzuThrow".to_owned())),
+            args: vec![JsExpr::Object(vec![
+                JsObjProp::KeyValue("type".to_owned(), JsExpr::String("JsError".to_owned())),
+                JsObjProp::KeyValue("value".to_owned(), JsExpr::Ident("$e".to_owned())),
+            ])],
+        });
+        let mut catch_body = Vec::new();
+        if let Some(cond) = pass_through_cond {
+            catch_body.push(JsStmt::If {
+                cond,
+                then_body: vec![JsStmt::Throw(JsExpr::Ident("$e".to_owned()))],
+                else_body: None,
+            });
+        }
+        catch_body.push(throw_js_err);
+        catch_body
+    }
+
     fn emit_extern_block(&mut self, eb: &TirExternBlock, out: &mut Vec<JsStmt>, is_root: bool) {
         let js_spec = eb.from.strip_prefix("npm:").unwrap_or(&eb.from);
         for ef in &eb.fns {
@@ -583,104 +747,140 @@ impl Emitter<'_> {
             for i in 0..ef.param_count {
                 let p = format!("$a{i}");
                 params.push(p.clone());
-                call_args.push(JsExpr::Ident(p));
+                let arg_expr = if let Some(cb) = ef.param_callbacks.get(i).and_then(|c| *c) {
+                    let mut cb_params = Vec::with_capacity(cb.param_count);
+                    let mut cb_fwd = Vec::with_capacity(
+                        cb.param_count + usize::from(cb.abi == EffectAbi::WithCtx),
+                    );
+                    if cb.abi == EffectAbi::WithCtx {
+                        cb_fwd.push(if ef.abi == EffectAbi::WithCtx {
+                            JsExpr::Ident("$ctx".to_owned())
+                        } else {
+                            JsExpr::Object(Vec::new())
+                        });
+                    }
+                    for j in 0..cb.param_count {
+                        let bp = format!("$b{j}");
+                        cb_params.push(bp.clone());
+                        cb_fwd.push(JsExpr::Ident(bp));
+                    }
+                    let cb_call = JsExpr::Call {
+                        callee: Box::new(JsExpr::Ident(p)),
+                        args: cb_fwd,
+                    };
+                    let cb_ret = if cb.is_async {
+                        self.emit_await_task(cb_call)
+                    } else {
+                        cb_call
+                    };
+                    JsExpr::Arrow {
+                        is_async: cb.is_async,
+                        params: cb_params,
+                        body: vec![JsStmt::Return(Some(cb_ret))],
+                    }
+                } else {
+                    JsExpr::Ident(p)
+                };
+                call_args.push(arg_expr);
             }
             let raw_call = JsExpr::Call {
                 callee: Box::new(JsExpr::Ident(imported)),
                 args: call_args,
             };
-            let ret_expr = if ef.is_async {
-                JsExpr::Await(Box::new(raw_call))
-            } else {
-                raw_call
-            };
-            let body = if ef.wraps_js_error {
-                self.runtime_imports.insert("$yuzuThrow".to_owned());
-                let is_yuzu_throw = JsExpr::Binary {
-                    op: "&&",
-                    lhs: Box::new(JsExpr::Ident("$e".to_owned())),
-                    rhs: Box::new(JsExpr::Binary {
-                        op: "===",
-                        lhs: Box::new(JsExpr::Member {
-                            object: Box::new(JsExpr::Ident("$e".to_owned())),
-                            property: "$yuzuThrow".to_owned(),
-                        }),
-                        rhs: Box::new(JsExpr::Bool(true)),
+
+            let body = if ef.is_async {
+                self.runtime_imports.insert("$yuzuBox".to_owned());
+                let boxed_await = JsExpr::Call {
+                    callee: Box::new(JsExpr::Ident("$yuzuBox".to_owned())),
+                    args: vec![JsExpr::Await(Box::new(raw_call))],
+                };
+                let inner_body = if ef.wraps_js_error {
+                    let catch_body = self.build_js_error_catch_body(&ef.throw_pass_through);
+                    vec![JsStmt::TryCatch {
+                        try_body: vec![JsStmt::Return(Some(boxed_await))],
+                        catch_param: "$e".to_owned(),
+                        catch_body,
+                    }]
+                } else {
+                    vec![JsStmt::Return(Some(boxed_await))]
+                };
+                self.wrap_async_task_body(inner_body)
+            } else if ef.returns_task {
+                self.runtime_imports.insert("$yuzuTask".to_owned());
+                self.runtime_imports.insert("$yuzuBox".to_owned());
+                let resolved_p = JsExpr::Call {
+                    callee: Box::new(JsExpr::Member {
+                        object: Box::new(JsExpr::Ident("Promise".to_owned())),
+                        property: "resolve".to_owned(),
                     }),
+                    args: vec![raw_call],
                 };
-                let pass_through_cond: Option<JsExpr> = match &ef.throw_pass_through {
-                    ExternThrowPassThrough::AnyYuzuThrow => Some(is_yuzu_throw),
-                    ExternThrowPassThrough::DeclaredTags(tags) => {
-                        let mut tag_check: Option<JsExpr> = None;
-                        for &tag in tags {
-                            let eq = JsExpr::Binary {
-                                op: "===",
-                                lhs: Box::new(JsExpr::Member {
-                                    object: Box::new(JsExpr::Ident("$e".to_owned())),
-                                    property: "type".to_owned(),
-                                }),
-                                rhs: Box::new(JsExpr::String(
-                                    self.interner.resolve(tag).to_owned(),
-                                )),
-                            };
-                            tag_check = Some(match tag_check {
-                                None => eq,
-                                Some(prev) => JsExpr::Binary {
-                                    op: "||",
-                                    lhs: Box::new(prev),
-                                    rhs: Box::new(eq),
-                                },
-                            });
-                        }
-                        tag_check.map(|tc| JsExpr::Binary {
-                            op: "&&",
-                            lhs: Box::new(is_yuzu_throw),
-                            rhs: Box::new(tc),
-                        })
-                    }
-                };
-                let throw_js_err = JsStmt::Throw(JsExpr::Call {
-                    callee: Box::new(JsExpr::Ident("$yuzuThrow".to_owned())),
-                    args: vec![JsExpr::Object(vec![
-                        JsObjProp::KeyValue(
-                            "type".to_owned(),
-                            JsExpr::String("JsError".to_owned()),
-                        ),
-                        JsObjProp::KeyValue("value".to_owned(), JsExpr::Ident("$e".to_owned())),
-                    ])],
-                });
-                let mut catch_body = Vec::new();
-                if let Some(cond) = pass_through_cond {
-                    catch_body.push(JsStmt::If {
-                        cond,
-                        then_body: vec![JsStmt::Throw(JsExpr::Ident("$e".to_owned()))],
-                        else_body: None,
+                let mut then_args = vec![JsExpr::Ident("$yuzuBox".to_owned())];
+                if ef.task_wraps_js_error {
+                    let reject_body = self.build_js_error_catch_body(&ef.task_throw_pass_through);
+                    then_args.push(JsExpr::Arrow {
+                        is_async: false,
+                        params: vec!["$e".to_owned()],
+                        body: reject_body,
                     });
                 }
-                catch_body.push(throw_js_err);
+                let boxed_promise = JsExpr::Call {
+                    callee: Box::new(JsExpr::Member {
+                        object: Box::new(resolved_p),
+                        property: "then".to_owned(),
+                    }),
+                    args: then_args,
+                };
+                let task_ret = JsExpr::Call {
+                    callee: Box::new(JsExpr::Ident("$yuzuTask".to_owned())),
+                    args: vec![boxed_promise],
+                };
+                if ef.wraps_js_error {
+                    let catch_body = self.build_js_error_catch_body(&ef.throw_pass_through);
+                    vec![JsStmt::TryCatch {
+                        try_body: vec![JsStmt::Return(Some(task_ret))],
+                        catch_param: "$e".to_owned(),
+                        catch_body,
+                    }]
+                } else {
+                    vec![JsStmt::Return(Some(task_ret))]
+                }
+            } else if ef.wraps_js_error {
+                let catch_body = self.build_js_error_catch_body(&ef.throw_pass_through);
                 vec![JsStmt::TryCatch {
-                    try_body: vec![JsStmt::Return(Some(ret_expr))],
+                    try_body: vec![JsStmt::Return(Some(raw_call))],
                     catch_param: "$e".to_owned(),
                     catch_body,
                 }]
             } else {
-                vec![JsStmt::Return(Some(ret_expr))]
+                vec![JsStmt::Return(Some(raw_call))]
             };
 
-            let direct_export =
-                is_root && ef.visibility == Visibility::Public && raw_name == fn_name;
-            out.push(JsStmt::FnDecl {
-                is_export: direct_export,
-                is_async: ef.is_async,
-                name: fn_name.clone(),
-                params,
-                body,
-            });
-            if is_root && ef.visibility == Visibility::Public && raw_name != fn_name {
-                out.push(JsStmt::ExportAlias {
-                    local: fn_name,
-                    exported: raw_name,
+            if is_root && ef.visibility == Visibility::Public && (ef.is_async || ef.returns_task) {
+                out.push(JsStmt::FnDecl {
+                    is_export: true,
+                    is_async: false,
+                    name: fn_name.clone(),
+                    params: params.clone(),
+                    body,
                 });
+                self.emit_public_js_async_wrapper(ef.def_id, raw_name, fn_name, params, out);
+            } else {
+                let direct_export =
+                    is_root && ef.visibility == Visibility::Public && raw_name == fn_name;
+                out.push(JsStmt::FnDecl {
+                    is_export: direct_export,
+                    is_async: false,
+                    name: fn_name.clone(),
+                    params,
+                    body,
+                });
+                if is_root && ef.visibility == Visibility::Public && raw_name != fn_name {
+                    out.push(JsStmt::ExportAlias {
+                        local: fn_name,
+                        exported: raw_name,
+                    });
+                }
             }
         }
     }
@@ -695,6 +895,7 @@ impl Emitter<'_> {
         let prev_ctx = std::mem::take(&mut self.active_ctx);
         let prev_loops = std::mem::take(&mut self.loop_stack);
         let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
+        let prev_in_async = std::mem::replace(&mut self.in_async_fn, f.is_async);
         let mut params =
             Vec::with_capacity(f.params.len() + usize::from(f.abi == EffectAbi::WithCtx));
         if f.abi == EffectAbi::WithCtx {
@@ -706,22 +907,39 @@ impl Emitter<'_> {
         }
         let mut body = Vec::new();
         self.lower_expr_into(&f.body, &EmitTarget::Return, &mut body);
+        let final_body = if f.is_async {
+            self.wrap_async_task_body(body)
+        } else {
+            body
+        };
         let raw_name = self.interner.resolve(f.name).to_owned();
         let name = self.def_name(f.def_id);
-        let direct_export = is_root && f.visibility == Visibility::Public && raw_name == name;
-        out.push(JsStmt::FnDecl {
-            is_export: direct_export,
-            is_async: f.is_async,
-            name: name.clone(),
-            params,
-            body,
-        });
-        if is_root && f.visibility == Visibility::Public && raw_name != name {
-            out.push(JsStmt::ExportAlias {
-                local: name,
-                exported: raw_name,
+        if is_root && f.visibility == Visibility::Public && f.is_async {
+            out.push(JsStmt::FnDecl {
+                is_export: true,
+                is_async: false,
+                name: name.clone(),
+                params: params.clone(),
+                body: final_body,
             });
+            self.emit_public_js_async_wrapper(f.def_id, raw_name, name, params, out);
+        } else {
+            let direct_export = is_root && f.visibility == Visibility::Public && raw_name == name;
+            out.push(JsStmt::FnDecl {
+                is_export: direct_export,
+                is_async: false,
+                name: name.clone(),
+                params,
+                body: final_body,
+            });
+            if is_root && f.visibility == Visibility::Public && raw_name != name {
+                out.push(JsStmt::ExportAlias {
+                    local: name,
+                    exported: raw_name,
+                });
+            }
         }
+        self.in_async_fn = prev_in_async;
         self.active_ctx = prev_ctx;
         self.loop_stack = prev_loops;
         self.in_while_cond = prev_in_cond;
@@ -745,7 +963,7 @@ impl Emitter<'_> {
                     self.lower_expr_into(t, target, out);
                 } else {
                     match target {
-                        EmitTarget::Return => out.push(JsStmt::Return(None)),
+                        EmitTarget::Return => self.emit_return(None, out),
                         EmitTarget::Assign(var) => out.push(JsStmt::Assign {
                             target: var.clone(),
                             value: JsExpr::Undefined,
@@ -780,7 +998,7 @@ impl Emitter<'_> {
                         else_body: None,
                     });
                     match target {
-                        EmitTarget::Return => out.push(JsStmt::Return(None)),
+                        EmitTarget::Return => self.emit_return(None, out),
                         EmitTarget::Assign(var) => out.push(JsStmt::Assign {
                             target: var.clone(),
                             value: JsExpr::Undefined,
@@ -916,7 +1134,7 @@ impl Emitter<'_> {
             _ => {
                 let val = self.lower_expr_to_value(expr, out);
                 match target {
-                    EmitTarget::Return => out.push(JsStmt::Return(Some(val))),
+                    EmitTarget::Return => self.emit_return(Some(val), out),
                     EmitTarget::Assign(var) => out.push(JsStmt::Assign {
                         target: var.clone(),
                         value: val,
@@ -1211,7 +1429,7 @@ impl Emitter<'_> {
                 .map_or_else(|| JsExpr::Object(Vec::new()), |c| JsExpr::Ident(c.clone())),
             TirExprKind::Await(inner) => {
                 let inner_js = self.lower_expr_to_value(inner, stmts);
-                JsExpr::Await(Box::new(inner_js))
+                self.emit_await_task(inner_js)
             }
             TirExprKind::EffectAdapt {
                 inner,
@@ -1281,7 +1499,7 @@ impl Emitter<'_> {
                     callee: Box::new(callee),
                     args: forward_args,
                 };
-                let (wrapper_async, body) = if let Some(FnReturnAdapt {
+                let body = if let Some(FnReturnAdapt {
                     outer_abi: ret_out,
                     inner_abi: ret_in,
                     param_count,
@@ -1295,28 +1513,38 @@ impl Emitter<'_> {
                         *param_count,
                         "$r",
                     );
-                    let init_expr = if *is_async {
-                        JsExpr::Await(Box::new(call))
+                    if *is_async {
+                        self.runtime_imports.insert("$yuzuBox".to_owned());
+                        let awaited = self.emit_await_task(call);
+                        let inner_body = vec![
+                            JsStmt::VarDecl {
+                                is_export: false,
+                                is_const: true,
+                                pat: JsPat::Ident(res_tmp),
+                                init: Some(awaited),
+                            },
+                            JsStmt::Return(Some(JsExpr::Call {
+                                callee: Box::new(JsExpr::Ident("$yuzuBox".to_owned())),
+                                args: vec![wrapped],
+                            })),
+                        ];
+                        self.wrap_async_task_body(inner_body)
                     } else {
-                        call
-                    };
-                    (
-                        *is_async,
                         vec![
                             JsStmt::VarDecl {
                                 is_export: false,
                                 is_const: true,
                                 pat: JsPat::Ident(res_tmp),
-                                init: Some(init_expr),
+                                init: Some(call),
                             },
                             JsStmt::Return(Some(wrapped)),
-                        ],
-                    )
+                        ]
+                    }
                 } else {
-                    (false, vec![JsStmt::Return(Some(call))])
+                    vec![JsStmt::Return(Some(call))]
                 };
                 JsExpr::Arrow {
-                    is_async: wrapper_async,
+                    is_async: false,
                     params,
                     body,
                 }
@@ -1541,6 +1769,7 @@ impl Emitter<'_> {
                 let prev_ctx = std::mem::take(&mut self.active_ctx);
                 let prev_loops = std::mem::take(&mut self.loop_stack);
                 let prev_in_cond = std::mem::replace(&mut self.in_while_cond, 0);
+                let prev_in_async = std::mem::replace(&mut self.in_async_fn, *is_async);
                 let mut js_params =
                     Vec::with_capacity(params.len() + usize::from(*abi == EffectAbi::WithCtx));
                 if *abi == EffectAbi::WithCtx {
@@ -1552,13 +1781,19 @@ impl Emitter<'_> {
                 }
                 let mut js_body = Vec::new();
                 self.lower_expr_into(body, &EmitTarget::Return, &mut js_body);
+                let final_body = if *is_async {
+                    self.wrap_async_task_body(js_body)
+                } else {
+                    js_body
+                };
+                self.in_async_fn = prev_in_async;
                 self.active_ctx = prev_ctx;
                 self.loop_stack = prev_loops;
                 self.in_while_cond = prev_in_cond;
                 JsExpr::Arrow {
-                    is_async: *is_async,
+                    is_async: false,
                     params: js_params,
-                    body: js_body,
+                    body: final_body,
                 }
             }
             TirExprKind::Block {
@@ -1691,7 +1926,7 @@ impl Emitter<'_> {
                 if let Some(e) = expr {
                     self.lower_expr_into(e, &EmitTarget::Return, out);
                 } else {
-                    out.push(JsStmt::Return(None));
+                    self.emit_return(None, out);
                 }
             }
             TirStmt::Throw(expr) => {

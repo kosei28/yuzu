@@ -92,23 +92,41 @@
 
 ## 4. `async` / `Task` / `extern` の変換
 
-### 4.1 未処理拒否（Unhandled Rejection）防止境界
+### 4.1 非 Thenable タスク表現と未処理拒否（Unhandled Rejection）防止境界
 仕様 §9：「並行開始された `Task` が早期リターン等で未待機のまま失敗した場合でも未処理拒否クラッシュを起こさないよう、`async fn` の起動境界では内部的にエラー捕捉ラッパが付与される。」
 
+さらに ECMAScript の Promise / Thenable 自動同化（`PromiseResolve` によるネスト Promise のフラット化や `{ then: fn }` レコードの誤呼び出し）による型安全性破壊を防ぐため、Yuzu 内部の `Task<T, E>` と `async` 戻り値は非公開 `Symbol` でタグ付けされた非 Thenable ラッパ（`$yuzuTask` / `$yuzuBox` / `$yuzuPromise` / `$yuzuUnbox`）で表現します：
+
 ```js
-// runtime.mjs の極小ヘルパー（全 4 行）
-export function $yuzuSpawn(promise) {
+// runtime.mjs の極小ヘルパー
+const $YUZU_BOX = Symbol("yuzuBox");
+const $YUZU_TASK = Symbol("yuzuTask");
+
+export function $yuzuBox(v) {
+  return { [$YUZU_BOX]: true, v };
+}
+
+export function $yuzuTask(promise) {
   promise.catch(() => {});
-  return promise;
+  return { [$YUZU_TASK]: true, p: promise };
+}
+
+export function $yuzuPromise(x) {
+  return x && x[$YUZU_TASK] === true ? x.p : x;
+}
+
+export function $yuzuUnbox(res) {
+  return res && res[$YUZU_BOX] === true ? res.v : res;
 }
 ```
 
-- **なぜ同期的に `.catch(() => {})` を付けるのか**:
-  - ECMAScript 仕様上、Promise に `.catch(() => {})` を付与すると `[[PromiseIsHandled]] = true` となり、Node.js の `unhandledRejection` が発火しなくなる。
-  - 一方、元の `promise` インスタンス自体は拒否状態を保持するため、後から `await task` を実行すれば元の `$yuzuThrow` エラーが正確に再スローされる！
-- **適用最適化**:
-  - `await fetchUser(id)` のように生成直後に即座に `await` される直接呼び出しでは `$yuzuSpawn` を省略し、`await fetchUser($ctx, id)` をそのまま出力する（ゼロオーバーヘッド！）。
-  - 変数束縛や配列格納など `Task` ハンドルとして保持される場合のみ `$yuzuSpawn(fetchUser($ctx, id))` でラップする。
+- **Promise / Thenable 同化の完全防止**:
+  - `async fn` / `async` クロージャは同期関数として `$yuzuTask((async () => { ... return $yuzuBox(val); })())` を返します。
+  - `await task` は `$yuzuUnbox(await $yuzuPromise(task))` へ展開され、同期的にアンボックスするため、`val` が `Task<T, E>` であっても `{ then: (Int) -> Int }` であっても ECMAScript による自動同化・チェック例外漏洩・デッドロックが一切起きません。
+  - `$yuzuTask` が生成時に `.catch(() => {})` を付与するため、未待機タスクが失敗しても Node.js の `unhandledRejection` が発火しません（後から `$yuzuUnbox(await $yuzuPromise(task))` を実行すれば元の `$yuzuThrow` が正確に再スローされます）。
+- **外部 JS 境界の相互運用**:
+  - ファイルルートの `pub async fn` は、Yuzu モジュール間呼び出し用の内部エクスポート `$yuzu_async_<id>`（`$yuzuTask` 返却）に加えて、外部 JS 呼び出し元向けに標準の `export async function <name>(...) { return $yuzuUnbox(await $yuzuPromise($yuzu_async_<id>(...))); }` を出力します。
+  - `extern async fn` および `Task<T, E>` を返す同期 `extern fn` は、外部 JS Promise を `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡します。また `WithCtx` / `async` コールバック引数には自動で `$ctx` 転送・アンラップアダプタを挿入します。
 
 ### 4.2 `extern` FFI 境界の変換
 仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換ラッパへ落とす：

@@ -286,8 +286,8 @@ pub fn resolve_project(
 
         // Pass 1: collect all module-level items recursively
         r.collect_items(&hir.root_items, ScopeOwner::File(file_id));
-        // Pass 2: process `from ... use` and local `use` / `pub use`
-        r.process_uses(&hir.root_items, ScopeOwner::File(file_id));
+        // Pass 2: process `from ... use` first, then converge local `use` / `pub use` to fixed point
+        r.process_uses_fixed_point(&hir.root_items, ScopeOwner::File(file_id));
         // Pass 3: resolve all item bodies, signatures, and type annotations
         r.resolve_items(&hir.root_items);
 
@@ -783,26 +783,52 @@ impl FileResolver<'_> {
         }
     }
 
-    fn process_uses(&mut self, items: &[ItemId], owner: ScopeOwner) {
+    fn process_uses_fixed_point(&mut self, items: &[ItemId], owner: ScopeOwner) {
+        // First process all external `from "..." use ...` declarations across all inline mods.
+        self.process_external_uses(items, owner);
+        // Then converge local `use` / `pub use` to a fixed point so forward declarations across
+        // sibling or nested inline modules resolve regardless of declaration order.
+        let mut resolved_bindings: FxIndexSet<(ItemId, usize)> = fx_index_set();
+        loop {
+            let mut progress = false;
+            self.process_local_uses(items, owner, &mut resolved_bindings, false, &mut progress);
+            if !progress {
+                break;
+            }
+        }
+        // Final diagnostic pass for any still-unresolved local `use` bindings.
+        let mut dummy_progress = false;
+        self.process_local_uses(
+            items,
+            owner,
+            &mut resolved_bindings,
+            true,
+            &mut dummy_progress,
+        );
+    }
+
+    fn process_external_uses(&mut self, items: &[ItemId], owner: ScopeOwner) {
         for &item_id in items {
             let item = &self.hir.items[item_id];
             match &item.kind {
                 ItemKind::Mod(m) => {
                     if let Some(&mod_def) = self.item_defs.get(&item_id) {
                         self.scope_stack.push(ScopeOwner::InlineMod(mod_def));
-                        self.process_uses(&m.items, ScopeOwner::InlineMod(mod_def));
+                        self.process_external_uses(&m.items, ScopeOwner::InlineMod(mod_def));
                         self.scope_stack.pop();
                     }
                 }
                 ItemKind::Use(u) => {
+                    let Some(spec) = &u.from else {
+                        continue;
+                    };
                     let item_span = self.hir.source_map.item_span(item_id);
                     let spec_span = u
                         .from_range
                         .map_or(item_span, |r| Span::new(self.hir.file, r));
-                    if let Some(spec) = &u.from {
-                        match classify_specifier(spec) {
-                            SpecifierKind::Npm(_) => {
-                                self.state.diagnostics.push(
+                    match classify_specifier(spec) {
+                        SpecifierKind::Npm(_) => {
+                            self.state.diagnostics.push(
                                     Diagnostic::error(
                                         ErrorCode::E0205,
                                         format!(
@@ -811,102 +837,78 @@ impl FileResolver<'_> {
                                     )
                                     .with_primary_label(spec_span, "use `from \"npm:...\" extern { ... }` instead"),
                                 );
-                            }
-                            SpecifierKind::Std(mod_name) => {
-                                let Some(std_mod) = StdModule::from_name(mod_name) else {
-                                    self.state.diagnostics.push(
-                                        Diagnostic::error(
-                                            ErrorCode::E0204,
-                                            format!(
-                                                "unknown standard library module `std:{mod_name}`"
-                                            ),
-                                        )
-                                        .with_primary_label(spec_span, "unknown `std:` module"),
-                                    );
-                                    continue;
-                                };
-                                for binding in &u.bindings {
-                                    let bspan = Span::new(self.hir.file, binding.range);
-                                    if binding.is_namespace {
-                                        let orig_opt =
-                                            binding.path.first().map(|&s| self.interner.resolve(s));
-                                        if let Some(orig) = orig_opt
-                                            && let Some(ty) = StdBuiltinType::lookup(std_mod, orig)
-                                        {
-                                            self.insert_std_type(
-                                                owner,
-                                                binding.alias,
-                                                ty,
-                                                item.visibility,
-                                                bspan,
-                                            );
-                                        } else if let Some(orig) = orig_opt
-                                            && let Some(func) =
-                                                StdBuiltinFn::lookup_in_std(std_mod, orig)
-                                        {
-                                            self.insert_std_fn(
-                                                owner,
-                                                binding.alias,
-                                                func,
-                                                item.visibility,
-                                                bspan,
-                                            );
-                                        } else {
-                                            self.insert_std_mod(
-                                                owner,
-                                                binding.alias,
-                                                std_mod,
-                                                item.visibility,
-                                                bspan,
-                                            );
-                                        }
-                                    } else if binding.path.len() == 1 {
-                                        let orig = self.interner.resolve(binding.path[0]);
-                                        if let Some(ty) = StdBuiltinType::lookup(std_mod, orig) {
-                                            self.insert_std_type(
-                                                owner,
-                                                binding.alias,
-                                                ty,
-                                                item.visibility,
-                                                bspan,
-                                            );
-                                        } else if let Some(func) =
+                        }
+                        SpecifierKind::Std(mod_name) => {
+                            let Some(std_mod) = StdModule::from_name(mod_name) else {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0204,
+                                        format!("unknown standard library module `std:{mod_name}`"),
+                                    )
+                                    .with_primary_label(spec_span, "unknown `std:` module"),
+                                );
+                                continue;
+                            };
+                            for binding in &u.bindings {
+                                let bspan = Span::new(self.hir.file, binding.range);
+                                if binding.is_namespace {
+                                    let orig_opt =
+                                        binding.path.first().map(|&s| self.interner.resolve(s));
+                                    if let Some(orig) = orig_opt
+                                        && let Some(ty) = StdBuiltinType::lookup(std_mod, orig)
+                                    {
+                                        self.insert_std_type(
+                                            owner,
+                                            binding.alias,
+                                            ty,
+                                            item.visibility,
+                                            bspan,
+                                        );
+                                    } else if let Some(orig) = orig_opt
+                                        && let Some(func) =
                                             StdBuiltinFn::lookup_in_std(std_mod, orig)
-                                        {
-                                            self.insert_std_fn(
-                                                owner,
-                                                binding.alias,
-                                                func,
-                                                item.visibility,
-                                                bspan,
-                                            );
-                                        } else {
-                                            self.state.diagnostics.push(
-                                                Diagnostic::error(
-                                                    ErrorCode::E0200,
-                                                    format!(
-                                                        "`{orig}` not found in `std:{mod_name}`"
-                                                    ),
-                                                )
-                                                .with_primary_label(
-                                                    bspan,
-                                                    "unresolved standard library item",
-                                                ),
-                                            );
-                                        }
+                                    {
+                                        self.insert_std_fn(
+                                            owner,
+                                            binding.alias,
+                                            func,
+                                            item.visibility,
+                                            bspan,
+                                        );
                                     } else {
-                                        let full: Vec<&str> = binding
-                                            .path
-                                            .iter()
-                                            .map(|s| self.interner.resolve(*s))
-                                            .collect();
+                                        self.insert_std_mod(
+                                            owner,
+                                            binding.alias,
+                                            std_mod,
+                                            item.visibility,
+                                            bspan,
+                                        );
+                                    }
+                                } else if binding.path.len() == 1 {
+                                    let orig = self.interner.resolve(binding.path[0]);
+                                    if let Some(ty) = StdBuiltinType::lookup(std_mod, orig) {
+                                        self.insert_std_type(
+                                            owner,
+                                            binding.alias,
+                                            ty,
+                                            item.visibility,
+                                            bspan,
+                                        );
+                                    } else if let Some(func) =
+                                        StdBuiltinFn::lookup_in_std(std_mod, orig)
+                                    {
+                                        self.insert_std_fn(
+                                            owner,
+                                            binding.alias,
+                                            func,
+                                            item.visibility,
+                                            bspan,
+                                        );
+                                    } else {
                                         self.state.diagnostics.push(
                                             Diagnostic::error(
                                                 ErrorCode::E0200,
-                                                format!(
-                                                    "`{}` not found in `std:{mod_name}`",
-                                                    full.join("::")
-                                                ),
+                                                format!("`{orig}` not found in `std:{mod_name}`"),
                                             )
                                             .with_primary_label(
                                                 bspan,
@@ -914,189 +916,243 @@ impl FileResolver<'_> {
                                             ),
                                         );
                                     }
-                                }
-                            }
-                            SpecifierKind::Invalid => {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0003,
-                                        format!("invalid module specifier `{spec}`"),
-                                    )
-                                    .with_primary_label(
-                                        spec_span,
-                                        "expected `./*.yuzu`, `../*.yuzu`, `#/*.yuzu`, or `std:*`",
-                                    ),
-                                );
-                            }
-                            SpecifierKind::Relative(_) | SpecifierKind::Rooted(_) => {
-                                let Some(&target_file) =
-                                    self.import_map.get(&(self.hir.file, spec.clone()))
-                                else {
-                                    // Driver already emits E0001 if file failed to load, or emit E0003 if standalone
+                                } else {
+                                    let full: Vec<&str> = binding
+                                        .path
+                                        .iter()
+                                        .map(|s| self.interner.resolve(*s))
+                                        .collect();
                                     self.state.diagnostics.push(
                                         Diagnostic::error(
-                                            ErrorCode::E0001,
-                                            format!("cannot resolve module file `{spec}`"),
+                                            ErrorCode::E0200,
+                                            format!(
+                                                "`{}` not found in `std:{mod_name}`",
+                                                full.join("::")
+                                            ),
                                         )
-                                        .with_primary_label(spec_span, "module file not found"),
+                                        .with_primary_label(
+                                            bspan,
+                                            "unresolved standard library item",
+                                        ),
                                     );
-                                    continue;
-                                };
-                                for binding in &u.bindings {
-                                    let bspan = Span::new(self.hir.file, binding.range);
-                                    if binding.is_namespace {
-                                        if let Some(&root_def) =
-                                            self.state.file_root_defs.get(&target_file)
-                                        {
+                                }
+                            }
+                        }
+                        SpecifierKind::Invalid => {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0003,
+                                    format!("invalid module specifier `{spec}`"),
+                                )
+                                .with_primary_label(
+                                    spec_span,
+                                    "expected `./*.yuzu`, `../*.yuzu`, `#/*.yuzu`, or `std:*`",
+                                ),
+                            );
+                        }
+                        SpecifierKind::Relative(_) | SpecifierKind::Rooted(_) => {
+                            let Some(&target_file) =
+                                self.import_map.get(&(self.hir.file, spec.clone()))
+                            else {
+                                // Driver already emits E0001 if file failed to load, or emit E0003 if standalone
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0001,
+                                        format!("cannot resolve module file `{spec}`"),
+                                    )
+                                    .with_primary_label(spec_span, "module file not found"),
+                                );
+                                continue;
+                            };
+                            for binding in &u.bindings {
+                                let bspan = Span::new(self.hir.file, binding.range);
+                                if binding.is_namespace {
+                                    if let Some(&root_def) =
+                                        self.state.file_root_defs.get(&target_file)
+                                    {
+                                        self.insert_use_binding(
+                                            Reexport {
+                                                owner,
+                                                target_kind: DefKind::FileMod,
+                                                target_id: root_def,
+                                                alias: binding.alias,
+                                                visibility: item.visibility,
+                                                from_file: Some(target_file),
+                                                is_namespace: true,
+                                            },
+                                            bspan,
+                                        );
+                                    }
+                                } else if let Some(target) =
+                                    self.resolve_in_external_file(target_file, &binding.path, bspan)
+                                {
+                                    match target {
+                                        ResolvedTarget::Def(kind, target_id) => {
+                                            let (from_file, is_namespace) = if kind
+                                                == DefKind::FileMod
+                                            {
+                                                (
+                                                    Some(
+                                                        self.state.defs[target_id.0 as usize].file,
+                                                    ),
+                                                    true,
+                                                )
+                                            } else {
+                                                (Some(target_file), false)
+                                            };
                                             self.insert_use_binding(
                                                 Reexport {
                                                     owner,
-                                                    target_kind: DefKind::FileMod,
-                                                    target_id: root_def,
+                                                    target_kind: kind,
+                                                    target_id,
                                                     alias: binding.alias,
                                                     visibility: item.visibility,
-                                                    from_file: Some(target_file),
-                                                    is_namespace: true,
+                                                    from_file,
+                                                    is_namespace,
                                                 },
                                                 bspan,
                                             );
                                         }
-                                    } else if let Some(target) = self.resolve_in_external_file(
-                                        target_file,
-                                        &binding.path,
-                                        bspan,
-                                    ) {
-                                        match target {
-                                            ResolvedTarget::Def(kind, target_id) => {
-                                                let (from_file, is_namespace) = if kind
-                                                    == DefKind::FileMod
-                                                {
-                                                    (
-                                                        Some(
-                                                            self.state.defs[target_id.0 as usize]
-                                                                .file,
-                                                        ),
-                                                        true,
-                                                    )
-                                                } else {
-                                                    (Some(target_file), false)
-                                                };
-                                                self.insert_use_binding(
-                                                    Reexport {
-                                                        owner,
-                                                        target_kind: kind,
-                                                        target_id,
-                                                        alias: binding.alias,
-                                                        visibility: item.visibility,
-                                                        from_file,
-                                                        is_namespace,
-                                                    },
-                                                    bspan,
-                                                );
-                                            }
-                                            ResolvedTarget::StdMod(m) => {
-                                                self.insert_std_mod(
-                                                    owner,
-                                                    binding.alias,
-                                                    m,
-                                                    item.visibility,
-                                                    bspan,
-                                                );
-                                            }
-                                            ResolvedTarget::StdType(t) => {
-                                                self.insert_std_type(
-                                                    owner,
-                                                    binding.alias,
-                                                    t,
-                                                    item.visibility,
-                                                    bspan,
-                                                );
-                                            }
-                                            ResolvedTarget::StdFn(f) => {
-                                                self.insert_std_fn(
-                                                    owner,
-                                                    binding.alias,
-                                                    f,
-                                                    item.visibility,
-                                                    bspan,
-                                                );
-                                            }
+                                        ResolvedTarget::StdMod(m) => {
+                                            self.insert_std_mod(
+                                                owner,
+                                                binding.alias,
+                                                m,
+                                                item.visibility,
+                                                bspan,
+                                            );
+                                        }
+                                        ResolvedTarget::StdType(t) => {
+                                            self.insert_std_type(
+                                                owner,
+                                                binding.alias,
+                                                t,
+                                                item.visibility,
+                                                bspan,
+                                            );
+                                        }
+                                        ResolvedTarget::StdFn(f) => {
+                                            self.insert_std_fn(
+                                                owner,
+                                                binding.alias,
+                                                f,
+                                                item.visibility,
+                                                bspan,
+                                            );
                                         }
                                     }
                                 }
                             }
                         }
-                    } else {
-                        // Local `use` / `pub use` starting from current lexical scope
-                        for binding in &u.bindings {
-                            let bspan = Span::new(self.hir.file, binding.range);
-                            if let Some((target, target_vis, def_span)) =
-                                self.resolve_use_target(&binding.path, bspan)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn process_local_uses(
+        &mut self,
+        items: &[ItemId],
+        owner: ScopeOwner,
+        resolved_bindings: &mut FxIndexSet<(ItemId, usize)>,
+        emit_errors: bool,
+        progress: &mut bool,
+    ) {
+        for &item_id in items {
+            let item = &self.hir.items[item_id];
+            match &item.kind {
+                ItemKind::Mod(m) => {
+                    if let Some(&mod_def) = self.item_defs.get(&item_id) {
+                        self.scope_stack.push(ScopeOwner::InlineMod(mod_def));
+                        self.process_local_uses(
+                            &m.items,
+                            ScopeOwner::InlineMod(mod_def),
+                            resolved_bindings,
+                            emit_errors,
+                            progress,
+                        );
+                        self.scope_stack.pop();
+                    }
+                }
+                ItemKind::Use(u) if u.from.is_none() => {
+                    // Local `use` / `pub use` starting from current lexical scope
+                    for (idx, binding) in u.bindings.iter().enumerate() {
+                        if resolved_bindings.contains(&(item_id, idx)) {
+                            continue;
+                        }
+                        let bspan = Span::new(self.hir.file, binding.range);
+                        let diag_mark = self.state.diagnostics.len();
+                        let res = self.resolve_use_target(&binding.path, bspan);
+                        if !emit_errors && res.is_none() {
+                            self.state.diagnostics.truncate(diag_mark);
+                            continue;
+                        }
+                        if let Some((target, target_vis, def_span)) = res {
+                            resolved_bindings.insert((item_id, idx));
+                            *progress = true;
+                            // Disallow `pub use` of a private item in the same scope
+                            if item.visibility == Visibility::Public
+                                && target_vis == Visibility::Private
                             {
-                                // Disallow `pub use` of a private item in the same scope
-                                if item.visibility == Visibility::Public
-                                    && target_vis == Visibility::Private
-                                {
-                                    self.state.diagnostics.push(
-                                        Diagnostic::error(
-                                            ErrorCode::E0208,
-                                            format!(
-                                                "cannot re-export private item `{}` with `pub use`",
-                                                self.interner.resolve(binding.alias)
-                                            ),
-                                        )
-                                        .with_primary_label(bspan, "private item re-exported here")
-                                        .with_secondary_label(def_span, "defined as private here"),
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0208,
+                                        format!(
+                                            "cannot re-export private item `{}` with `pub use`",
+                                            self.interner.resolve(binding.alias)
+                                        ),
+                                    )
+                                    .with_primary_label(bspan, "private item re-exported here")
+                                    .with_secondary_label(def_span, "defined as private here"),
+                                );
+                            }
+                            match target {
+                                ResolvedTarget::Def(kind, target_id) => {
+                                    let (from_file, is_namespace) = if kind == DefKind::FileMod {
+                                        (Some(self.state.defs[target_id.0 as usize].file), true)
+                                    } else {
+                                        (None, false)
+                                    };
+                                    self.insert_use_binding(
+                                        Reexport {
+                                            owner,
+                                            target_kind: kind,
+                                            target_id,
+                                            alias: binding.alias,
+                                            visibility: item.visibility,
+                                            from_file,
+                                            is_namespace,
+                                        },
+                                        bspan,
                                     );
                                 }
-                                match target {
-                                    ResolvedTarget::Def(kind, target_id) => {
-                                        let (from_file, is_namespace) = if kind == DefKind::FileMod
-                                        {
-                                            (Some(self.state.defs[target_id.0 as usize].file), true)
-                                        } else {
-                                            (None, false)
-                                        };
-                                        self.insert_use_binding(
-                                            Reexport {
-                                                owner,
-                                                target_kind: kind,
-                                                target_id,
-                                                alias: binding.alias,
-                                                visibility: item.visibility,
-                                                from_file,
-                                                is_namespace,
-                                            },
-                                            bspan,
-                                        );
-                                    }
-                                    ResolvedTarget::StdMod(m) => {
-                                        self.insert_std_mod(
-                                            owner,
-                                            binding.alias,
-                                            m,
-                                            item.visibility,
-                                            bspan,
-                                        );
-                                    }
-                                    ResolvedTarget::StdType(t) => {
-                                        self.insert_std_type(
-                                            owner,
-                                            binding.alias,
-                                            t,
-                                            item.visibility,
-                                            bspan,
-                                        );
-                                    }
-                                    ResolvedTarget::StdFn(f) => {
-                                        self.insert_std_fn(
-                                            owner,
-                                            binding.alias,
-                                            f,
-                                            item.visibility,
-                                            bspan,
-                                        );
-                                    }
+                                ResolvedTarget::StdMod(m) => {
+                                    self.insert_std_mod(
+                                        owner,
+                                        binding.alias,
+                                        m,
+                                        item.visibility,
+                                        bspan,
+                                    );
+                                }
+                                ResolvedTarget::StdType(t) => {
+                                    self.insert_std_type(
+                                        owner,
+                                        binding.alias,
+                                        t,
+                                        item.visibility,
+                                        bspan,
+                                    );
+                                }
+                                ResolvedTarget::StdFn(f) => {
+                                    self.insert_std_fn(
+                                        owner,
+                                        binding.alias,
+                                        f,
+                                        item.visibility,
+                                        bspan,
+                                    );
                                 }
                             }
                         }
@@ -1285,11 +1341,14 @@ impl FileResolver<'_> {
             );
             return None;
         };
-        let (target, mut target_vis, target_span) =
+        let (target, _, target_span) =
             self.step_target_segments(cur, vis, def_span, first, &segments[1..], span)?;
-        if let ResolvedTarget::Def(_, id) = target {
-            target_vis = self.state.defs[id.0 as usize].visibility;
-        }
+        let target_vis = match target {
+            ResolvedTarget::Def(_, id) => self.state.defs[id.0 as usize].visibility,
+            ResolvedTarget::StdMod(_) | ResolvedTarget::StdType(_) | ResolvedTarget::StdFn(_) => {
+                Visibility::Public
+            }
+        };
         Some((target, target_vis, target_span))
     }
 

@@ -71,6 +71,21 @@ pub struct ProjectCompileResult {
     pub diagnostics: Vec<Diagnostic>,
     /// Emitted JS keyed by `FileId`, paired with relative `.mjs` path under `out_dir`.
     pub emitted: FxIndexMap<FileId, (PathBuf, EmitOutput)>,
+    /// Relative JS/MJS `extern` files to copy alongside emitted modules (`(src_abs, rel_out)`).
+    pub extern_assets: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Resolve the default `--out-dir` for `yuzu build`: uses `outDir` from the nearest `yuzu.json`
+/// manifest if present and valid, falling back to `"dist"`.
+#[must_use]
+pub fn resolve_default_out_dir(input_path: &Path) -> PathBuf {
+    let abs = fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
+    if let Some(mpath) = find_manifest_path(&abs)
+        && let Ok(loaded) = load_manifest(&mpath)
+    {
+        return loaded.out_dir();
+    }
+    PathBuf::from("dist")
 }
 
 impl ProjectCompileResult {
@@ -285,6 +300,7 @@ pub fn compile_project_entry_with_budget(
     sink.sort_deterministic();
 
     let mut emitted = fx_index_map();
+    let mut extern_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
     if emit_js && !sink.has_errors() {
         let base_dir = compute_common_base_dir(&id_to_path, src_root.as_deref());
         let mut out_rel_paths: FxIndexMap<FileId, PathBuf> = fx_index_map();
@@ -294,24 +310,54 @@ pub fn compile_project_entry_with_budget(
                 .unwrap_or_else(|_| Path::new(path.file_name().unwrap_or_default()));
             let mut mjs_rel = rel.to_path_buf();
             mjs_rel.set_extension("mjs");
+            if is_reserved_std_out_path(&mjs_rel) {
+                sink.push(
+                    Diagnostic::error(
+                        ErrorCode::E0003,
+                        format!(
+                            "source file `{}` maps to reserved runtime output path `{}`",
+                            path.display(),
+                            mjs_rel.display()
+                        ),
+                    )
+                    .with_note(
+                        "rename or move this file outside the reserved `_std/` output directory",
+                    ),
+                );
+            }
             out_rel_paths.insert(fid, mjs_rel);
         }
 
-        let mut export_table = build_export_access_table(&resolved, &interner);
-        export_cross_file_specialized_privates(
-            &mut checked,
-            &resolved,
-            &mut export_table,
-            &mut interner,
-        );
-        for &fid in &order {
-            let Some(tir_mod) = checked.modules.get(&fid) else {
-                continue;
-            };
-            let cur_rel = &out_rel_paths[&fid];
-            let ctx = build_emit_context(fid, cur_rel, &out_rel_paths, &export_table);
-            let out = emit_module_with_context(tir_mod, &interner, &ctx);
-            emitted.insert(fid, (cur_rel.clone(), out));
+        if !sink.has_errors() {
+            let mut export_table = build_export_access_table(&resolved, &checked, &interner);
+            export_cross_file_specialized_privates(
+                &mut checked,
+                &resolved,
+                &mut export_table,
+                &mut interner,
+            );
+            let mut seen_assets = fx_index_set();
+            for &fid in &order {
+                let Some(tir_mod) = checked.modules.get(&fid) else {
+                    continue;
+                };
+                let cur_rel = &out_rel_paths[&fid];
+                let ctx = build_emit_context(fid, cur_rel, &out_rel_paths, &export_table);
+                let out = emit_module_with_context(tir_mod, &interner, &ctx);
+                emitted.insert(fid, (cur_rel.clone(), out));
+
+                if let Some(src_path) = id_to_path.get(&fid)
+                    && let Some(src_dir) = src_path.parent()
+                {
+                    collect_relative_extern_assets(
+                        &tir_mod.items,
+                        src_dir,
+                        cur_rel.parent().unwrap_or_else(|| Path::new("")),
+                        &mut seen_assets,
+                        &mut extern_assets,
+                    );
+                }
+            }
         }
     }
 
@@ -320,6 +366,7 @@ pub fn compile_project_entry_with_budget(
         entry_file: entry_id,
         diagnostics: sink.into_vec(),
         emitted,
+        extern_assets,
     })
 }
 
@@ -375,13 +422,33 @@ pub fn build_file_with_budget(
         }
     }
 
+    for (src_asset, rel_out) in &result.extern_assets {
+        let full_dst = out_dir.join(rel_out);
+        let same_file = fs::canonicalize(src_asset)
+            .ok()
+            .zip(fs::canonicalize(&full_dst).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same_file {
+            if let Some(parent) = full_dst.parent() {
+                fs::create_dir_all(parent).map_err(|source| DriverError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            fs::copy(src_asset, &full_dst).map_err(|source| DriverError::Io {
+                path: full_dst,
+                source,
+            })?;
+        }
+    }
+
     if any_runtime || any_core || any_async || any_json {
         let std_dir = out_dir.join("_std");
         fs::create_dir_all(&std_dir).map_err(|source| DriverError::Io {
             path: std_dir.clone(),
             source,
         })?;
-        if any_runtime || any_json {
+        if any_runtime || any_json || any_async {
             let rt_path = std_dir.join("runtime.mjs");
             fs::write(&rt_path, yuzu_std::RUNTIME_MJS).map_err(|source| DriverError::Io {
                 path: rt_path,
@@ -646,10 +713,86 @@ fn collect_def_refs_in_stmt(stmt: &yuzu_ty::TirStmt, out: &mut Vec<DefId>) {
     }
 }
 
+fn is_reserved_std_out_path(rel_path: &Path) -> bool {
+    matches!(
+        rel_path.components().next(),
+        Some(std::path::Component::Normal(c)) if c == "_std"
+    )
+}
+
+fn normalize_rel_under_root(rel: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => out.push(s),
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn collect_relative_extern_assets(
+    items: &[yuzu_ty::TirItem],
+    src_dir: &Path,
+    out_rel_dir: &Path,
+    seen: &mut FxIndexSet<PathBuf>,
+    out: &mut Vec<(PathBuf, PathBuf)>,
+) {
+    for item in items {
+        match item {
+            yuzu_ty::TirItem::Mod(m) => {
+                collect_relative_extern_assets(&m.items, src_dir, out_rel_dir, seen, out);
+            }
+            yuzu_ty::TirItem::ExternBlock(eb)
+                if eb.from.starts_with("./") || eb.from.starts_with("../") =>
+            {
+                let src_asset = src_dir.join(&eb.from);
+                if src_asset.is_file()
+                    && let Some(rel_out) = normalize_rel_under_root(&out_rel_dir.join(&eb.from))
+                    && seen.insert(rel_out.clone())
+                {
+                    out.push((src_asset, rel_out));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn build_export_access_table(
     resolved: &ResolvedProject,
+    checked: &yuzu_ty::TirProject,
     interner: &Interner,
 ) -> FxIndexMap<DefId, (FileId, String, Vec<String>)> {
+    // Root `pub async fn` and `pub extern` async/Task-returning functions emit BOTH an internal
+    // `$yuzu_async_<id>` export (returning `$yuzuTask`, immune to Promise assimilation) and a
+    // standard JS `export async function <name>` wrapper. Cross-file Yuzu callers import the
+    // internal `$yuzu_async_<id>` binding directly.
+    let mut root_async_defs = fx_index_set();
+    for tir_mod in checked.modules.values() {
+        for item in &tir_mod.items {
+            match item {
+                yuzu_ty::TirItem::Fn(f) if f.visibility == Visibility::Public && f.is_async => {
+                    root_async_defs.insert(f.def_id);
+                }
+                yuzu_ty::TirItem::ExternBlock(eb) => {
+                    for ef in &eb.fns {
+                        if ef.visibility == Visibility::Public && (ef.is_async || ef.returns_task) {
+                            root_async_defs.insert(ef.def_id);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut table = fx_index_map();
     for &file_id in &resolved.order {
         let Some(root_members) = resolved.mod_members.get(&ScopeOwner::File(file_id)) else {
@@ -659,7 +802,11 @@ fn build_export_access_table(
             if member.visibility != Visibility::Public {
                 continue;
             }
-            let root_name = interner.resolve(sym).to_owned();
+            let root_name = if root_async_defs.contains(&member.def_id) {
+                format!("$yuzu_async_{}", member.def_id.0)
+            } else {
+                interner.resolve(sym).to_owned()
+            };
             // Only record items that actually live in `file_id` (or are directly re-exported)
             table
                 .entry(member.def_id)

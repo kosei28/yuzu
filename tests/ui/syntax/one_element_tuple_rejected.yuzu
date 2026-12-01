@@ -1,0 +1,11 @@
+// mode: check-fail
+
+fn badOneElemTupleExpr() -> Int {
+  let _ = (1,); //~ ERROR E0104
+  0
+}
+
+fn badOneElemTuplePat(p: (Int, Int)) -> Int {
+  let (x,) = p; //~ ERROR E0104
+  x
+}
