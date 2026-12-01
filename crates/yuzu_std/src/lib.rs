@@ -120,6 +120,8 @@ pub enum StdBuiltinFn {
     JsonIsSafeInt,
     JsonDictEntries,
     JsonDictFromEntries,
+    JsonArrPush,
+    JsonDictPut,
 }
 
 impl StdBuiltinFn {
@@ -200,7 +202,9 @@ impl StdBuiltinFn {
             | Self::JsonStringifyRaw
             | Self::JsonIsSafeInt
             | Self::JsonDictEntries
-            | Self::JsonDictFromEntries => StdRuntimeFile::Json,
+            | Self::JsonDictFromEntries
+            | Self::JsonArrPush
+            | Self::JsonDictPut => StdRuntimeFile::Json,
             _ => StdRuntimeFile::Core,
         }
     }
@@ -225,6 +229,8 @@ impl StdBuiltinFn {
             Self::JsonIsSafeInt => "$yuzu_Json_isSafeInt",
             Self::JsonDictEntries => "$yuzu_Json_dictEntries",
             Self::JsonDictFromEntries => "$yuzu_Json_dictFromEntries",
+            Self::JsonArrPush => "$yuzu_Json_arrPush",
+            Self::JsonDictPut => "$yuzu_Json_dictPut",
             _ => "$yuzu_comptime_only",
         }
     }

@@ -51,6 +51,9 @@ fn analyze_module_with_tys(
         diagnostics,
     };
     analyzer.walk_items(&module.items);
+    for f in &module.comptime_fns {
+        analyzer.walk_fn(f);
+    }
 }
 
 struct Analyzer<'a> {
@@ -61,6 +64,19 @@ struct Analyzer<'a> {
 }
 
 impl Analyzer<'_> {
+    fn walk_fn(&mut self, f: &yuzu_ty::TirFn) {
+        if f.transparent_scopes.is_empty() {
+            self.walk_expr(&f.body);
+        } else {
+            let prev = std::mem::replace(
+                &mut self.transparent_scopes,
+                f.transparent_scopes.iter().copied().collect(),
+            );
+            self.walk_expr(&f.body);
+            self.transparent_scopes = prev;
+        }
+    }
+
     fn walk_items(&mut self, items: &[TirItem]) {
         for item in items {
             match item {
@@ -72,18 +88,7 @@ impl Analyzer<'_> {
                         .shift_remove(&ScopeOwner::InlineMod(m.def_id));
                 }
                 TirItem::Const(c) => self.walk_expr(&c.value),
-                TirItem::Fn(f) => {
-                    if f.transparent_scopes.is_empty() {
-                        self.walk_expr(&f.body);
-                    } else {
-                        let prev = std::mem::replace(
-                            &mut self.transparent_scopes,
-                            f.transparent_scopes.iter().copied().collect(),
-                        );
-                        self.walk_expr(&f.body);
-                        self.transparent_scopes = prev;
-                    }
-                }
+                TirItem::Fn(f) => self.walk_fn(f),
                 TirItem::ExternBlock(_) => {}
             }
         }

@@ -4130,3 +4130,153 @@ pub fn main() -> {
     assert_eq!(res["divergingOk"], 55);
     Ok(())
 }
+
+#[test]
+fn e2e_slice_g_comptime_ctfe_and_json_soundness() -> Result<(), Box<dyn std::error::Error>> {
+    // Verifies Slice G fixes end-to-end on Node.js:
+    // - Bug #2: `UnifyTable::unify` preserves nominal `Opaque` when binding `Infer` inside defining module.
+    // - Bug #3: CTFE `String` ordering (`<`, `<=`, `>`, `>=`) uses UTF-16 code units matching JS runtime.
+    // - Bug #5: Local `const` inside functions is registered in `comptime_env.locals`.
+    // - Bug #7: `Type::callDecl` works inside `comptime if` CTFE evaluation.
+    // - Bug #9: O(N) `Json::decode` / `Json::encode` for large `Array` & `Dict` via `$yuzu_Json_arrPush` / `$yuzu_Json_dictPut`.
+    let src = r#"
+from "std:json" use Json;
+from "std:type" use Type;
+
+comptime fn doubleCt(n: Int) -> Int {
+  n * 2
+}
+
+fn inspectAndEncode<comptime T: type>(v: T) -> { isOpaque: Bool, encoded: String, ver: Int } {
+  let isOpaque = comptime if Type::isOpaque(T) { true } else { false };
+  let ver = comptime if Type::hasDecl(T, "version") && Type::callDecl(T, "version") == 2 {
+    200
+  } else {
+    -1
+  };
+  let encoded = Json::encode<T>(v);
+  { isOpaque, encoded, ver }
+}
+
+pub mod ApiKey {
+  pub opaque type T = String;
+
+  pub comptime fn version() -> Int {
+    2
+  }
+
+  pub fn make(s: String) -> T {
+    s
+  }
+
+  pub fn toJson(_v: T) -> Json::Value {
+    #Str("REDACTED")
+  }
+
+  pub fn selfInspect(k: T) -> { isOpaque: Bool, encoded: String, ver: Int } {
+    // Inside ApiKey's defining module, inferred `T` must stay `ApiKey::T` (not expand to `String`)
+    inspectAndEncode(k)
+  }
+}
+
+// Bug #3: U+1F600 (UTF-16 0xD83D 0xDE00) < U+FF21 (UTF-16 0xFF21), even though scalar 0x1F600 > 0xFF21
+const CT_UTF16_LT: Bool = "😀" < "Ａ";
+const CT_UTF16_LE: Bool = "😀" <= "Ａ";
+const CT_UTF16_GT: Bool = "😀" > "Ａ";
+const CT_UTF16_GE: Bool = "😀" >= "Ａ";
+
+fn rtStrLt(a: String, b: String) -> Bool {
+  a < b
+}
+
+pub fn main() -> {
+  inferredOpaque: Bool,
+  inferredEncoded: String,
+  inferredVer: Int,
+  ctUtf16Lt: Bool,
+  ctUtf16Le: Bool,
+  ctUtf16Gt: Bool,
+  ctUtf16Ge: Bool,
+  rtUtf16Lt: Bool,
+  localConstBranch: Int,
+  localConstCtfe: Int,
+  arrLen: Int,
+  arrSum: Int,
+  dictHit: Int,
+} {
+  let k = ApiKey::make("super-secret");
+  let info = ApiKey::selfInspect(k);
+
+  // Bug #5: local `const` in `comptime if` and `comptime fn`
+  const BASE: Int = 5;
+  const SCALED: Int = BASE + 3;
+  let localConstBranch = comptime if SCALED == 8 { 80 } else { 0 };
+  let localConstCtfe = doubleCt(SCALED);
+
+  // Bug #9: O(N) Array & Dict JSON decode/encode (N = 2000)
+  let mut i = 0;
+  let mut arrJson = "[";
+  let mut dictJson = "{";
+  while i < 2000 {
+    if i > 0 {
+      arrJson = arrJson ++ ",";
+      dictJson = dictJson ++ ",";
+    }
+    // Keep building small strings via JSON encode of Int
+    let s = Json::encode<Int>(i);
+    arrJson = arrJson ++ s;
+    dictJson = dictJson ++ "\"k" ++ s ++ "\":" ++ s;
+    i = i + 1;
+  }
+  arrJson = arrJson ++ "]";
+  dictJson = dictJson ++ "}";
+
+  let decodedArr = Json::decode<Array<Int>>(arrJson);
+  let reencodedArr = Json::encode<Array<Int>>(decodedArr);
+  let decodedArr2 = Json::decode<Array<Int>>(reencodedArr);
+  let mut arrSum = 0;
+  for x in decodedArr2 {
+    arrSum = arrSum + x;
+  }
+
+  let decodedDict = Json::decode<Dict<String, Int>>(dictJson);
+  let reencodedDict = Json::encode<Dict<String, Int>>(decodedDict);
+  let decodedDict2 = Json::decode<Dict<String, Int>>(reencodedDict);
+  let dictHit = match Dict::get(decodedDict2, "k1999") {
+    #Some(v) => v,
+    #None => -1,
+  };
+
+  {
+    inferredOpaque: info.isOpaque,
+    inferredEncoded: info.encoded,
+    inferredVer: info.ver,
+    ctUtf16Lt: CT_UTF16_LT,
+    ctUtf16Le: CT_UTF16_LE,
+    ctUtf16Gt: CT_UTF16_GT,
+    ctUtf16Ge: CT_UTF16_GE,
+    rtUtf16Lt: rtStrLt("😀", "Ａ"),
+    localConstBranch,
+    localConstCtfe,
+    arrLen: Array::len(decodedArr2),
+    arrSum,
+    dictHit,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice_g_comptime_ctfe_and_json", src)?;
+    assert_eq!(res["inferredOpaque"], true);
+    assert_eq!(res["inferredEncoded"], "\"REDACTED\"");
+    assert_eq!(res["inferredVer"], 200);
+    assert_eq!(res["ctUtf16Lt"], true);
+    assert_eq!(res["ctUtf16Le"], true);
+    assert_eq!(res["ctUtf16Gt"], false);
+    assert_eq!(res["ctUtf16Ge"], false);
+    assert_eq!(res["rtUtf16Lt"], true);
+    assert_eq!(res["localConstBranch"], 80);
+    assert_eq!(res["localConstCtfe"], 16);
+    assert_eq!(res["arrLen"], 2000);
+    assert_eq!(res["arrSum"], 1_999_000);
+    assert_eq!(res["dictHit"], 1999);
+    Ok(())
+}

@@ -1374,6 +1374,29 @@ impl DefaultComptimeEngine {
                 let found = resolve_decl_in_type_module(host, ty, name, span, false).is_some();
                 EvalFlow::Value(ComptimeValue::Bool(found))
             }
+            StdBuiltinFn::TypeCallDecl => {
+                let Some(ty) = expect_type_val(host, args.first(), span) else {
+                    return EvalFlow::Error;
+                };
+                let Some(ComptimeValue::String(name)) = args.get(1) else {
+                    host.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "`Type::callDecl` expects a compile-time `String` declaration name",
+                        )
+                        .with_primary_label(span, "expected `String`"),
+                    );
+                    return EvalFlow::Error;
+                };
+                let Some(def_id) = resolve_decl_in_type_module(host, ty, name, span, true) else {
+                    return EvalFlow::Error;
+                };
+                let extra_args = args.get(2..).unwrap_or(&[]);
+                match self.call_comptime_fn(host, def_id, extra_args, span) {
+                    Some(v) => EvalFlow::Value(v),
+                    None => EvalFlow::Error,
+                }
+            }
             _ => {
                 host.diagnostics.push(
                     Diagnostic::error(
@@ -1491,17 +1514,21 @@ impl DefaultComptimeEngine {
             (BinaryOp::GtEq, ComptimeValue::Float(a), ComptimeValue::Float(b)) => {
                 EvalFlow::Value(ComptimeValue::Bool(a >= b))
             }
-            (BinaryOp::Lt, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a < b))
-            }
+            (BinaryOp::Lt, ComptimeValue::String(a), ComptimeValue::String(b)) => EvalFlow::Value(
+                ComptimeValue::Bool(a.encode_utf16().cmp(b.encode_utf16()).is_lt()),
+            ),
             (BinaryOp::LtEq, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a <= b))
+                EvalFlow::Value(ComptimeValue::Bool(
+                    a.encode_utf16().cmp(b.encode_utf16()).is_le(),
+                ))
             }
-            (BinaryOp::Gt, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a > b))
-            }
+            (BinaryOp::Gt, ComptimeValue::String(a), ComptimeValue::String(b)) => EvalFlow::Value(
+                ComptimeValue::Bool(a.encode_utf16().cmp(b.encode_utf16()).is_gt()),
+            ),
             (BinaryOp::GtEq, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a >= b))
+                EvalFlow::Value(ComptimeValue::Bool(
+                    a.encode_utf16().cmp(b.encode_utf16()).is_ge(),
+                ))
             }
             (BinaryOp::Lt, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
                 bigint_cmp(host, a, b, |x, y| x < y, span)
