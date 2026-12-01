@@ -1,0 +1,60 @@
+// mode: check-fail
+
+from "std:json" use Json;
+from "std:type" use Type;
+
+// Bug #1: first-class comptime-only standard builtins must emit E0503
+fn badFirstClassBuiltins() -> Int {
+  let _ = ({ Json::decode })(); //~ ERROR E0503
+  let f = Compile::error; //~ ERROR E0503
+  let _ = f("boom");
+  let _ = Type::isOpaque; //~ ERROR E0503
+  let _ = Json::encode; //~ ERROR E0503
+  0
+}
+
+// Bug #6: generic parseJson<A> / toJson<A> with unconstrained type params must emit E0502
+pub mod BadJsonOpaque {
+  pub opaque type T = String;
+
+  pub fn parseJson<A>(_v: Json::Value) -> T ! { Throw<[#Err(A)]> } {
+    "x"
+  }
+
+  pub fn toJson<A>(_v: T) -> Json::Value ! { Ask<{ tag: A }> } {
+    #Str("x")
+  }
+
+  pub fn make() -> T {
+    "x"
+  }
+}
+
+fn badGenericJsonHooks() -> Int ! { Throw<[#InvalidJson | #Err(Int)]>, Ask<{ tag: String }> } {
+  let _ = Json::decode<BadJsonOpaque::T>("\"a\""); //~ ERROR E0502
+  let _ = Json::encode<BadJsonOpaque::T>(BadJsonOpaque::make()); //~ ERROR E0502
+  0
+}
+
+// Bug #8: comptime fn bodies must undergo match exhaustiveness checking (E0410)
+comptime fn badComptimeMatch(x: [#A | #B]) -> Int {
+  match x { //~ ERROR E0410
+    #A => 1,
+  }
+}
+
+mod InlineComptimeMatch {
+  pub opaque type Flag = [#On | #Off];
+
+  comptime fn badOpaqueMatch(f: Flag) -> Int {
+    match f { //~ ERROR E0410
+      #On => 1,
+    }
+  }
+}
+
+// Round 1 Finding #2: ill-typed local `const` must not poison `comptime_env.locals` with cascading E0503
+fn badLocalConstNoCascade() -> Int {
+  const BAD: Int = "not_int"; //~ ERROR E0300
+  BAD + 1
+}

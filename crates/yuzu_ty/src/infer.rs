@@ -127,6 +127,7 @@ pub fn check_module_with_comptime(
     let tir = proj.modules.shift_remove(&hir.file).unwrap_or(TirModule {
         file: hir.file,
         items: Vec::new(),
+        comptime_fns: Vec::new(),
         reexports: Vec::new(),
         local_tys: fx_index_map(),
     });
@@ -228,6 +229,7 @@ pub fn check_project_with_comptime(
             checked_defs: fx_index_set(),
             prechecked_consts: fx_index_map(),
             prechecked_fns: fx_index_map(),
+            comptime_tir_fns: Vec::new(),
             pending_dict_key_checks: Vec::new(),
         };
         checker.transparent_scopes.insert(ScopeOwner::File(file_id));
@@ -243,6 +245,10 @@ pub fn check_project_with_comptime(
         for mut sf in spec_fns {
             checker.normalize_tir_expr(&mut sf.body);
             tir_items.push(TirItem::Fn(sf));
+        }
+        let mut comptime_fns = std::mem::take(&mut checker.comptime_tir_fns);
+        for cf in &mut comptime_fns {
+            checker.normalize_tir_expr(&mut cf.body);
         }
         checker.check_module_const_cycles(&tir_items);
 
@@ -282,6 +288,7 @@ pub fn check_project_with_comptime(
             TirModule {
                 file: file_id,
                 items: tir_items,
+                comptime_fns,
                 reexports,
                 local_tys: norm_locals,
             },
@@ -379,6 +386,7 @@ pub(crate) struct Checker<'a> {
     checked_defs: FxIndexSet<DefId>,
     prechecked_consts: FxIndexMap<DefId, TirConst>,
     prechecked_fns: FxIndexMap<DefId, TirFn>,
+    comptime_tir_fns: Vec<TirFn>,
     /// Deferred `Dict<K, V>` key validity checks flushed at the end of each checked body while
     /// its `transparent_scopes` are still active.
     pending_dict_key_checks: Vec<(TyId, Span)>,
@@ -2064,7 +2072,19 @@ impl Checker<'_> {
             }
             ItemKind::Fn(f) => {
                 let (abi, params, ret_ty, body) = self.check_fn_body_item(item_id, def_id, f);
-                if f.kind != FnKind::Comptime {
+                if f.kind == FnKind::Comptime {
+                    self.comptime_tir_fns.push(TirFn {
+                        def_id,
+                        name: f.name,
+                        visibility: item.visibility,
+                        is_async: false,
+                        abi,
+                        params,
+                        ret_ty,
+                        body,
+                        transparent_scopes: self.transparent_scopes.iter().copied().collect(),
+                    });
+                } else {
                     self.prechecked_fns.insert(
                         def_id,
                         TirFn {
@@ -3722,6 +3742,23 @@ impl Checker<'_> {
                         }
                     }
                     Res::StdFn(builtin) => {
+                        if builtin.is_comptime_only() {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0503,
+                                    "compile-time-only standard library function cannot be used as a first-class runtime value; call it directly",
+                                )
+                                .with_primary_label(
+                                    span,
+                                    "compile-time-only builtin used as value",
+                                ),
+                            );
+                            return TirExpr {
+                                ty: self.state.tys.error,
+                                span,
+                                kind: TirExprKind::Error,
+                            };
+                        }
                         let ty = self.std_builtin_ty(builtin);
                         if matches!(
                             builtin,
@@ -5893,6 +5930,7 @@ impl Checker<'_> {
             Stmt::Const(c) => {
                 let const_span = self.hir.source_map.stmt_span(stmt_id);
                 let exp = self.lower_type_expr(c.ty);
+                let diag_before = self.state.diagnostics.len();
                 let prev_ret = self.current_ret_ty.take();
                 let prev_loop = std::mem::replace(&mut self.loop_depth, 0);
                 let prev_sb = self.structural_body_expr.take();
@@ -5916,6 +5954,12 @@ impl Checker<'_> {
                 );
                 if let Some(&lid) = self.rf.stmt_locals.get(&stmt_id) {
                     self.local_tys.insert(lid, exp);
+                    if !self.in_comptime_fn_def
+                        && self.state.diagnostics.len() == diag_before
+                        && let Some(cv) = self.try_eval_comptime_expr_silent(c.value, const_span)
+                    {
+                        self.comptime_env.locals.insert(lid, cv);
+                    }
                     TirStmt::Let {
                         is_mut: false,
                         pat: TirPat::Ident(lid, c.name),
@@ -6470,6 +6514,27 @@ impl Checker<'_> {
                     effects: EffectRow::pure(),
                 })
             }
+            StdBuiltinFn::JsonArrPush => {
+                let t = self.unify.fresh_var(&mut self.state.tys);
+                let arr = self.state.tys.alloc(TyKind::Array(t));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![arr, t],
+                    ret: self.state.tys.unit,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::JsonDictPut => {
+                let k = self.unify.fresh_var(&mut self.state.tys);
+                let v = self.unify.fresh_var(&mut self.state.tys);
+                let dict = self.state.tys.alloc(TyKind::Dict(k, v));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![dict, k, v],
+                    ret: self.state.tys.unit,
+                    effects: EffectRow::pure(),
+                })
+            }
             StdBuiltinFn::CompileError => self.state.tys.alloc(TyKind::Fn {
                 is_async: false,
                 params: vec![self.state.tys.string],
@@ -6946,6 +7011,33 @@ impl Checker<'_> {
             &self.comptime_env,
             call_span,
         )
+    }
+
+    fn try_eval_comptime_expr_silent(
+        &mut self,
+        expr_id: ExprId,
+        call_span: Span,
+    ) -> Option<ComptimeValue> {
+        self.ensure_ctfe_deps_checked_for_expr(expr_id);
+        let mut scratch_diags = Vec::new();
+        let mut host = ComptimeHost {
+            hirs: self.hirs,
+            resolved: self.resolved,
+            tys: &mut self.state.tys,
+            interner: self.interner,
+            transparent_scopes: &self.transparent_scopes,
+            shorthand_record_exprs: &self.state.shorthand_record_exprs,
+            checking_defs: &self.checking_defs,
+            diagnostics: &mut scratch_diags,
+        };
+        let val = self.comptime.eval_expr_speculative(
+            &mut host,
+            self.hir.file,
+            expr_id,
+            &self.comptime_env,
+            call_span,
+        )?;
+        scratch_diags.is_empty().then_some(val)
     }
 
     fn try_eval_comptime_type_val(&mut self, expr_id: ExprId) -> Option<TyId> {
@@ -8615,7 +8707,10 @@ impl Checker<'_> {
                     };
                 };
                 let forwarded_args = &args[2..];
-                if self.state.comptime_fns.contains(&decl_def_id) {
+                if self.in_comptime_fn_def {
+                    self.ensure_ctfe_deps_checked_for_def(decl_def_id);
+                }
+                if !self.in_comptime_fn_def && self.state.comptime_fns.contains(&decl_def_id) {
                     return self.eval_comptime_fn_call(
                         decl_def_id,
                         expr_id,

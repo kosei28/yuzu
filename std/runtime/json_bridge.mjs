@@ -73,3 +73,13 @@ export function $yuzu_Json_dictEntries(map) {
 export function $yuzu_Json_dictFromEntries(entries) {
   return new Map(entries);
 }
+
+export function $yuzu_Json_arrPush(arr, val) {
+  arr.push(val);
+  return undefined;
+}
+
+export function $yuzu_Json_dictPut(map, key, val) {
+  map.set(key, val);
+  return undefined;
+}

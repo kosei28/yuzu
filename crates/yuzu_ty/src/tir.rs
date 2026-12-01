@@ -31,6 +31,8 @@ pub struct TirProject {
 pub struct TirModule {
     pub file: FileId,
     pub items: Vec<TirItem>,
+    /// Erased `comptime fn` bodies retained solely for static analysis (e.g. `match` exhaustiveness).
+    pub comptime_fns: Vec<TirFn>,
     pub reexports: Vec<TirReexport>,
     /// Final normalized types of all local variables & parameters in this module (used by `yuzu_analysis`).
     pub local_tys: FxIndexMap<LocalId, TyId>,

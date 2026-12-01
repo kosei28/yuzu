@@ -1593,6 +1593,32 @@ impl UnifyTable {
             return;
         }
 
+        // Bind inference variables before transparent `opaque type` expansion so generic/comptime
+        // calls inside an opaque type's defining module preserve nominal opaque identity (e.g. for
+        // `Type::isOpaque` and `Json::encode`/`toJson`).
+        if let TyKind::Infer(v) = tys.get(a).clone() {
+            if self.occurs_ty(tys, v, b) {
+                diagnostics.push(
+                    Diagnostic::error(ErrorCode::E0302, "infinite type detected (occurs check)")
+                        .with_primary_label(span, "cyclic type inference"),
+                );
+            } else {
+                self.ty_vars[v.0 as usize] = TyVarState::Linked(b);
+            }
+            return;
+        }
+        if let TyKind::Infer(v) = tys.get(b).clone() {
+            if self.occurs_ty(tys, v, a) {
+                diagnostics.push(
+                    Diagnostic::error(ErrorCode::E0302, "infinite type detected (occurs check)")
+                        .with_primary_label(span, "cyclic type inference"),
+                );
+            } else {
+                self.ty_vars[v.0 as usize] = TyVarState::Linked(a);
+            }
+            return;
+        }
+
         // Transparent opaque expansion inside defining module or descendant inline `mod`
         // (with exact coinductive pair guard + depth cap for recursive opaque types)
         if let TyKind::Opaque { def_id, args } = tys.get(a).clone()
@@ -1623,32 +1649,6 @@ impl UnifyTable {
         }
 
         match (tys.get(a).clone(), tys.get(b).clone()) {
-            (TyKind::Infer(v), _) => {
-                if self.occurs_ty(tys, v, b) {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0302,
-                            "infinite type detected (occurs check)",
-                        )
-                        .with_primary_label(span, "cyclic type inference"),
-                    );
-                } else {
-                    self.ty_vars[v.0 as usize] = TyVarState::Linked(b);
-                }
-            }
-            (_, TyKind::Infer(v)) => {
-                if self.occurs_ty(tys, v, a) {
-                    diagnostics.push(
-                        Diagnostic::error(
-                            ErrorCode::E0302,
-                            "infinite type detected (occurs check)",
-                        )
-                        .with_primary_label(span, "cyclic type inference"),
-                    );
-                } else {
-                    self.ty_vars[v.0 as usize] = TyVarState::Linked(a);
-                }
-            }
             (TyKind::Unit, TyKind::Unit)
             | (TyKind::Never, TyKind::Never)
             | (TyKind::Bool, TyKind::Bool)

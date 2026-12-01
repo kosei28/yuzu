@@ -553,13 +553,13 @@ impl Checker<'_> {
                         || norm_eff.throw.as_ref().is_some_and(|v| {
                             self.unify.normalize_variant_row(v).tail != RowTail::Closed
                         });
-                    if has_open_tail {
+                    if has_open_tail || !self.is_concrete_ty(parse_ty) {
                         self.state.diagnostics.push(
                             Diagnostic::error(
                                 ErrorCode::E0502,
-                                "`parseJson` cannot declare open polymorphic effect or row tails",
+                                "`parseJson` cannot have unconstrained generic parameters or open effect/row tails",
                             )
-                            .with_primary_label(span, "open effect/row tail on `parseJson`"),
+                            .with_primary_label(span, "non-concrete signature/effects on `parseJson`"),
                         );
                         return None;
                     }
@@ -759,30 +759,24 @@ impl Checker<'_> {
                 let arr_tag = self.interner.intern("Arr");
 
                 let dec_x = self.call_specialized(&elem_worker, x_lid, json_val_ty, span);
+                let push_call = self.synth_std_call(
+                    StdBuiltinFn::JsonArrPush,
+                    vec![
+                        TirExpr {
+                            ty: target_ty,
+                            span,
+                            kind: TirExprKind::Local(out_lid),
+                        },
+                        dec_x,
+                    ],
+                    self.state.tys.unit,
+                    span,
+                );
                 let loop_body = TirExpr {
                     ty: self.state.tys.unit,
                     span,
                     kind: TirExprKind::Block {
-                        stmts: vec![TirStmt::Assign {
-                            target: out_lid,
-                            value: TirExpr {
-                                ty: target_ty,
-                                span,
-                                kind: TirExprKind::Binary {
-                                    op: ResolvedBinOp::ArrayConcat,
-                                    lhs: Box::new(TirExpr {
-                                        ty: target_ty,
-                                        span,
-                                        kind: TirExprKind::Local(out_lid),
-                                    }),
-                                    rhs: Box::new(TirExpr {
-                                        ty: target_ty,
-                                        span,
-                                        kind: TirExprKind::Array(vec![dec_x]),
-                                    }),
-                                },
-                            },
-                        }],
+                        stmts: vec![TirStmt::Expr(push_call)],
                         tail: None,
                     },
                 };
@@ -792,7 +786,7 @@ impl Checker<'_> {
                     kind: TirExprKind::Block {
                         stmts: vec![
                             TirStmt::Let {
-                                is_mut: true,
+                                is_mut: false,
                                 pat: TirPat::Ident(out_lid, out_sym),
                                 value: TirExpr {
                                     ty: target_ty,
@@ -992,8 +986,8 @@ impl Checker<'_> {
                 let empty_call =
                     self.synth_std_call(StdBuiltinFn::DictEmpty, vec![], target_ty, span);
                 let dec_fv = self.call_specialized(&vw, fv_lid, json_val_ty, span);
-                let set_call = self.synth_std_call(
-                    StdBuiltinFn::DictSet,
+                let put_call = self.synth_std_call(
+                    StdBuiltinFn::JsonDictPut,
                     vec![
                         TirExpr {
                             ty: target_ty,
@@ -1007,7 +1001,7 @@ impl Checker<'_> {
                         },
                         dec_fv,
                     ],
-                    target_ty,
+                    self.state.tys.unit,
                     span,
                 );
                 let ok_body = TirExpr {
@@ -1016,7 +1010,7 @@ impl Checker<'_> {
                     kind: TirExprKind::Block {
                         stmts: vec![
                             TirStmt::Let {
-                                is_mut: true,
+                                is_mut: false,
                                 pat: TirPat::Ident(out_lid, out_sym),
                                 value: empty_call,
                             },
@@ -1030,10 +1024,7 @@ impl Checker<'_> {
                                     ty: self.state.tys.unit,
                                     span,
                                     kind: TirExprKind::Block {
-                                        stmts: vec![TirStmt::Assign {
-                                            target: out_lid,
-                                            value: set_call,
-                                        }],
+                                        stmts: vec![TirStmt::Expr(put_call)],
                                         tail: None,
                                     },
                                 },
@@ -1647,13 +1638,13 @@ impl Checker<'_> {
                         || norm_eff.throw.as_ref().is_some_and(|v| {
                             self.unify.normalize_variant_row(v).tail != RowTail::Closed
                         });
-                    if has_open_tail {
+                    if has_open_tail || !self.is_concrete_ty(fn_ty) {
                         self.state.diagnostics.push(
                             Diagnostic::error(
                                 ErrorCode::E0502,
-                                "`toJson` cannot declare open polymorphic effect or row tails",
+                                "`toJson` cannot have unconstrained generic parameters or open effect/row tails",
                             )
-                            .with_primary_label(span, "open effect/row tail on `toJson`"),
+                            .with_primary_label(span, "non-concrete signature/effects on `toJson`"),
                         );
                         return None;
                     }
@@ -1784,13 +1775,26 @@ impl Checker<'_> {
                 let arr_tag = self.interner.intern("Arr");
 
                 let enc_x = self.call_specialized(&ew, x_lid, elem_ty, span);
+                let push_call = self.synth_std_call(
+                    StdBuiltinFn::JsonArrPush,
+                    vec![
+                        TirExpr {
+                            ty: arr_json_ty,
+                            span,
+                            kind: TirExprKind::Local(out_lid),
+                        },
+                        enc_x,
+                    ],
+                    self.state.tys.unit,
+                    span,
+                );
                 Some(TirExpr {
                     ty: json_val_ty,
                     span,
                     kind: TirExprKind::Block {
                         stmts: vec![
                             TirStmt::Let {
-                                is_mut: true,
+                                is_mut: false,
                                 pat: TirPat::Ident(out_lid, out_sym),
                                 value: TirExpr {
                                     ty: arr_json_ty,
@@ -1805,26 +1809,7 @@ impl Checker<'_> {
                                     ty: self.state.tys.unit,
                                     span,
                                     kind: TirExprKind::Block {
-                                        stmts: vec![TirStmt::Assign {
-                                            target: out_lid,
-                                            value: TirExpr {
-                                                ty: arr_json_ty,
-                                                span,
-                                                kind: TirExprKind::Binary {
-                                                    op: ResolvedBinOp::ArrayConcat,
-                                                    lhs: Box::new(TirExpr {
-                                                        ty: arr_json_ty,
-                                                        span,
-                                                        kind: TirExprKind::Local(out_lid),
-                                                    }),
-                                                    rhs: Box::new(TirExpr {
-                                                        ty: arr_json_ty,
-                                                        span,
-                                                        kind: TirExprKind::Array(vec![enc_x]),
-                                                    }),
-                                                },
-                                            },
-                                        }],
+                                        stmts: vec![TirStmt::Expr(push_call)],
                                         tail: None,
                                     },
                                 },
@@ -1921,8 +1906,8 @@ impl Checker<'_> {
                 let empty_call =
                     self.synth_std_call(StdBuiltinFn::DictEmpty, vec![], obj_map_ty, span);
                 let enc_fv = self.call_specialized(&vw, fv_lid, v_ty, span);
-                let set_call = self.synth_std_call(
-                    StdBuiltinFn::DictSet,
+                let put_call = self.synth_std_call(
+                    StdBuiltinFn::JsonDictPut,
                     vec![
                         TirExpr {
                             ty: obj_map_ty,
@@ -1936,7 +1921,7 @@ impl Checker<'_> {
                         },
                         enc_fv,
                     ],
-                    obj_map_ty,
+                    self.state.tys.unit,
                     span,
                 );
                 Some(TirExpr {
@@ -1945,7 +1930,7 @@ impl Checker<'_> {
                     kind: TirExprKind::Block {
                         stmts: vec![
                             TirStmt::Let {
-                                is_mut: true,
+                                is_mut: false,
                                 pat: TirPat::Ident(out_lid, out_sym),
                                 value: empty_call,
                             },
@@ -1959,10 +1944,7 @@ impl Checker<'_> {
                                     ty: self.state.tys.unit,
                                     span,
                                     kind: TirExprKind::Block {
-                                        stmts: vec![TirStmt::Assign {
-                                            target: out_lid,
-                                            value: set_call,
-                                        }],
+                                        stmts: vec![TirStmt::Expr(put_call)],
                                         tail: None,
                                     },
                                 },
@@ -2005,7 +1987,7 @@ impl Checker<'_> {
                     self.synth_std_call(StdBuiltinFn::DictEmpty, vec![], obj_map_ty, span);
 
                 let mut stmts = vec![TirStmt::Let {
-                    is_mut: true,
+                    is_mut: false,
                     pat: TirPat::Ident(m_lid, m_sym),
                     value: empty_call,
                 }];
@@ -2031,8 +2013,8 @@ impl Checker<'_> {
                         },
                     });
                     let enc_f = self.call_specialized(&fw, f_lid, fty, span);
-                    let set_call = self.synth_std_call(
-                        StdBuiltinFn::DictSet,
+                    let put_call = self.synth_std_call(
+                        StdBuiltinFn::JsonDictPut,
                         vec![
                             TirExpr {
                                 ty: obj_map_ty,
@@ -2046,13 +2028,10 @@ impl Checker<'_> {
                             },
                             enc_f,
                         ],
-                        obj_map_ty,
+                        self.state.tys.unit,
                         span,
                     );
-                    stmts.push(TirStmt::Assign {
-                        target: m_lid,
-                        value: set_call,
-                    });
+                    stmts.push(TirStmt::Expr(put_call));
                 }
                 Some(TirExpr {
                     ty: json_val_ty,

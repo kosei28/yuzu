@@ -26,6 +26,7 @@ use yuzu_ty::{
 const MAX_SAFE_INT: i128 = 9_007_199_254_740_991;
 const MAX_COMPTIME_VALUE_NODES: usize = 65_536;
 const MAX_COMPTIME_TOTAL_NODES: usize = 524_288;
+const SPECULATIVE_STEP_CAP: u64 = 10_000;
 
 fn count_value_nodes(val: &ComptimeValue, limit: usize) -> Option<usize> {
     let mut count = 0usize;
@@ -155,6 +156,46 @@ impl ComptimeEngine for DefaultComptimeEngine {
             }
             EvalFlow::Error => None,
         }
+    }
+
+    fn eval_expr_speculative(
+        &mut self,
+        host: &mut ComptimeHost<'_>,
+        file: FileId,
+        expr_id: ExprId,
+        env: &ComptimeEnv,
+        call_span: Span,
+    ) -> Option<ComptimeValue> {
+        let saved_steps = self.budget.remaining_steps;
+        let saved_nodes = self.allocated_nodes;
+        let cap = saved_steps.min(SPECULATIVE_STEP_CAP);
+        self.budget.remaining_steps = cap;
+        let mut scratch_diags = Vec::new();
+        let mut scratch_host = ComptimeHost {
+            hirs: host.hirs,
+            resolved: host.resolved,
+            tys: host.tys,
+            interner: host.interner,
+            transparent_scopes: host.transparent_scopes,
+            shorthand_record_exprs: host.shorthand_record_exprs,
+            checking_defs: host.checking_defs,
+            diagnostics: &mut scratch_diags,
+        };
+        let mut local_env = env.clone();
+        let res =
+            match self.eval_expr_inner(&mut scratch_host, file, expr_id, &mut local_env, call_span)
+            {
+                EvalFlow::Value(v) if scratch_diags.is_empty() => Some(v),
+                _ => None,
+            };
+        if res.is_some() {
+            let used = cap.saturating_sub(self.budget.remaining_steps);
+            self.budget.remaining_steps = saved_steps.saturating_sub(used);
+        } else {
+            self.budget.remaining_steps = saved_steps;
+            self.allocated_nodes = saved_nodes;
+        }
+        res
     }
 
     fn reserve_specialization(
@@ -1374,6 +1415,29 @@ impl DefaultComptimeEngine {
                 let found = resolve_decl_in_type_module(host, ty, name, span, false).is_some();
                 EvalFlow::Value(ComptimeValue::Bool(found))
             }
+            StdBuiltinFn::TypeCallDecl => {
+                let Some(ty) = expect_type_val(host, args.first(), span) else {
+                    return EvalFlow::Error;
+                };
+                let Some(ComptimeValue::String(name)) = args.get(1) else {
+                    host.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0510,
+                            "`Type::callDecl` expects a compile-time `String` declaration name",
+                        )
+                        .with_primary_label(span, "expected `String`"),
+                    );
+                    return EvalFlow::Error;
+                };
+                let Some(def_id) = resolve_decl_in_type_module(host, ty, name, span, true) else {
+                    return EvalFlow::Error;
+                };
+                let extra_args = args.get(2..).unwrap_or(&[]);
+                match self.call_comptime_fn(host, def_id, extra_args, span) {
+                    Some(v) => EvalFlow::Value(v),
+                    None => EvalFlow::Error,
+                }
+            }
             _ => {
                 host.diagnostics.push(
                     Diagnostic::error(
@@ -1491,17 +1555,21 @@ impl DefaultComptimeEngine {
             (BinaryOp::GtEq, ComptimeValue::Float(a), ComptimeValue::Float(b)) => {
                 EvalFlow::Value(ComptimeValue::Bool(a >= b))
             }
-            (BinaryOp::Lt, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a < b))
-            }
+            (BinaryOp::Lt, ComptimeValue::String(a), ComptimeValue::String(b)) => EvalFlow::Value(
+                ComptimeValue::Bool(a.encode_utf16().cmp(b.encode_utf16()).is_lt()),
+            ),
             (BinaryOp::LtEq, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a <= b))
+                EvalFlow::Value(ComptimeValue::Bool(
+                    a.encode_utf16().cmp(b.encode_utf16()).is_le(),
+                ))
             }
-            (BinaryOp::Gt, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a > b))
-            }
+            (BinaryOp::Gt, ComptimeValue::String(a), ComptimeValue::String(b)) => EvalFlow::Value(
+                ComptimeValue::Bool(a.encode_utf16().cmp(b.encode_utf16()).is_gt()),
+            ),
             (BinaryOp::GtEq, ComptimeValue::String(a), ComptimeValue::String(b)) => {
-                EvalFlow::Value(ComptimeValue::Bool(a >= b))
+                EvalFlow::Value(ComptimeValue::Bool(
+                    a.encode_utf16().cmp(b.encode_utf16()).is_ge(),
+                ))
             }
             (BinaryOp::Lt, ComptimeValue::BigInt(a), ComptimeValue::BigInt(b)) => {
                 bigint_cmp(host, a, b, |x, y| x < y, span)
