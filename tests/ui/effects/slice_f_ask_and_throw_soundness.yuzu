@@ -1,18 +1,24 @@
 // mode: check-fail
 
-// Bug #1: flush_ask_captures must not drop polymorphic RowTail::Param
-fn forgeAsk<..R>(f: () -> Int ! { Ask<{ a: Int, ..R }> }) -> Int ! { Ask<{ a: Int }> } {
-  let g = () => f();
-  g() //~ ERROR E0401
+// Bug #1: flush_ask_captures must promote RowTail::Param(R) when `perform Ask()` links to it
+fn forgeAsk<..R>(useEnv: ({ a: Int, ..R }) -> Int) -> Int ! { Ask<{ a: Int }> } {
+  let env = perform Ask(); //~ ERROR E0401
+  useEnv(env)
 }
 
 // Bug #2: unify_effect_rows must not drop RowTail::Infer against non-Closed expected Ask tail
-fn passToPolyAsk<..R>(
+fn polyAskCaller<..Q>() -> Int ! { Ask<{ a: Int, ..Q }> } {
+  let { a } = perform Ask();
+  a
+}
+
+fn passOpenAskInferToParam<..R>(
   accept: (() -> Int ! { Ask<{ a: Int, ..R }> }) -> Int,
-  needExtra: () -> Int ! { Ask<{ a: Int, secret: String }> },
+  requireSecret: (() -> Int ! { Ask<{ a: Int, secret: String }> }) -> Int,
 ) -> Int {
-  let wrapped = () => needExtra();
-  accept(wrapped) //~ ERROR E0401
+  let f = polyAskCaller;
+  let _ = accept(f);
+  requireSecret(f) //~ ERROR E0401
 }
 
 // Bug #5: Lacks constraint on merged open Throw tail / async_task_err_ty
@@ -32,4 +38,17 @@ fn triggerLacksConflict() -> Int {
   };
   let _ = mergeThrowLacks(bad); //~ ERROR E0311
   0
+}
+
+// Round 1 Finding #1: stale RowTail::Infer after unifying common Ask fields
+fn staleAskTail<..R>(
+  _expected: () -> Int ! { Ask<{ a: { ..R }, ..R }> },
+) -> Int {
+  0
+}
+
+fn triggerStaleAskTail(
+  bad: () -> Int ! { Ask<{ a: { b: Int }, b: String }> },
+) -> Int {
+  staleAskTail(bad) //~ ERROR E0300
 }

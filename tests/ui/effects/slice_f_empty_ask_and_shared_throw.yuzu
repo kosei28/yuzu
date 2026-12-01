@@ -13,6 +13,24 @@ fn callsEmptyAskFromPure() -> {} {
   declaresEmptyAsk() //~ ERROR E0401
 }
 
+// Round 1 Finding #2a: open Ask<{ ..R }> with RowTail::Infer cannot coerce to pure
+fn polyEmptyAsk<..R>() -> {} ! { Ask<{ ..R }> } {
+  perform Ask()
+}
+
+fn takePure(f: () -> {}) -> {} {
+  f()
+}
+
+fn passPolyEmptyAskToPure() -> {} {
+  takePure(polyEmptyAsk) //~ ERROR E0401
+}
+
+// Round 1 Finding #2b: polymorphic `..E` does not exempt `perform Ask()` from requiring `Ask<{}>`
+fn forgeEmptyAsk<..E>() -> {} ! { ..E } {
+  perform Ask() //~ ERROR E0401
+}
+
 // Bug #3: shared [..E] + ! { ..E } preserves Throw into Task<Int, [#Boom]>
 fn shareParam<..E>(
   _f: () -> Int ! { ..E },

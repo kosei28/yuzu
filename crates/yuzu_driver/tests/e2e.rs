@@ -3979,8 +3979,11 @@ fn idPolyFn<..E>(f: () -> Int ! { ..E }) -> () -> Int ! { ..E } {
 }
 
 fn testFinishCallUnpinned() -> Int ! { Ask<{ v: Int }> } {
-  let g = idPolyFn(askVal);
-  g()
+  let apply = (f) => {
+    let g = idPolyFn(f);
+    g()
+  };
+  apply(askVal)
 }
 
 // Bug #7: empty `perform Ask()` returns an object (not `undefined`)

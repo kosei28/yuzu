@@ -130,6 +130,7 @@ pub enum CanonTy {
         Option<CanonRecordRow>,
         Option<CanonVariantRow>,
         EffectTail,
+        bool,
     ),
     Opaque(DefId, Vec<CanonArg>),
     Extern(DefId, Vec<CanonArg>),
@@ -754,6 +755,7 @@ impl TyInterner {
                     ask_canon,
                     throw_canon,
                     effects.tail,
+                    effects.pinned_with_ctx,
                 )
             }
             TyKind::Opaque { def_id, args } => {

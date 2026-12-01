@@ -2685,7 +2685,6 @@ impl Checker<'_> {
             && req_open_ask.is_empty()
             && let Some(aspan) = req_performed_ask
             && decl_ask.is_none()
-            && decl.tail == EffectTail::Closed
         {
             self.state.diagnostics.push(
                 Diagnostic::error(
