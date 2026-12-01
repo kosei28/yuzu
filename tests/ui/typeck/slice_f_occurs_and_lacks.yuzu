@@ -1,0 +1,27 @@
+// mode: check-fail
+
+fn same<T>(_a: T, _b: T) -> Int {
+  0
+}
+
+// Bug #10a: EffVarId occurs check (E0302)
+fn makeEffCycle<..E>(
+  _g: (() -> Int ! { ..E }, () -> Int ! { Ask<{ cb: () -> Int ! { ..E } }> }) -> Int,
+) -> Int {
+  0
+}
+
+fn triggerEffOccurs() -> Int {
+  makeEffCycle(same) //~ ERROR E0302
+}
+
+// Bug #10b: Mutual RowVarId cycle (E0302)
+fn makeMutualRow<..R1, ..R2>(
+  _g: ({ a: { ..R1 }, ..R1 }, { b: { ..R2 }, ..R2 }) -> Int,
+) -> Int {
+  0
+}
+
+fn triggerMutualRowCycle() -> Int {
+  makeMutualRow(same) //~ ERROR E0302
+}

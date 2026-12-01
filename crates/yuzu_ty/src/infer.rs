@@ -65,6 +65,8 @@ struct AmbientEffects {
     ask_open_tails: Vec<(RowTail, Span)>,
     /// Open record row inference variables created by `perform Ask()` in this scope.
     ask_capture_vars: Vec<(RowVarId, Span)>,
+    /// Span of the first `perform Ask()` (or call requiring `Ask<{}>`) in this scope.
+    performed_ask_span: Option<Span>,
     /// Raised `Throw` variant tags accumulated in the current scope.
     throw_cases: FxIndexMap<Symbol, (Option<TyId>, Span)>,
     /// Open polymorphic variant tails thrown in this scope (e.g. rethrowing `[..Rest]`).
@@ -88,6 +90,7 @@ impl AmbientEffects {
             known_ask_fields: fx_index_map(),
             ask_open_tails: Vec::new(),
             ask_capture_vars: Vec::new(),
+            performed_ask_span: None,
             throw_cases: fx_index_map(),
             throw_open_tails: Vec::new(),
             throw_capture_vars: Vec::new(),
@@ -663,7 +666,18 @@ impl Checker<'_> {
     fn collect_signatures(&mut self, items: &[ItemId]) {
         for &item_id in items {
             match &self.hir.items[item_id].kind {
-                ItemKind::Mod(m) => self.collect_signatures(&m.items),
+                ItemKind::Mod(m) => {
+                    if let Some(&mod_def) = self.rf.item_defs.get(&item_id) {
+                        let scope = ScopeOwner::InlineMod(mod_def);
+                        let inserted = self.transparent_scopes.insert(scope);
+                        self.collect_signatures(&m.items);
+                        if inserted {
+                            self.transparent_scopes.shift_remove(&scope);
+                        }
+                    } else {
+                        self.collect_signatures(&m.items);
+                    }
+                }
                 ItemKind::TypeAlias(_) => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
                         self.resolve_alias_target(def_id);
@@ -1028,7 +1042,7 @@ impl Checker<'_> {
             }
         }
 
-        EffectRow { ask, throw, tail }
+        EffectRow::new(ask, throw, tail)
     }
 
     fn collect_row_constraints(
@@ -1693,14 +1707,7 @@ impl Checker<'_> {
                             );
                             rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Error));
                             var_map.insert(tp, VariantRow::open(fx_index_map(), RowTail::Error));
-                            eff_map.insert(
-                                tp,
-                                EffectRow {
-                                    ask: None,
-                                    throw: None,
-                                    tail: EffectTail::Error,
-                                },
-                            );
+                            eff_map.insert(tp, EffectRow::new(None, None, EffectTail::Error));
                         } else {
                             ty_map.insert(tp, lowered);
                         }
@@ -1744,35 +1751,11 @@ impl Checker<'_> {
                             rec_map.insert(tp, RecordRow::open(fx_index_map(), tail));
                             var_map.insert(tp, VariantRow::open(fx_index_map(), tail));
                             let eff_tail = arg_tp.map_or(EffectTail::Error, EffectTail::Param);
-                            eff_map.insert(
-                                tp,
-                                EffectRow {
-                                    ask: None,
-                                    throw: None,
-                                    tail: eff_tail,
-                                },
-                            );
+                            eff_map.insert(tp, EffectRow::new(None, None, eff_tail));
                         }
                     }
                     None => {
                         if kind == TypeParamKind::Row {
-                            if scheme.effect_params.contains(&tp) {
-                                let ev = if pin_all_effects
-                                    || scheme.container_effect_params.contains(&tp)
-                                {
-                                    self.unify.fresh_eff_var_pinned_with_ctx()
-                                } else {
-                                    self.unify.fresh_eff_var()
-                                };
-                                eff_map.insert(
-                                    tp,
-                                    EffectRow {
-                                        ask: None,
-                                        throw: None,
-                                        tail: EffectTail::Infer(ev),
-                                    },
-                                );
-                            }
                             let rk = scheme
                                 .row_kinds
                                 .get(&tp)
@@ -1787,6 +1770,20 @@ impl Checker<'_> {
                             rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
                             var_map
                                 .insert(tp, VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
+                            if scheme.effect_params.contains(&tp) {
+                                let ev = if pin_all_effects
+                                    || scheme.container_effect_params.contains(&tp)
+                                {
+                                    self.unify.fresh_eff_var_pinned_with_ctx()
+                                } else {
+                                    self.unify.fresh_eff_var()
+                                };
+                                if scheme.row_kinds.get(&tp) == Some(&RowKind::Variant) {
+                                    self.unify.link_eff_var_throw_row(ev, rv);
+                                }
+                                eff_map
+                                    .insert(tp, EffectRow::new(None, None, EffectTail::Infer(ev)));
+                            }
                         } else {
                             let fv = self.unify.fresh_var(&mut self.state.tys);
                             ty_map.insert(tp, fv);
@@ -1798,22 +1795,6 @@ impl Checker<'_> {
             for &tp in &scheme.type_params {
                 let kind = self.resolved.type_params[tp.0 as usize].kind;
                 if kind == TypeParamKind::Row {
-                    if scheme.effect_params.contains(&tp) {
-                        let ev = if pin_all_effects || scheme.container_effect_params.contains(&tp)
-                        {
-                            self.unify.fresh_eff_var_pinned_with_ctx()
-                        } else {
-                            self.unify.fresh_eff_var()
-                        };
-                        eff_map.insert(
-                            tp,
-                            EffectRow {
-                                ask: None,
-                                throw: None,
-                                tail: EffectTail::Infer(ev),
-                            },
-                        );
-                    }
                     let rk = scheme
                         .row_kinds
                         .get(&tp)
@@ -1827,6 +1808,18 @@ impl Checker<'_> {
                     let rv = self.unify.fresh_row_var(rk, lacks);
                     rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
                     var_map.insert(tp, VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
+                    if scheme.effect_params.contains(&tp) {
+                        let ev = if pin_all_effects || scheme.container_effect_params.contains(&tp)
+                        {
+                            self.unify.fresh_eff_var_pinned_with_ctx()
+                        } else {
+                            self.unify.fresh_eff_var()
+                        };
+                        if scheme.row_kinds.get(&tp) == Some(&RowKind::Variant) {
+                            self.unify.link_eff_var_throw_row(ev, rv);
+                        }
+                        eff_map.insert(tp, EffectRow::new(None, None, EffectTail::Infer(ev)));
+                    }
                 } else {
                     let fv = self.unify.fresh_var(&mut self.state.tys);
                     ty_map.insert(tp, fv);
@@ -2387,12 +2380,18 @@ impl Checker<'_> {
             for (field, fty) in flat.fields {
                 self.record_ask_field(field, fty, span);
             }
-            if close_tails {
-                self.unify.close_record_row_var(rv);
-            } else if let RowTail::Infer(rem_rv) = flat.tail {
-                still_open.push((rem_rv, span));
-            } else if let RowTail::Param(tp) = flat.tail {
-                self.ambient.ask_open_tails.push((RowTail::Param(tp), span));
+            match flat.tail {
+                RowTail::Param(tp) => {
+                    self.ambient.ask_open_tails.push((RowTail::Param(tp), span));
+                }
+                RowTail::Infer(rem_rv) => {
+                    if close_tails {
+                        self.unify.close_record_row_var(rem_rv);
+                    } else {
+                        still_open.push((rem_rv, span));
+                    }
+                }
+                RowTail::Closed | RowTail::Error => {}
             }
         }
         still_open
@@ -2519,6 +2518,7 @@ impl Checker<'_> {
     ) {
         let flat = self.normalize_and_validate_effect_row(eff, span);
         if merge_ask && let Some(ask_row) = &flat.ask {
+            self.ambient.performed_ask_span.get_or_insert(span);
             let rec = self.unify.normalize_record_row(ask_row);
             for (k, v) in rec.fields {
                 self.record_ask_field(k, v, span);
@@ -2574,16 +2574,16 @@ impl Checker<'_> {
         // Flatten any late-linked `poly_tails` into concrete ask/throw requirements + remaining tails
         let mut req_ask = ambient.ask_fields.clone();
         let mut req_open_ask = ambient.ask_open_tails.clone();
+        let mut req_performed_ask = ambient.performed_ask_span;
         let mut req_throw = ambient.throw_cases.clone();
         let mut req_open_throw = ambient.throw_open_tails.clone();
         let mut req_poly_tails: Vec<(EffectTail, Span)> = Vec::new();
         for &(pt, pspan) in &ambient.poly_tails {
-            let resolved = self.unify.normalize_effect_row(&EffectRow {
-                ask: None,
-                throw: None,
-                tail: pt,
-            });
+            let resolved = self
+                .unify
+                .normalize_effect_row(&EffectRow::new(None, None, pt));
             if let Some(ar) = resolved.ask {
+                req_performed_ask.get_or_insert(pspan);
                 let rec = self.unify.normalize_record_row(&ar);
                 for (k, v) in rec.fields {
                     if let Some(&(prev, _)) = req_ask.get(&k) {
@@ -2626,8 +2626,14 @@ impl Checker<'_> {
                         req_throw.insert(tag, (p, pspan));
                     }
                 }
-                if let RowTail::Param(tp) = var.tail {
-                    req_open_throw.push((RowTail::Param(tp), pspan));
+                match var.tail {
+                    RowTail::Param(tp) => {
+                        req_open_throw.push((RowTail::Param(tp), pspan));
+                    }
+                    RowTail::Infer(rv) => {
+                        self.unify.close_variant_row_var(rv);
+                    }
+                    RowTail::Closed | RowTail::Error => {}
                 }
             }
             if matches!(resolved.tail, EffectTail::Param(_)) {
@@ -2674,6 +2680,22 @@ impl Checker<'_> {
                     .with_primary_label(*aspan, "polymorphic `Ask` context required here"),
                 );
             }
+        }
+        if req_ask.is_empty()
+            && req_open_ask.is_empty()
+            && let Some(aspan) = req_performed_ask
+            && decl_ask.is_none()
+        {
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0401,
+                    format!("undeclared `Ask<{{}}>` context required in `{fn_name}`"),
+                )
+                .with_primary_label(aspan, "`Ask` context required here")
+                .with_note(format!(
+                    "add `Ask<{{}}>` to the effect signature of `{fn_name}` or wrap with `provide {{}} {{ ... }}`"
+                )),
+            );
         }
         if emit_unused_warnings
             && decl.tail == EffectTail::Closed
@@ -4337,6 +4359,7 @@ impl Checker<'_> {
             Expr::PerformAsk => {
                 let rv = self.unify.fresh_row_var(RowKind::Record, fx_index_set());
                 self.ambient.ask_capture_vars.push((rv, span));
+                self.ambient.performed_ask_span.get_or_insert(span);
                 let ty = self.state.tys.alloc(TyKind::Record(RecordRow::open(
                     fx_index_map(),
                     RowTail::Infer(rv),
@@ -4409,6 +4432,11 @@ impl Checker<'_> {
             let body_head = self.expand_head(tb.ty);
             if !matches!(self.state.tys.get(body_head), TyKind::Never) {
                 self.unify(inferred_ret, tb.ty, tb.span);
+                let resolved_ret = self.unify.resolve(&self.state.tys, inferred_ret);
+                if let Some(target_rabi) = self.fn_abi_from_ty(resolved_ret) {
+                    tb = self.adapt_fn_expr(tb, &target_rabi);
+                }
+                tb.ty = resolved_ret;
             } else {
                 let resolved_ret = self.unify.resolve(&self.state.tys, inferred_ret);
                 if !matches!(self.state.tys.get(resolved_ret), TyKind::Infer(_)) {
@@ -4525,13 +4553,13 @@ impl Checker<'_> {
             }
             let mut tail = EffectTail::Closed;
             let mut reported_eff_tail_conflict = false;
+            let mut closure_performed_ask = closure_ambient.performed_ask_span;
             for (pt, pspan) in closure_ambient.poly_tails {
-                let resolved = self.unify.normalize_effect_row(&EffectRow {
-                    ask: None,
-                    throw: None,
-                    tail: pt,
-                });
+                let resolved = self
+                    .unify
+                    .normalize_effect_row(&EffectRow::new(None, None, pt));
                 if let Some(ar) = resolved.ask {
+                    closure_performed_ask.get_or_insert(pspan);
                     let rec = self.unify.normalize_record_row(&ar);
                     for (k, v) in rec.fields {
                         if let Some(&prev) = ask_fields.get(&k) {
@@ -4663,11 +4691,13 @@ impl Checker<'_> {
                     );
                 }
             }
-            let ask = (!ask_fields.is_empty() || ask_tail != RowTail::Closed)
-                .then(|| RecordRow::open(ask_fields, ask_tail));
+            let ask = (!ask_fields.is_empty()
+                || ask_tail != RowTail::Closed
+                || closure_performed_ask.is_some())
+            .then(|| RecordRow::open(ask_fields, ask_tail));
             let throw = (!throw_cases.is_empty() || throw_tail != RowTail::Closed)
                 .then(|| VariantRow::open(throw_cases, throw_tail));
-            (tir_body, EffectRow { ask, throw, tail })
+            (tir_body, EffectRow::new(ask, throw, tail))
         }
     }
 
@@ -4782,11 +4812,9 @@ impl Checker<'_> {
             .extend(inner.throw_capture_vars);
         self.ambient.throw_ty_params.extend(inner.throw_ty_params);
         for (pt, pspan) in inner.poly_tails {
-            let resolved = self.unify.normalize_effect_row(&EffectRow {
-                ask: None,
-                throw: None,
-                tail: pt,
-            });
+            let resolved = self
+                .unify
+                .normalize_effect_row(&EffectRow::new(None, None, pt));
             if let Some(ar) = resolved.ask {
                 let rec = self.unify.normalize_record_row(&ar);
                 for (field, req_ty) in rec.fields {
@@ -4978,6 +5006,9 @@ impl Checker<'_> {
         }
         self.ambient.ask_open_tails.extend(inner.ask_open_tails);
         self.ambient.ask_capture_vars.extend(open_asks);
+        if let Some(aspan) = inner.performed_ask_span {
+            self.ambient.performed_ask_span.get_or_insert(aspan);
+        }
         if inner.has_runtime_ctx {
             self.ambient.has_runtime_ctx = true;
         }
@@ -4988,12 +5019,11 @@ impl Checker<'_> {
         let mut inner_throw_capture_vars = inner.throw_capture_vars;
         let mut remaining_poly_tails: Vec<(EffectTail, Span)> = Vec::new();
         for (pt, pspan) in inner.poly_tails {
-            let resolved = self.unify.normalize_effect_row(&EffectRow {
-                ask: None,
-                throw: None,
-                tail: pt,
-            });
+            let resolved = self
+                .unify
+                .normalize_effect_row(&EffectRow::new(None, None, pt));
             if let Some(ar) = resolved.ask {
+                self.ambient.performed_ask_span.get_or_insert(pspan);
                 let rec = self.unify.normalize_record_row(&ar);
                 for (field, req_ty) in rec.fields {
                     self.record_ask_field(field, req_ty, pspan);
@@ -5829,13 +5859,15 @@ impl Checker<'_> {
                         kind: TirExprKind::Literal(Literal::Unit),
                     });
                 }
-                let val_expr = if let Some(t) = ty {
+                let (val_expr, pat_ty) = if let Some(t) = ty {
                     let exp = self.lower_type_expr(*t);
-                    self.check_expr(*value, exp)
+                    (self.check_expr(*value, exp), exp)
                 } else {
-                    self.synth_expr(*value)
+                    let v = self.synth_expr(*value);
+                    let vty = v.ty;
+                    (v, vty)
                 };
-                let tir_pat = self.bind_pat_ty(*pat, val_expr.ty, false);
+                let tir_pat = self.bind_pat_ty(*pat, pat_ty, false);
                 if let TirPat::Ident(lid, _) = &tir_pat {
                     if let Some(rabi) = self.expr_runtime_abi(&val_expr) {
                         self.local_fn_abis.insert(*lid, rabi);
@@ -6386,11 +6418,11 @@ impl Checker<'_> {
                     is_async: false,
                     params: vec![self.state.tys.string],
                     ret: jv,
-                    effects: EffectRow {
-                        ask: None,
-                        throw: Some(VariantRow::closed(cases)),
-                        tail: EffectTail::Closed,
-                    },
+                    effects: EffectRow::new(
+                        None,
+                        Some(VariantRow::closed(cases)),
+                        EffectTail::Closed,
+                    ),
                 })
             }
             StdBuiltinFn::JsonStringifyRaw => {
@@ -6561,7 +6593,8 @@ impl Checker<'_> {
                     }
                     (RowTail::Closed, EffectTail::Infer(ev)) => {
                         if !self.unify.is_eff_var_no_throw(ev) {
-                            let rv = self.unify.fresh_row_var(RowKind::Variant, fx_index_set());
+                            let lacks: FxIndexSet<Symbol> = flat.cases.keys().copied().collect();
+                            let rv = self.unify.fresh_row_var(RowKind::Variant, lacks);
                             self.unify.link_eff_var_throw_row(ev, rv);
                             flat.tail = RowTail::Infer(rv);
                         }
@@ -6733,20 +6766,35 @@ impl Checker<'_> {
                 if !is_async
                     && let Some((actual_ret_abi, r_pcount)) =
                         callee_rabi.as_ref().and_then(|s| s.ret_abi)
-                    && let Some(expected_ret_rabi) = self.fn_abi_from_ty(call_ty)
-                    && actual_ret_abi != expected_ret_rabi.abi
                 {
-                    TirExpr {
-                        ty: call_ty,
-                        span,
-                        kind: TirExprKind::EffectAdapt {
-                            inner: Box::new(call_expr),
-                            is_async: expected_ret_rabi.is_async,
-                            outer_abi: expected_ret_rabi.abi,
-                            inner_abi: actual_ret_abi,
-                            param_adapts: vec![FnParamAdapt::Pass; r_pcount],
-                            ret_adapt: None,
-                        },
+                    let call_head = self.expand_head(call_ty);
+                    let ret_uncommitted = matches!(
+                        self.state.tys.get(call_head).clone(),
+                        TyKind::Fn { ref effects, .. }
+                            if !self
+                                .unify
+                                .is_effect_row_abi_committed(&self.unify.normalize_effect_row(effects))
+                    );
+                    if actual_ret_abi == EffectAbi::WithCtx && ret_uncommitted {
+                        self.pin_fn_uncommitted_eff_var(call_ty);
+                        call_expr
+                    } else if let Some(expected_ret_rabi) = self.fn_abi_from_ty(call_ty)
+                        && actual_ret_abi != expected_ret_rabi.abi
+                    {
+                        TirExpr {
+                            ty: call_ty,
+                            span,
+                            kind: TirExprKind::EffectAdapt {
+                                inner: Box::new(call_expr),
+                                is_async: expected_ret_rabi.is_async,
+                                outer_abi: expected_ret_rabi.abi,
+                                inner_abi: actual_ret_abi,
+                                param_adapts: vec![FnParamAdapt::Pass; r_pcount],
+                                ret_adapt: None,
+                            },
+                        }
+                    } else {
+                        call_expr
                     }
                 } else {
                     call_expr
@@ -9023,13 +9071,13 @@ impl Checker<'_> {
             );
         }
         let mut eff_tail = EffectTail::Closed;
+        let mut performed_ask = ambient.performed_ask_span;
         for &(pt, pspan) in &ambient.poly_tails {
-            let resolved = self.unify.normalize_effect_row(&EffectRow {
-                ask: None,
-                throw: None,
-                tail: pt,
-            });
+            let resolved = self
+                .unify
+                .normalize_effect_row(&EffectRow::new(None, None, pt));
             if let Some(ar) = resolved.ask {
+                performed_ask.get_or_insert(pspan);
                 let flat = self.unify.normalize_record_row(&ar);
                 for (k, v) in flat.fields {
                     if let Some(&prev) = ask_fields.get(&k) {
@@ -9104,15 +9152,12 @@ impl Checker<'_> {
                 }
             }
         }
-        let ask = (!ask_fields.is_empty() || ask_tail != RowTail::Closed)
-            .then(|| RecordRow::open(ask_fields, ask_tail));
+        let ask =
+            (!ask_fields.is_empty() || ask_tail != RowTail::Closed || performed_ask.is_some())
+                .then(|| RecordRow::open(ask_fields, ask_tail));
         let throw = (!throw_cases.is_empty() || throw_tail != RowTail::Closed)
             .then(|| VariantRow::open(throw_cases, throw_tail));
-        EffectRow {
-            ask,
-            throw,
-            tail: eff_tail,
-        }
+        EffectRow::new(ask, throw, eff_tail)
     }
 
     /// Assign fresh disjoint `LocalId`s to all locals introduced within an unrolled `comptime for`

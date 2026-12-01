@@ -646,7 +646,7 @@ fn canon_ty_has_depth_cap(ct: &CanonTy) -> bool {
         CanonTy::Variant(cs, _) => cs
             .iter()
             .any(|(_, opt_t)| opt_t.as_ref().is_some_and(canon_ty_has_depth_cap)),
-        CanonTy::Fn(_, ps, ret, ask, throw, _) => {
+        CanonTy::Fn(_, ps, ret, ask, throw, _, _) => {
             ps.iter().any(canon_ty_has_depth_cap)
                 || canon_ty_has_depth_cap(ret)
                 || ask.as_ref().is_some_and(canon_record_row_has_depth_cap)

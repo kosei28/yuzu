@@ -3940,3 +3940,193 @@ pub async fn main() -> {
     assert_eq!(res["mainUnhandledDecode"], 77);
     Ok(())
 }
+
+#[test]
+fn e2e_slice_f_type_system_and_effect_soundness() -> Result<(), Box<dyn std::error::Error>> {
+    // Verifies Slice F fixes end-to-end on Node.js:
+    // - Bug #4: Unannotated closure with early `return` of `WithCtx` fn + pure tail adapts ABI cleanly.
+    // - Bug #6: `finish_call_expr` returning unpinned `..?ev` polymorphic fn preserves `WithCtx` ABI.
+    // - Bug #7: Empty `perform Ask()` in `Ask<{}>` fn receives `{}` (not `undefined`).
+    // - Bug #8: Inline `mod` transparent opaque fn ABI + `Ask<OpaqueEnv>` work without false `E0300`.
+    // - Bug #11: Subset inclusion `Ask<{ b: Int }> ⊆ Ask<{ a: Int, ..R }>` via HOF.
+    // - Bug #12: Pinned `WithCtx` pure fn called via `WithCtx` container/slot executes cleanly.
+    // - Bug #13: `let x: Int = throw #Fail; x + 1` binds `x: Int` (not `Never`).
+    let src = r#"
+// Bug #4: unannotated closure returning WithCtx fn on early return and pure fn on tail
+fn askVal() -> Int ! { Ask<{ v: Int }> } {
+  let { v } = perform Ask();
+  v
+}
+
+fn pureVal() -> Int {
+  100
+}
+
+fn testEarlyReturnClosure(useAsk: Bool) -> Int ! { Ask<{ v: Int }> } {
+  let pick = (flag: Bool) => {
+    if flag {
+      return askVal;
+    }
+    pureVal
+  };
+  let f = pick(useAsk);
+  f()
+}
+
+// Bug #6: `finish_call_expr` returning an unpinned `..?ev` polymorphic function
+fn idPolyFn<..E>(f: () -> Int ! { ..E }) -> () -> Int ! { ..E } {
+  f
+}
+
+fn testFinishCallUnpinned() -> Int ! { Ask<{ v: Int }> } {
+  let apply = (f) => {
+    let g = idPolyFn(f);
+    g()
+  };
+  apply(askVal)
+}
+
+// Bug #7: empty `perform Ask()` returns an object (not `undefined`)
+fn emptyAsk() -> {} ! { Ask<{}> } {
+  perform Ask()
+}
+
+fn testEmptyAsk() -> Int {
+  provide {} {
+    let r = { ...emptyAsk(), ok: 42 };
+    r.ok
+  }
+}
+
+// Bug #8: inline `mod` transparent opaque function ABI + `Ask<OpaqueEnv>`
+mod InlineOpaque {
+  pub opaque type Env = { bonus: Int };
+  pub opaque type Getter = () -> Int ! { Ask<Env> };
+
+  pub fn makeEnv(bonus: Int) -> Env {
+    { bonus }
+  }
+
+  pub fn makeGetter() -> Getter {
+    () => {
+      let { bonus } = perform Ask();
+      bonus + 1
+    }
+  }
+
+  pub fn runGetter(g: Getter, env: Env) -> Int {
+    provide env {
+      g()
+    }
+  }
+}
+
+// Bug #11: subset inclusion `Ask<{ b: Int }> ⊆ Ask<{ a: Int, ..R }>`
+fn runWithSubset<..R>(
+  f: () -> Int ! { Ask<{ a: Int, ..R }> },
+) -> Int ! { Ask<{ a: Int, ..R }> } {
+  f()
+}
+
+fn onlyNeedsB() -> Int ! { Ask<{ b: Int }> } {
+  let { b } = perform Ask();
+  b * 3
+}
+
+fn testSubsetInclusion() -> Int {
+  provide { a: 1, b: 9 } {
+    runWithSubset(onlyNeedsB)
+  }
+}
+
+// Bug #12: pure function pinned to WithCtx in container alongside Ask function + contravariant pinned `..?ev`
+fn runWithPinnedContravariant<..E>(
+  useFn: (() -> Int ! { ..E }) -> Int,
+  f: () -> Int ! { ..E },
+) -> Int {
+  useFn(f)
+}
+
+fn testPinnedPureInContainer() -> Int {
+  let fns: Array<() -> Int ! { Ask<{ v: Int }> }> = [pureVal, askVal];
+  let sum = provide { v: 23 } {
+    let a = match Array::get(fns, 0) {
+      #Some(f) => f(),
+      #None => -1,
+    };
+    let b = match Array::get(fns, 1) {
+      #Some(f) => f(),
+      #None => -1,
+    };
+    a + b
+  };
+  let contra = runWithPinnedContravariant((cb) => cb(), pureVal);
+  sum + contra
+}
+
+// Bug #13: `let x: Int = <diverging>` binds `x: Int` (not `Never`)
+fn testDivergingLet(shouldThrow: Bool) -> Int ! { Throw<[#Stop]> } {
+  if shouldThrow {
+    let x: Int = throw #Stop;
+    let y: Int = x + 1;
+    y
+  } else {
+    55
+  }
+}
+
+pub fn main() -> {
+  earlyAsk: Int,
+  earlyPure: Int,
+  unpinnedRet: Int,
+  emptyAskOk: Int,
+  inlineOpaqueVal: Int,
+  subsetVal: Int,
+  pinnedContainerSum: Int,
+  divergingCaught: Int,
+  divergingOk: Int,
+} {
+  let earlyAsk = provide { v: 7 } { testEarlyReturnClosure(true) };
+  let earlyPure = provide { v: 7 } { testEarlyReturnClosure(false) };
+  let unpinnedRet = provide { v: 19 } { testFinishCallUnpinned() };
+  let emptyAskOk = testEmptyAsk();
+  let env = InlineOpaque::makeEnv(30);
+  let getter = InlineOpaque::makeGetter();
+  let inlineOpaqueVal = InlineOpaque::runGetter(getter, env);
+  let subsetVal = testSubsetInclusion();
+  let pinnedContainerSum = testPinnedPureInContainer();
+  let divergingCaught = try {
+    testDivergingLet(true)
+  } catch e {
+    #Stop => 88,
+  };
+  let divergingOk = try {
+    testDivergingLet(false)
+  } catch e {
+    #Stop => -1,
+  };
+  {
+    earlyAsk,
+    earlyPure,
+    unpinnedRet,
+    emptyAskOk,
+    inlineOpaqueVal,
+    subsetVal,
+    pinnedContainerSum,
+    divergingCaught,
+    divergingOk,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("slice_f_type_system_and_effect_soundness", src)?;
+    assert_eq!(res["earlyAsk"], 7);
+    assert_eq!(res["earlyPure"], 100);
+    assert_eq!(res["unpinnedRet"], 19);
+    assert_eq!(res["emptyAskOk"], 42);
+    assert_eq!(res["inlineOpaqueVal"], 31);
+    assert_eq!(res["subsetVal"], 27);
+    assert_eq!(res["pinnedContainerSum"], 223);
+    assert_eq!(res["divergingCaught"], 88);
+    assert_eq!(res["divergingOk"], 55);
+    Ok(())
+}

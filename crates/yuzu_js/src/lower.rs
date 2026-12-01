@@ -958,7 +958,7 @@ impl Emitter<'_> {
             args.push(if outer_abi == EffectAbi::WithCtx {
                 JsExpr::Ident("$ctx".to_owned())
             } else {
-                JsExpr::Undefined
+                JsExpr::Object(Vec::new())
             });
         }
         for i in 0..param_count {
@@ -1208,7 +1208,7 @@ impl Emitter<'_> {
             TirExprKind::PerformAsk => self
                 .active_ctx
                 .last()
-                .map_or(JsExpr::Undefined, |c| JsExpr::Ident(c.clone())),
+                .map_or_else(|| JsExpr::Object(Vec::new()), |c| JsExpr::Ident(c.clone())),
             TirExprKind::Await(inner) => {
                 let inner_js = self.lower_expr_to_value(inner, stmts);
                 JsExpr::Await(Box::new(inner_js))
@@ -1255,7 +1255,7 @@ impl Emitter<'_> {
                     forward_args.push(if *outer_abi == EffectAbi::WithCtx {
                         JsExpr::Ident("$ctx".to_owned())
                     } else {
-                        JsExpr::Undefined
+                        JsExpr::Object(Vec::new())
                     });
                 }
                 for (i, pa) in param_adapts.iter().enumerate() {
@@ -1512,11 +1512,10 @@ impl Emitter<'_> {
                 let mut js_args =
                     Vec::with_capacity(args.len() + usize::from(*callee_abi == EffectAbi::WithCtx));
                 if *callee_abi == EffectAbi::WithCtx {
-                    js_args.push(
-                        self.active_ctx
-                            .last()
-                            .map_or(JsExpr::Undefined, |ctx_var| JsExpr::Ident(ctx_var.clone())),
-                    );
+                    js_args.push(self.active_ctx.last().map_or_else(
+                        || JsExpr::Object(Vec::new()),
+                        |ctx_var| JsExpr::Ident(ctx_var.clone()),
+                    ));
                 }
                 js_args.extend(vals);
                 let call = JsExpr::Call {

@@ -1,0 +1,67 @@
+// mode: check-fail
+
+// Bug #1: flush_ask_captures must promote RowTail::Param(R) when `perform Ask()` links to it
+fn forgeAsk<..R>(useEnv: ({ a: Int, ..R }) -> Int) -> Int ! { Ask<{ a: Int }> } {
+  let env = perform Ask(); //~ ERROR E0401
+  useEnv(env)
+}
+
+// Bug #2: unify_effect_rows must not drop RowTail::Infer against non-Closed expected Ask tail
+fn polyAskCaller<..Q>() -> Int ! { Ask<{ a: Int, ..Q }> } {
+  let { a } = perform Ask();
+  a
+}
+
+fn passOpenAskInferToParam<..R>(
+  accept: (() -> Int ! { Ask<{ a: Int, ..R }> }) -> Int,
+  requireSecret: (() -> Int ! { Ask<{ a: Int, secret: String }> }) -> Int,
+) -> Int {
+  let f = polyAskCaller;
+  let _ = accept(f);
+  requireSecret(f) //~ ERROR E0401
+}
+
+// Bug #5: Lacks constraint on merged open Throw tail / async_task_err_ty
+async fn mergeThrowLacks<..E>(
+  f: () -> Int ! { Throw<[..E]> },
+) -> Int ! { Throw<[#Dup(Int) | ..E]> } {
+  if false {
+    throw #Dup(1);
+  }
+  f()
+}
+
+fn triggerLacksConflict() -> Int {
+  let bad = () -> Int ! { Throw<[#Dup(String)]> } => {
+    throw #Dup("oops");
+    1
+  };
+  let _ = mergeThrowLacks(bad); //~ ERROR E0311
+  0
+}
+
+// Round 1 Finding #1: stale RowTail::Infer after unifying common Ask fields
+fn staleAskTail<..R>(
+  _expected: () -> Int ! { Ask<{ a: { ..R }, ..R }> },
+) -> Int {
+  0
+}
+
+fn triggerStaleAskTail(
+  bad: () -> Int ! { Ask<{ a: { b: Int }, b: String }> },
+) -> Int {
+  staleAskTail(bad) //~ ERROR E0300
+}
+
+// Round 2 Finding #2: stale exp.tail must not overwrite EffVarId linked during Ask overlap unification
+fn staleEffTail<..E>(
+  f: () -> Int ! { Ask<{ takeCb: (() -> Int ! { ..E }) -> Int }>, ..E },
+) -> Int ! { Ask<{ takeCb: (() -> Int ! { ..E }) -> Int }>, ..E } {
+  f()
+}
+
+fn triggerStaleEffTail(
+  act: () -> Int ! { Ask<{ takeCb: (() -> Int ! { Throw<[#Boom]> }) -> Int }> },
+) -> Int ! { Ask<{ takeCb: (() -> Int ! { Throw<[#Boom]> }) -> Int }> } {
+  staleEffTail(act) //~ ERROR E0402
+}
