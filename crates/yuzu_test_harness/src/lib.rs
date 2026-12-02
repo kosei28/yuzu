@@ -4,12 +4,13 @@
 //! - Depends only on `yuzu_base` and `yuzu_diagnostics`.
 //!
 //! # Postconditions
-//! - Parses structured file directives (`// mode: ...`, `// expect-error: ...`) and inline
-//!   line annotations (`//~ ERROR E0xxx: ...`) and validates emitted diagnostics against them.
+//! - Parses structured file directives (`// mode: ...`, `// expect-error: ...`,
+//!   `// forbid-error: ...`) and inline line annotations (`//~ ERROR E0xxx: ...`) and validates
+//!   emitted diagnostics against them.
 
 #![forbid(unsafe_code)]
 
-use yuzu_base::{FileId, SourceFile};
+use yuzu_base::SourceFile;
 use yuzu_diagnostics::{Diagnostic, ErrorCode, Severity};
 
 /// Execution mode declared at the top of a UI test fixture.
@@ -34,6 +35,7 @@ pub struct ExpectedLineDiag {
 pub struct UiTestSpec {
     pub mode: UiTestMode,
     pub expected_codes: Vec<ErrorCode>,
+    pub forbidden_codes: Vec<ErrorCode>,
     pub line_expectations: Vec<ExpectedLineDiag>,
 }
 
@@ -41,6 +43,7 @@ pub struct UiTestSpec {
 pub fn parse_ui_spec(source: &str) -> Result<UiTestSpec, String> {
     let mut mode = UiTestMode::CheckPass;
     let mut expected_codes = Vec::new();
+    let mut forbidden_codes = Vec::new();
     let mut line_expectations = Vec::new();
 
     for (idx, line) in source.lines().enumerate() {
@@ -59,6 +62,12 @@ pub fn parse_ui_spec(source: &str) -> Result<UiTestSpec, String> {
                 let code = ErrorCode::parse(token)
                     .ok_or_else(|| format!("line {line_no}: unknown error code `{token}`"))?;
                 expected_codes.push(code);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("// forbid-error:") {
+            for token in rest.split([',', ' ']).filter(|s| !s.is_empty()) {
+                let code = ErrorCode::parse(token)
+                    .ok_or_else(|| format!("line {line_no}: unknown error code `{token}`"))?;
+                forbidden_codes.push(code);
             }
         }
 
@@ -87,6 +96,7 @@ pub fn parse_ui_spec(source: &str) -> Result<UiTestSpec, String> {
     Ok(UiTestSpec {
         mode,
         expected_codes,
+        forbidden_codes,
         line_expectations,
     })
 }
@@ -102,17 +112,18 @@ fn parse_optional_code_and_message(rest: &str) -> (Option<ErrorCode>, &str) {
     }
 }
 
-/// Validate compiler diagnostics against a parsed [`UiTestSpec`].
+/// Validate compiler diagnostics against a parsed [`UiTestSpec`], reporting all mismatches.
 pub fn verify_ui_diagnostics(
     spec: &UiTestSpec,
     file: &SourceFile,
     diagnostics: &[Diagnostic],
 ) -> Result<(), String> {
+    let mut errors = Vec::new();
     let has_errors = diagnostics.iter().any(|d| d.severity == Severity::Error);
     match spec.mode {
         UiTestMode::CheckPass | UiTestMode::BuildPass => {
             if has_errors {
-                return Err(format!(
+                errors.push(format!(
                     "expected pass in {:?} mode, but got {} error(s): {:?}",
                     spec.mode,
                     diagnostics
@@ -125,16 +136,28 @@ pub fn verify_ui_diagnostics(
         }
         UiTestMode::CheckFail => {
             if !has_errors {
-                return Err("expected check-fail, but compiler produced no errors".to_owned());
+                errors.push("expected check-fail, but compiler produced no errors".to_owned());
             }
         }
     }
 
     for &expected_code in &spec.expected_codes {
         if !diagnostics.iter().any(|d| d.code == expected_code) {
-            return Err(format!(
+            errors.push(format!(
                 "expected diagnostic code {expected_code}, but emitted codes were: {:?}",
                 diagnostics.iter().map(|d| d.code).collect::<Vec<_>>()
+            ));
+        }
+    }
+
+    for &forbidden_code in &spec.forbidden_codes {
+        if diagnostics.iter().any(|d| d.code == forbidden_code) {
+            errors.push(format!(
+                "forbidden diagnostic code {forbidden_code} was emitted: {:?}",
+                diagnostics
+                    .iter()
+                    .filter(|d| d.code == forbidden_code)
+                    .collect::<Vec<_>>()
             ));
         }
     }
@@ -153,47 +176,56 @@ pub fn verify_ui_diagnostics(
                 return false;
             }
             d.primary_span().is_some_and(|s| {
-                s.file == FileId::new(file.id().raw())
+                s.file == file.id()
                     && file.line_index().line_col(s.range.start()).line + 1 == exp.line
             })
         });
         if !matched {
-            return Err(format!(
-                "unmatched inline expectation at line {}: {:?}",
-                exp.line, exp
+            errors.push(format!(
+                "unmatched inline expectation at line {}: {:?} (emitted: {:?})",
+                exp.line, exp, diagnostics
             ));
         }
     }
 
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n  "))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use yuzu_base::{Span, TextRange, TextSize};
+    use yuzu_base::{FileId, Span, TextRange, TextSize};
 
     use super::*;
 
     #[test]
-    fn parses_and_verifies_check_fail_fixture() {
-        let src = "// mode: check-fail\n// expect-error: E0410\nmatch x { #A => 1 } //~ ERROR E0410: non-exhaustive\n";
+    fn parses_and_verifies_check_fail_and_forbid_error_fixture() {
+        let src = "// mode: check-fail\n// expect-error: E0410\n// forbid-error: E0503\nmatch x { #A => 1 } //~ ERROR E0410: non-exhaustive\n";
         let spec = parse_ui_spec(src).unwrap();
         assert_eq!(spec.mode, UiTestMode::CheckFail);
         assert_eq!(spec.expected_codes, vec![ErrorCode::E0410]);
+        assert_eq!(spec.forbidden_codes, vec![ErrorCode::E0503]);
         assert_eq!(spec.line_expectations.len(), 1);
-        assert_eq!(spec.line_expectations[0].line, 3);
+        assert_eq!(spec.line_expectations[0].line, 4);
 
         let file = SourceFile::new(FileId::new(0), "test.yuzu", src);
-        let line3_offset = file.line_index().line_start(2).unwrap();
+        let line4_offset = file.line_index().line_start(3).unwrap();
         let diag = Diagnostic::error(ErrorCode::E0410, "non-exhaustive match expression")
             .with_primary_label(
                 Span::new(
                     file.id(),
-                    TextRange::new(line3_offset, line3_offset + TextSize::from(5)),
+                    TextRange::new(line4_offset, line4_offset + TextSize::from(5)),
                 ),
                 "missing arm",
             );
 
-        verify_ui_diagnostics(&spec, &file, &[diag]).unwrap();
+        verify_ui_diagnostics(&spec, &file, std::slice::from_ref(&diag)).unwrap();
+
+        let forbidden = Diagnostic::error(ErrorCode::E0503, "cascading error");
+        let err = verify_ui_diagnostics(&spec, &file, &[diag, forbidden]).unwrap_err();
+        assert!(err.contains("forbidden diagnostic code E0503"), "{err}");
     }
 }

@@ -1,0 +1,446 @@
+use crate::common::run_yuzu_e2e;
+
+#[test]
+fn e2e_effects_ask_provide_throw_try_and_poly_hof_execute_on_nodejs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+fn readBase() -> Int ! { Ask<{ base: Int }> } {
+  let { base } = perform Ask();
+  base
+}
+
+fn readFactor() -> Int ! { Ask<{ factor: Int }> } {
+  let { factor } = perform Ask();
+  factor
+}
+
+fn compute(x: Int) -> Int ! {
+  Ask<{ base: Int, factor: Int }>,
+  Throw<[#Negative(Int) | #TooBig]>
+} {
+  if x < 0 {
+    throw #Negative(x);
+  }
+  if x > 100 {
+    throw #TooBig;
+  }
+  (x + readBase()) * readFactor()
+}
+
+fn mapArray<T, U, ..E>(xs: Array<T>, f: (T) -> U ! { ..E }) -> Array<U> ! { ..E } {
+  let mut out: Array<U> = [];
+  for x in xs {
+    out = out ++ [f(x)];
+  }
+  out
+}
+
+fn double(x: Int) -> Int {
+  x * 2
+}
+
+fn partialCatch(x: Int) -> Int ! { Ask<{ base: Int, factor: Int }>, Throw<[#TooBig]> } {
+  try {
+    compute(x)
+  } catch _ {
+    #Negative(n) => -n,
+  }
+}
+
+pub fn main() -> {
+  pureMapped: Array<Int>,
+  closureMapped: Array<Int>,
+  askMapped: Array<Int>,
+  nestedProvide: Int,
+  caughtNeg: Int,
+  caughtBig: Int,
+  throwInHof: Int,
+} {
+  let pureMapped = mapArray([1, 2, 3], double);
+  let closureMapped = mapArray([1, 2, 3], (n) => n + 10);
+
+  let (askMapped, nestedProvide, caughtNeg, caughtBig) = provide { base: 5, factor: 2 } {
+    let am = mapArray([1, 2, 3], (n) => n * readFactor());
+    // Partial inner provide overrides `factor` while inheriting `base` from outer `$ctx`
+    let np = provide { factor: 10 } {
+      try {
+        compute(3)
+      } catch _ {
+        _ => -1,
+      }
+    };
+    let cn = try {
+      partialCatch(-7)
+    } catch _ {
+      #TooBig => 999,
+    };
+    let cb = try {
+      partialCatch(200)
+    } catch _ {
+      #TooBig => 999,
+    };
+    (am, np, cn, cb)
+  };
+
+  let throwInHof = try {
+    let _ = mapArray([1, -4, 3], (n) => {
+      if n < 0 {
+        throw #BadItem(n);
+      }
+      n
+    });
+    0
+  } catch _ {
+    #BadItem(v) => v * 10,
+  };
+
+  {
+    pureMapped,
+    closureMapped,
+    askMapped,
+    nestedProvide,
+    caughtNeg,
+    caughtBig,
+    throwInHof,
+  }
+}
+"#;
+    // Verify 3-tier Effect ABI: pure `double` takes no `$ctx`, while `mapArray` takes `$ctx`
+    let compiled = yuzu_driver::compile_source("effects_abi.yuzu", src, true);
+    assert!(
+        !compiled.has_errors(),
+        "unexpected errors: {:?}",
+        compiled.diagnostics
+    );
+    let js = &compiled.emitted.as_ref().ok_or("no js")?.code;
+    assert!(
+        js.contains("function double(x)"),
+        "pure fn `double` must not take $ctx:\n{js}"
+    );
+    assert!(
+        js.contains("function mapArray($ctx, xs, f)"),
+        "effect-poly `mapArray` must take $ctx:\n{js}"
+    );
+
+    let res = run_yuzu_e2e("effects_and_poly_hof", src)?;
+    assert_eq!(res["pureMapped"], serde_json::json!([2, 4, 6]));
+    assert_eq!(res["closureMapped"], serde_json::json!([11, 12, 13]));
+    assert_eq!(res["askMapped"], serde_json::json!([2, 4, 6]));
+    assert_eq!(res["nestedProvide"], 80);
+    assert_eq!(res["caughtNeg"], 7);
+    assert_eq!(res["caughtBig"], 999);
+    assert_eq!(res["throwInHof"], -40);
+    Ok(())
+}
+
+#[test]
+fn e2e_async_concurrency_unhandled_rejection_guard_and_all()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:async" use Async;
+
+async fn fetchUser(id: String) -> String ! { Ask<{ prefix: String }>, Throw<[#NotFound]> } {
+  let { prefix } = perform Ask();
+  if id == "bad" {
+    throw #NotFound;
+  }
+  prefix ++ id
+}
+
+async fn fetchCart(id: String) -> Int ! { Throw<[#CartError]> } {
+  if id == "bad" {
+    throw #CartError;
+  }
+  42
+}
+
+async fn fetchNum(n: Int) -> Int {
+  n
+}
+
+async fn loadDashboard(id: String) -> { user: String, cart: Int, userAgain: String } ! {
+  Ask<{ prefix: String }>,
+  Throw<[#NotFound | #CartError]>
+} {
+  // Concurrent launch: if `userTask` rejects while `cartTask` ALSO rejects,
+  // `$yuzuSpawn` MUST prevent Node.js `--unhandled-rejections=throw` crash!
+  let userTask = fetchUser(id);
+  let cartTask = fetchCart(id);
+  let user = await userTask;
+  let userAgain = await userTask;
+  let cart = await cartTask;
+  { user, cart, userAgain }
+}
+
+pub async fn main() -> {
+  okUser: String,
+  okCart: Int,
+  okAgain: String,
+  earlyFailTag: String,
+  allNums: Array<Int>,
+} {
+  provide { prefix: "user:" } {
+    let ok = try {
+      await loadDashboard("alice")
+    } catch _ {
+      #NotFound  => { user: "none", cart: 0, userAgain: "none" },
+      #CartError => { user: "err", cart: -1, userAgain: "err" },
+    };
+
+    // Both userTask and cartTask reject concurrently; userTask is awaited first
+    let earlyFailTag = try {
+      let _ = await loadDashboard("bad");
+      "unexpected"
+    } catch _ {
+      #NotFound  => "NotFound",
+      #CartError => "CartError",
+    };
+
+    let allNums = await Async::all([fetchNum(10), fetchNum(20), fetchNum(12)]);
+
+    // Fire-and-forget background task without awaiting it
+    (async () => {
+      try {
+        let _ = await fetchUser("bad");
+      } catch _ {
+        _ => (),
+      };
+    })();
+    fetchNum(99);
+
+    {
+      okUser: ok.user,
+      okCart: ok.cart,
+      okAgain: ok.userAgain,
+      earlyFailTag,
+      allNums,
+    }
+  }
+}
+"#;
+    let res = run_yuzu_e2e("async_concurrency_and_all", src)?;
+    assert_eq!(res["okUser"], "user:alice");
+    assert_eq!(res["okCart"], 42);
+    assert_eq!(res["okAgain"], "user:alice");
+    assert_eq!(res["earlyFailTag"], "NotFound");
+    assert_eq!(res["allNums"], serde_json::json!([10, 20, 12]));
+    Ok(())
+}
+
+#[test]
+fn e2e_effect_abi_try_catch_eq_and_extern_callback_behavior()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+fn idFn<..E>(f: (Int) -> Int ! { ..E }) -> (Int) -> Int ! { ..E } {
+  f
+}
+
+fn mapArray<T, U, ..E>(xs: Array<T>, f: (T) -> U ! { ..E }) -> Array<U> ! { ..E } {
+  let mut out: Array<U> = [];
+  for x in xs {
+    out = out ++ [f(x)];
+  }
+  out
+}
+
+fn double(x: Int) -> Int {
+  x * 2
+}
+
+fn runMapper(m: (Array<Int>, (Int) -> Int) -> Array<Int>) -> Array<Int> {
+  m([1, 2], (x) => x + 1)
+}
+
+fn pureFn(x: Int) -> Int {
+  x + 1
+}
+
+fn callRec(r: { f: (Int) -> Int ! { Ask<{ k: Int }> } }) -> Int ! { Ask<{ k: Int }> } {
+  r.f(10)
+}
+
+pub fn main() -> {
+  idRes: Int,
+  runMapperRes: Array<Int>,
+  localAliasRes: Array<Int>,
+  inlineRecRes: Int,
+  caughtEq: Bool,
+  caughtVal: [#A(Int)],
+} {
+  let f = idFn((x) => x + 1);
+  let idRes = f(10);
+
+  let runMapperRes = runMapper(mapArray);
+
+  let m = mapArray;
+  let _ = m([1], double);
+  let localAliasRes = m([2], double);
+
+  let inlineRecRes = provide { k: 5 } {
+    callRec({ f: pureFn })
+  };
+
+  let caughtVal: [#A(Int)] = try {
+    throw #A(42);
+    #A(0)
+  } catch _ {
+    other => other,
+  };
+  let caughtEq = caughtVal == #A(42);
+
+  {
+    idRes,
+    runMapperRes,
+    localAliasRes,
+    inlineRecRes,
+    caughtEq,
+    caughtVal,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("effect_abi_and_eq", src)?;
+    assert_eq!(res["idRes"], 11);
+    assert_eq!(res["runMapperRes"], serde_json::json!([2, 3]));
+    assert_eq!(res["localAliasRes"], serde_json::json!([4]));
+    assert_eq!(res["inlineRecRes"], 11);
+    assert_eq!(res["caughtEq"], true);
+    assert_eq!(
+        res["caughtVal"],
+        serde_json::json!({ "type": "A", "value": 42 })
+    );
+    Ok(())
+}
+
+#[test]
+fn e2e_effect_abi_async_and_const_evaluation() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+async fn asyncId<..E>(f: (Int) -> Int ! { ..E }) -> (Int) -> Int ! { ..E } {
+  f
+}
+
+fn needAsk(x: Int) -> Int ! { Ask<{ k: Int }> } {
+  x + (perform Ask()).k
+}
+
+fn callIt<..E>(f: (Int) -> Int ! { ..E }, x: Int) -> Int ! { ..E } {
+  f(x)
+}
+
+fn runCb<..E>(cb: (Int) -> Int ! { ..E }) -> Int ! { ..E } {
+  cb(42)
+}
+
+fn invokeGeneric<A, B, ..E>(f: (A) -> B ! { ..E }, x: A) -> B ! { ..E } {
+  f(x)
+}
+
+fn runThunk<..E>(cb: () -> Int ! { ..E }) -> Int ! { ..E } {
+  cb()
+}
+
+fn needAskThunk() -> Int ! { Ask<{ k: Int }> } {
+  (perform Ask()).k
+}
+
+fn idAsk(x: Int) -> Int ! { Ask<{ k: Int }> } {
+  let _ = (perform Ask()).k;
+  x
+}
+
+async fn makePure() -> (Int) -> Int {
+  (x) => x + 1
+}
+
+async fn runAsyncMaker(
+  make: async () -> (Int) -> Int ! { Ask<{ k: Int }> },
+) -> Int ! { Ask<{ k: Int }> } {
+  let g = await make();
+  g(41)
+}
+
+async fn runPolyAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f()
+}
+
+async fn forwardPolyAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  await runPolyAsync(f)
+}
+
+const PROVIDE_ESC_CALL: Int = {
+  let mut f: () -> Int = () => 0;
+  provide { cb: () => PROVIDE_ESC_TARGET } {
+    f = (perform Ask()).cb;
+  };
+  f()
+};
+const PROVIDE_ESC_TARGET: Int = 93;
+
+pub async fn main() -> {
+  asyncIdVal: Int,
+  namedWithCtxHof: Int,
+  unannotClosureAsk: Int,
+  unannotClosurePure: Int,
+  asyncRetAdapt: Int,
+  asyncDirectCoerce: Int,
+  forwardPoly: Int,
+  provideEscForward: Int,
+  invokeRunThunkAsk: Int,
+  invokeRunThunkPure: Int,
+} {
+  let g = await asyncId((x: Int) => x);
+  let asyncIdVal = g(42);
+
+  let namedWithCtxHof = provide { k: 10 } {
+    callIt(needAsk, 5)
+  };
+
+  let hof = (cb) => runCb(cb);
+  let unannotClosureAsk = provide { k: 1 } {
+    hof(idAsk)
+  };
+  let hof2 = (cb) => runCb(cb);
+  let unannotClosurePure = hof2((x: Int) => x + 1);
+
+  let asyncRetAdapt = provide { k: 0 } {
+    await runAsyncMaker(makePure)
+  };
+
+  let coerced: async () -> (Int) -> Int ! { Ask<{ k: Int }> } = makePure;
+  let g2 = await coerced();
+  let asyncDirectCoerce = provide { k: 0 } {
+    g2(99)
+  };
+
+  let forwardPoly = await forwardPolyAsync(() => 77);
+  let invokeRunThunkAsk = provide { k: 42 } {
+    invokeGeneric(runThunk, needAskThunk)
+  };
+  let invokeRunThunkPure = invokeGeneric(runThunk, () => 99);
+
+  {
+    asyncIdVal,
+    namedWithCtxHof,
+    unannotClosureAsk,
+    unannotClosurePure,
+    asyncRetAdapt,
+    asyncDirectCoerce,
+    forwardPoly,
+    provideEscForward: PROVIDE_ESC_CALL,
+    invokeRunThunkAsk,
+    invokeRunThunkPure,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("effect_abi_async_and_const", src)?;
+    assert_eq!(res["asyncIdVal"], 42);
+    assert_eq!(res["namedWithCtxHof"], 15);
+    assert_eq!(res["unannotClosureAsk"], 42);
+    assert_eq!(res["unannotClosurePure"], 43);
+    assert_eq!(res["asyncRetAdapt"], 42);
+    assert_eq!(res["asyncDirectCoerce"], 100);
+    assert_eq!(res["forwardPoly"], 77);
+    assert_eq!(res["provideEscForward"], 93);
+    assert_eq!(res["invokeRunThunkAsk"], 42);
+    assert_eq!(res["invokeRunThunkPure"], 99);
+    Ok(())
+}

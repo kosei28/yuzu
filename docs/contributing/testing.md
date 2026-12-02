@@ -17,7 +17,7 @@
 
 ```mermaid
 flowchart TD
-    L4["Layer 4: Node.js E2E & CLI 統合テスト<br/>yuzu_driver/tests/e2e* & yuzu_cli/tests/cli.rs & tests/projects/"]
+    L4["Layer 4: Node.js E2E & CLI 統合テスト<br/>yuzu_driver/tests/e2e/ & yuzu_cli/tests/cli.rs & tests/projects/"]
     L3["Layer 3: UI 仕様準拠テスト (yuzu_test_harness)<br/>tests/ui/**/*.yuzu — エラーコード E0xxx/W0xxx と正常系検証"]
     L2["Layer 2: Property-Based テスト (proptest)<br/>Lossless CST ラウンドトリップ・クラッシュ耐性"]
     L1["Layer 1: クレート内単体テスト (cargo test)<br/>Lexer/Parser/HIR/Resolve/Unify/Comptime/Analysis/JS/Driver"]
@@ -44,8 +44,8 @@ flowchart TD
 
 ### Layer 4: Node.js E2E ＆ CLI 統合テスト
 生成された `.mjs` を **Node.js LTS（`node --unhandled-rejections=throw`）** で実実行し、実行時意味論を検証する。
-- `crates/yuzu_driver/tests/e2e*`: プリミティブ・行多相・バリアント・不透明型・`Ask`/`Throw`/`provide`/`try-catch`・`async`/`Task`/Thenable ボックス化・`extern` FFI・CTFE/`std:json`・複数ファイルプロジェクト（`tests/projects/{order_api,opaque_boundary,cycle_error}`）。
-- `crates/yuzu_cli/tests/cli.rs`: `yuzu check` / `build` / `run`、マルチバイト UTF-8 診断表示、`yuzu.json` の `outDir` 解決、相対 `extern` アセットコピー。
+- `crates/yuzu_driver/tests/e2e/`: 領域別モジュール（`core`, `types_and_rows`, `effects_and_async`, `extern_ffi`, `comptime_and_json`, `multifile_and_projects`, `codegen_and_runtime`）でプリミティブ・行多相・バリアント・不透明型・`Ask`/`Throw`/`provide`/`try-catch`・`async`/`Task`/Thenable ボックス化・`extern` FFI・CTFE/`std:json`・複数ファイルプロジェクト（`tests/projects/{order_api,opaque_boundary,cycle_error}`）を検証。
+- `crates/yuzu_cli/tests/cli.rs`: `yuzu check` / `build` / `run` / `explain`、マルチバイト UTF-8 診断表示、`--message-format json`、`--comptime-limit`、Node.js 終了コード伝播、`yuzu.json` の `outDir` 解決、相対 `extern` アセットコピー。
 
 ---
 
