@@ -141,8 +141,8 @@ export function $yuzuUnbox(res) {
   - `await task` は `$yuzuUnbox(await $yuzuPromise(task))` へ展開され、同期的にアンボックスするため、`val` が `Task<T, E>` であっても `{ then: (Int) -> Int }` であっても ECMAScript による自動同化・チェック例外漏洩・デッドロックが一切起きません。
   - `$yuzuTask` が生成時に `.catch(() => {})` を付与するため、未待機タスクが失敗しても Node.js の `unhandledRejection` が発火しません（後から `$yuzuUnbox(await $yuzuPromise(task))` を実行すれば元の `$yuzuThrow` が正確に再スローされます）。
 - **外部 JS 境界の相互運用**:
-  - ファイルルートの `pub async fn`・`pub extern` 非同期/Task 関数、およびファイルルートから `pub use` / `pub from ... use` で再エクスポートされた非同期/Task 関数は、Yuzu モジュール間呼び出し用の内部エクスポート `$yuzu_async_<id>`（`$yuzuTask` 返却）に加えて、外部 JS 呼び出し元向けに標準の `export async function <name>(...) { return $yuzuUnbox(await $yuzuPromise(...)); }` を出力します。
-  - `extern async fn` は `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡し、`Task<T, E>` を返す同期 `extern fn` は `_std/runtime.mjs` の `$yuzuFromPromise(raw, onReject)` 経由で変換します（ユーザーコード側で `const Promise = ...` とシャドーイングされてもグローバル `Promise` を安全に参照できます）。また `WithCtx` / `async` コールバック引数には自動で `$ctx` 転送・アンラップアダプタを挿入します。
+  - ファイルルートの `pub async fn`・`Task<T, E>` を返す同期 `pub fn`・`pub extern` 非同期/Task 関数、およびファイルルートから `pub use` / `pub from ... use` で再エクスポートされた非同期/Task 関数は、Yuzu モジュール間呼び出し用の内部エクスポート `$yuzu_async_<id>`（`$yuzuTask` 返却）に加えて、外部 JS 呼び出し元向けに標準の `export async function <name>(...) { return $yuzuUnbox(await $yuzuPromise(...)); }` を出力します。
+  - `extern` FFI 境界では型構造に応じた対称的な変換（`JsCoercion`）を適用します。`extern async fn` は `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡し、`Task<T, E>` の受渡しは `_std/runtime.mjs` の `$yuzuFromPromise(raw, onReject, onResolve)` / `$yuzuToPromise(x, mapOk)` 経由で変換します（ユーザーコード側で `const Promise = ...` とシャドーイングされてもグローバル `Promise` を安全に参照できます）。高階関数（`WithCtx` / `async` / `Task` 返却コールバック引数、および `extern fn` が返す JS 関数値）にも自動で `$ctx` 転送・Promise 変換・`#JsError` 捕捉アダプタを挿入します。
 
 ### 4.2 `extern` FFI 境界の変換
 仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換ラッパへ落とす：

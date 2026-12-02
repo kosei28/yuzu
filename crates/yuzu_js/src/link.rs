@@ -10,11 +10,9 @@ use yuzu_ty::{
     TirVisitor, walk_expr, walk_item,
 };
 
-use crate::extern_abi::extern_returns_task;
+use crate::extern_abi::{extern_returns_task, fn_returns_task};
 use crate::lower::{EmitContext, ExternalDefAccess};
-use crate::naming::{
-    STD_OUT_DIR_NAME, async_internal_export_name, is_dual_exported_fn, private_export_name,
-};
+use crate::naming::{STD_OUT_DIR_NAME, async_internal_export_name, private_export_name};
 
 /// Precomputed per-file [`EmitContext`]s for emitting every module in a [`TirProject`].
 #[derive(Clone, Debug)]
@@ -58,7 +56,7 @@ pub fn plan_project_links(
         for item in &tir_mod.items {
             match item {
                 TirItem::Fn(f) if f.visibility == Visibility::Public => {
-                    let root_name = if is_dual_exported_fn(f) {
+                    let root_name = if async_task_defs.contains_key(&f.def_id) {
                         async_internal_export_name(f.def_id)
                     } else {
                         interner.resolve(f.name).to_owned()
@@ -195,7 +193,7 @@ pub(crate) fn collect_async_task_defs(
     for item in items {
         match item {
             TirItem::Mod(m) => collect_async_task_defs(&m.items, tys, out),
-            TirItem::Fn(f) if f.is_async => {
+            TirItem::Fn(f) if f.is_async || fn_returns_task(f, tys) => {
                 let arity = f.params.len() + usize::from(f.abi == EffectAbi::WithCtx);
                 out.insert(f.def_id, arity);
             }

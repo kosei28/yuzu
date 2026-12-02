@@ -5,14 +5,16 @@
 
 mod render;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use yuzu_diagnostics::ErrorCode;
-use yuzu_driver::{ComptimeBudget, build_file_with_budget, compile_project_entry_with_budget};
+use yuzu_driver::{
+    ComptimeBudget, build_file_with_budget, compile_project_entry_with_budget, find_manifest_path,
+};
 
 use crate::render::{MessageFormat, render_diagnostics};
 
@@ -110,11 +112,7 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             file,
             comptime_limit,
         } => {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let tmp_dir =
-                std::env::temp_dir().join(format!("yuzu_run_{}_{}", std::process::id(), nanos));
+            let tmp_dir = allocate_run_temp_dir(&file);
             let _cleanup = TempDirGuard(tmp_dir.clone());
             let (res, out_path) =
                 build_file_with_budget(&file, Some(&tmp_dir), budget_from_limit(comptime_limit))?;
@@ -148,6 +146,39 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
     }
+}
+
+/// Place `yuzu run`'s temporary build output inside the project root (or entry directory)
+/// so Node.js resolves local `node_modules` for `npm:*` imports, falling back to the OS temp dir.
+fn allocate_run_temp_dir(file: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir_name = format!(".yuzu-run-{}-{nanos}", std::process::id());
+    let abs_file = std::fs::canonicalize(file).unwrap_or_else(|_| {
+        if file.is_absolute() {
+            file.to_path_buf()
+        } else {
+            std::env::current_dir().map_or_else(|_| file.to_path_buf(), |cwd| cwd.join(file))
+        }
+    });
+    let anchor = find_manifest_path(&abs_file)
+        .and_then(|m| m.parent().map(Path::to_path_buf))
+        .or_else(|| {
+            abs_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+    if let Some(base) = anchor
+        && base.is_dir()
+    {
+        let candidate = base.join(&dir_name);
+        if std::fs::create_dir(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    std::env::temp_dir().join(format!("yuzu_run_{}_{nanos}", std::process::id()))
 }
 
 struct TempDirGuard(PathBuf);

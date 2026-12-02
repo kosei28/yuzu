@@ -55,7 +55,7 @@ impl ModuleLowerer<'_> {
 
         let raw_name = self.interner.resolve(f.name).to_owned();
         let name = self.def_name(f.def_id);
-        if is_root && is_dual_exported_fn(f) {
+        if is_root && is_dual_exported_fn(f, self.tys) {
             self.exported_async_internals.insert(f.def_id);
             out.push(JsStmt::FnDecl {
                 is_export: true,

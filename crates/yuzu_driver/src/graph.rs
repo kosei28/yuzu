@@ -207,11 +207,22 @@ fn normalize_components(path: &Path, allow_absolute_and_escape: bool) -> Option<
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !allow_absolute_and_escape {
-                    return None;
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {
+                    if !allow_absolute_and_escape {
+                        return None;
+                    }
+                }
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    if !allow_absolute_and_escape {
+                        return None;
+                    }
+                    out.push(Component::ParentDir);
+                }
+            },
             Component::Normal(s) => out.push(s),
             other @ (Component::RootDir | Component::Prefix(_)) => {
                 if !allow_absolute_and_escape {
@@ -222,4 +233,44 @@ fn normalize_components(path: &Path, allow_absolute_and_escape: bool) -> Option<
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_preserves_leading_parent_dirs_and_rel_under_root_rejects_escapes() {
+        assert_eq!(
+            normalize_path(Path::new("../a.yuzu")),
+            PathBuf::from("../a.yuzu")
+        );
+        assert_eq!(
+            normalize_path(Path::new("../../a.yuzu")),
+            PathBuf::from("../../a.yuzu")
+        );
+        assert_eq!(
+            normalize_path(Path::new("../dir/../a.yuzu")),
+            PathBuf::from("../a.yuzu")
+        );
+        assert_eq!(
+            normalize_path(Path::new("/a/b/../c.yuzu")),
+            PathBuf::from("/a/c.yuzu")
+        );
+        assert_eq!(
+            normalize_path(Path::new("/../c.yuzu")),
+            PathBuf::from("/c.yuzu")
+        );
+
+        assert_eq!(normalize_rel_under_root(Path::new("../a.yuzu")), None);
+        assert_eq!(
+            normalize_rel_under_root(Path::new("sub/../../a.yuzu")),
+            None
+        );
+        assert_eq!(normalize_rel_under_root(Path::new("/a.yuzu")), None);
+        assert_eq!(
+            normalize_rel_under_root(Path::new("sub/../a.yuzu")),
+            Some(PathBuf::from("a.yuzu"))
+        );
+    }
 }

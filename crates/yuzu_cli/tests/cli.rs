@@ -209,5 +209,52 @@ runExit();
         "expected Node exit code 42 to propagate, got: {:?}",
         exit_out.status.code()
     );
+
+    // `yuzu run` places its temporary build directory under the project root so Node.js resolves
+    // local `node_modules` for `npm:*` imports, and cleans the temp directory up on exit.
+    fs::create_dir_all(root.0.join("node_modules/demo-pkg"))?;
+    fs::write(
+        root.0.join("node_modules/demo-pkg/package.json"),
+        r#"{ "name": "demo-pkg", "version": "1.0.0", "type": "module", "main": "./index.mjs" }"#,
+    )?;
+    fs::write(
+        root.0.join("node_modules/demo-pkg/index.mjs"),
+        "export function greet(name) { return `hello:${name}`; }\n",
+    )?;
+    fs::write(
+        root.0.join("src/print_str.mjs"),
+        "export function printStr(s) { console.log(s); }\n",
+    )?;
+    let npm_file = root.0.join("src/npm_main.yuzu");
+    fs::write(
+        &npm_file,
+        r#"
+from "npm:demo-pkg" extern {
+  fn greet(name: String) -> String;
+}
+from "./print_str.mjs" extern {
+  fn printStr(s: String) -> Unit;
+}
+
+printStr(greet("yuzu"));
+"#,
+    )?;
+    let npm_out = Command::new(bin).args(["run"]).arg(&npm_file).output()?;
+    assert!(
+        npm_out.status.success(),
+        "expected `yuzu run` to resolve local node_modules package, stderr:\n{}",
+        String::from_utf8_lossy(&npm_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&npm_out.stdout).trim(),
+        "hello:yuzu"
+    );
+    let leftover_tmp = fs::read_dir(&root.0)?
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with(".yuzu-run-"));
+    assert!(
+        !leftover_tmp,
+        "`yuzu run` must clean up its temporary directory after execution"
+    );
     Ok(())
 }

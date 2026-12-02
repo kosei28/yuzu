@@ -154,7 +154,6 @@ impl FnLowerer<'_, '_, '_> {
                 body,
                 catch_binder,
                 arms,
-                caught_all,
                 ..
             } => {
                 let mut try_body = Vec::new();
@@ -208,7 +207,9 @@ impl FnLowerer<'_, '_, '_> {
                         arms,
                         target,
                         allow_switch,
-                        on_fail_rethrow: if *caught_all { None } else { Some(&err_var) },
+                        // Always rethrow unmatched `$yuzuThrow` payloads at runtime so unexpected
+                        // FFI throws are never silently swallowed as `undefined`.
+                        on_fail_rethrow: Some(&err_var),
                     };
                     self.lower_decision_tree(&tree, &dctx, &mut catch_body);
                 }

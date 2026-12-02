@@ -18,9 +18,15 @@ export function $yuzuTask(promise) {
   return { [$YUZU_TASK]: true, p: promise };
 }
 
-export function $yuzuFromPromise(raw, onReject) {
+export function $yuzuFromPromise(raw, onReject, onResolve) {
   const p = Promise.resolve(raw);
-  return $yuzuTask(onReject ? p.then($yuzuBox, onReject) : p.then($yuzuBox));
+  const box = onResolve ? (v) => $yuzuBox(onResolve(v)) : $yuzuBox;
+  return $yuzuTask(onReject ? p.then(box, onReject) : p.then(box));
+}
+
+export function $yuzuToPromise(x, mapOk) {
+  const p = Promise.resolve($yuzuPromise(x)).then($yuzuUnbox);
+  return mapOk ? p.then(mapOk) : p;
 }
 
 export function $yuzuPromise(x) {
@@ -69,7 +75,8 @@ export function $yuzuEq(a, b) {
   if (a instanceof Map || b instanceof Map) {
     if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false;
     for (const [k, v] of a.entries()) {
-      if (!b.has(k) || !$yuzuEq(v, b.get(k))) return false;
+      // IEEE 754 `NaN !== NaN`: Map.prototype.has uses SameValueZero, so reject NaN keys.
+      if (k !== k || !b.has(k) || !$yuzuEq(v, b.get(k))) return false;
     }
     return true;
   }
