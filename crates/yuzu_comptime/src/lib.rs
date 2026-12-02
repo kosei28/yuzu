@@ -1,5 +1,5 @@
 //! Deterministic fuel-bounded compile-time evaluation (CTFE), `std:type` reflection with
-//! opaque-type boundary enforcement, and on-demand specialization cache for Yuzu (ADR-0004).
+//! opaque-type boundary enforcement, and on-demand specialization cache for Yuzu.
 //!
 //! # Preconditions
 //! - Depends only on `yuzu_base`, `yuzu_diagnostics`, `yuzu_hir`, `yuzu_resolve`, `yuzu_ty`, and `num-bigint`.

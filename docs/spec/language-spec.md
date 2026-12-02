@@ -159,7 +159,7 @@ pub mod Email {
 | 優先順位 | 演算子 | 結合性 | 型と意味 |
 | :--- | :--- | :--- | :--- |
 | 1 | `expr.field`, `fn(args)` | 左 | フィールド参照、関数呼び出し |
-| 2 | `!x`, `-x`, `await x` | 右 | 論理否定（`Bool -> Bool`）、符号反転（`Int`, `Float`）、非同期タスク待機 |
+| 2 | `!x`, `-x`, `await x` | 右 | 論理否定（`Bool -> Bool`）、符号反転（`Int`, `Float`, `BigInt`）、非同期タスク待機 |
 | 3 | `*`, `/` | 左 | 乗算（`Int`, `Float`, `BigInt`）、除算（`Int` は 0 方向切り捨て整数除算・除数 `0` 時は `0`、`Float` は IEEE 754 浮動小数点除算） |
 | 4 | `+`, `-`, `++` | 左 | 加減算（同一数値型同士）、文字列・配列連結（`++`） |
 | 5 | `<`, `<=`, `>`, `>=` | 非結合 | 順序比較（`Int`, `Float`, `BigInt`, `String`） |
@@ -415,9 +415,9 @@ Yuzuコンパイラは型検査と `comptime` 展開の後、すべての型情�
 | `Option<T>` (`#Some(x)` / `#None`) | `{ type: "Some", value: x }` / `{ type: "None" }` | `x` または `null` |
 | 不透明型 `Email::T`（基底 `String`） | 基底型の値そのまま（`"a@b.com"`） | `Email::toJson` の結果（未定義時はコンパイルエラー） |
 | `fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { ... }` | （対象外） |
-| `async fn f(x) -> R ! { Ask<C>, Throw<E> }` | `async function f(ctx, x) { ... }` | （対象外） |
-| `await task` | `await task` | （対象外） |
-| `throw #BadReq(msg)` | `throw { $yuzuThrow: true, type: "BadReq", value: msg }` | （対象外） |
+| `async fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { return $yuzuTask((async () => { ... return $yuzuBox(v); })()); }`（ルート `pub async fn` は外部 JS 向け `export async function` ラッパも併設） | （対象外） |
+| `await task` | `$yuzuUnbox(await $yuzuPromise(task))` | （対象外） |
+| `throw #BadReq(msg)` | `throw $yuzuThrow({ type: "BadReq", value: msg })` | （対象外） |
 | `from "./a.yuzu" use { foo };` | `import { foo } from "./a.mjs";` | （対象外） |
 
 ## 10. 一貫したサンプルプログラム

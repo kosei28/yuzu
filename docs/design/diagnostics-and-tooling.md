@@ -113,4 +113,4 @@ yuzu explain <E0xxx>                                  # エラーコードの詳
    - `yuzu_hir` に保持された `ItemDoc`（`///`）と `ModuleInterface` の公開シグネチャから HTML / Markdown API リファレンスを生成する。
 3. **Language Server（`yuzu_lsp`）**:
    - `yuzu_driver::CompilerDb` にインメモリファイルオーバーレイ（`vfs.set_file_text(file_id, text)`）を差し込むだけで、リアルタイム診断・ホバー型/エフェクト表示・定義ジャンプ・不透明型の公開関数補完を提供できる。
-   - クエリ粒度をさらに細かくする必要が生じた段階で、`CompilerDb` の内部実装のみを `salsa` へ段階移行可能（[ADR-0001](../adr/0001-multi-crate-query-ready-architecture.md)）。
+   - クエリ粒度をさらに細かくする必要が生じた場合でも、フェーズ別クレート境界を保ったまま増分キャッシュ層を追加できる構成としている。

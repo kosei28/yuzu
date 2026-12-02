@@ -19,22 +19,19 @@ yuzu/
 ├── clippy.toml                        # disallowed-types（HashMap 直接使用禁止等）
 ├── deny.toml                          # cargo-deny（ライセンス・重複依存・脆弱性検査）
 ├── .github/
-│   ├── CODEOWNERS                     # Tier 3 保護パス（spec / adr / CI / lint）の人間承認強制
+│   ├── CODEOWNERS                     # Tier 3 保護パス（spec / CI / lint）の人間承認強制
 │   ├── ISSUE_TEMPLATE/                # AI 実行可能 Issue テンプレート（task / decision / bug）
 │   ├── pull_request_template.md       # 機械可読 PR テンプレート（Autonomy-Tier / Guardrail 確認）
 │   └── workflows/
-│       ├── ci.yml                     # fmt / clippy / arch-check / nextest / proptest / e2e / deny
-│       ├── tier-gate.yml              # pr-title-lint / Tier 1-3 自動判定 / Anti-Reward-Hacking 検知
-│       ├── ai-review.yml              # Tier 2+ 向け独立コンテキスト Reviewer AI 自動監査
-│       └── issue-sync.yml             # 依存 Issue 自動アンブロック・Stale in-progress 自動回収
+│       ├── ci.yml                     # fmt / clippy / arch-check / test / deny
+│       ├── tier-gate.yml              # Conventional PR タイトル検証 / Tier 3 保護パス検知
+│       └── issue-sync.yml             # 依存 Issue 自動アンブロック
 ├── docs/                              # 公式ドキュメント群（docs/README.md 参照）
 │   ├── README.md
 │   ├── spec/
 │   ├── architecture/
 │   ├── design/
-│   ├── testing/
-│   ├── contributing/
-│   └── adr/
+│   └── contributing/
 ├── crates/                            # Rust 実装（コンパイラ・ツールチェーン）
 │   ├── yuzu_base/                     # 共通プリミティブ（FileId, Symbol, Span, FxIndexMap, ICE）
 │   ├── yuzu_diagnostics/              # 診断データモデル・エラーコード定義（表示層非依存）

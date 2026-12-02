@@ -16,7 +16,6 @@ body:
       value: |
         - Spec: 
         - Design: 
-        - ADR: 
   - type: textarea
     id: dependencies
     attributes:

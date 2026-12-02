@@ -31,7 +31,7 @@ pub struct CheckOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// Runtime Effect ABI signature of a function value (for ADR-0005 adaptation).
+/// Runtime Effect ABI signature of a function value for calling-convention adaptation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FnRuntimeAbi {
     pub(crate) is_async: bool,
@@ -4225,7 +4225,7 @@ impl Checker<'_> {
                             }
                         };
                         self.merge_throw_ty(err_ty, span, true);
-                        // ADR-0005: direct `await asyncFn(...)` can omit `$yuzuSpawn(...)`
+                        // Direct `await asyncFn(...)` omits the fallback `$yuzuSpawn(...)` wrapper.
                         if let TirExprKind::Call {
                             is_async_call: true,
                             immediate_await,

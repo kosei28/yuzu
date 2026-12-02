@@ -1,7 +1,7 @@
 # 型システム・行多相単一化設計（`yuzu_ty`）
 
 本ドキュメントは、Yuzu の核となる静的型システム、レコード・バリアント・エフェクトの行多相単一化（Row Unification）、不透明型、再帰型エイリアス、および双方向型推論の詳細設計を定義します。  
-対応仕様：[`language-spec.md` §1, §3, §4, §5](../spec/language-spec.md) / 関連 ADR：[ADR-0003](../adr/0003-remy-row-unification-with-lacks.md)
+対応仕様：[`language-spec.md` §1, §3, §4, §5](../spec/language-spec.md)
 
 ---
 
@@ -116,7 +116,7 @@ pub enum EffectTail {
 
 ## 3. 行多相単一化アルゴリズム（Rémy 方式 + Lacks 制約）
 
-JavaScript オブジェクトは重複キーを持てないため、Yuzu のレコード行とバリアント行は**ラベル一意性**を強制する **Rémy 方式 + Lacks 制約**を採用します（[ADR-0003](../adr/0003-remy-row-unification-with-lacks.md)）。
+JavaScript のプレーンオブジェクトは重複キーを保持できず必ず上書きするため、Scoped Labels（同一行内の重複ラベル許容）ではレコード拡張・制限時に実行時型不整合が起きるか、ゼロコストな JS オブジェクト表現を放棄せざるを得ません。そのため、Yuzu のレコード行とバリアント行は**ラベル一意性**を強制する **Rémy 方式 + Lacks 制約** を採用します（表面構文に専用 Lacks 記法は持たず、`{ k: T, ..R }` の整形式条件として暗黙に `R \ k` を導入）。
 
 ### 3.1 単一化テーブル（Union-Find + 一般化レベル + Lacks）
 

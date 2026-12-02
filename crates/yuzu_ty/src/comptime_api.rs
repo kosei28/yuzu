@@ -1,4 +1,4 @@
-//! Dependency-Inversion (DIP) contract between `yuzu_ty` and `yuzu_comptime` (ADR-0004).
+//! Dependency-Inversion (DIP) contract between `yuzu_ty` and `yuzu_comptime`.
 //!
 //! `yuzu_ty` defines [`ComptimeEngine`], [`ComptimeValue`], [`FuelBudget`], and specialization
 //! cache keys here without depending on `yuzu_comptime`. `yuzu_comptime` implements
@@ -11,7 +11,7 @@ use yuzu_resolve::{DefId, LocalId, ResolvedProject, ScopeOwner, TypeParamId};
 
 use crate::ty::{CanonTy, EffectAbi, EffectRow, TyId, TyInterner};
 
-/// Deterministic fuel and recursion limits preventing non-termination during `comptime` (ADR-0004).
+/// Deterministic fuel and recursion limits preventing non-termination during `comptime`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FuelBudget {
     pub remaining_steps: u64,

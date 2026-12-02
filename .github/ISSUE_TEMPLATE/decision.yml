@@ -1,5 +1,5 @@
 name: Spec / Architecture Decision (Tier 3)
-description: 人間の意思決定が必要な仕様・ADR 論点を起票する
+description: 人間の意思決定が必要な仕様・アーキテクチャ論点を起票する
 labels: ["type:decision", "tier:3", "needs-human"]
 body:
   - type: textarea
