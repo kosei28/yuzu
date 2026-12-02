@@ -22,8 +22,10 @@ use yuzu_resolve::{
 
 use crate::abi::{FnRuntimeAbi, FnScheme};
 use crate::comptime_api::{
-    ComptimeEngine, ComptimeEnv, ComptimeHost, NoopComptimeEngine, SpecializeKey,
+    ComptimeEngine, ComptimeEnv, ComptimeHost, NoopComptimeEngine, SpecializationCache,
+    SpecializeKey, SpecializeReserve,
 };
+use crate::reflect::{ReflectEnv, resolve_type_decl};
 use crate::tir::{
     TirConst, TirExpr, TirExprKind, TirFn, TirItem, TirModule, TirMutVisitor, TirProject,
     TirReexport, walk_expr_mut,
@@ -95,7 +97,7 @@ pub fn check_module(
     resolved: &ResolvedProject,
     interner: &mut Interner,
 ) -> CheckOutput {
-    let mut noop = NoopComptimeEngine::default();
+    let mut noop = NoopComptimeEngine;
     check_module_with_comptime(hir, resolved, interner, &mut noop)
 }
 
@@ -131,7 +133,7 @@ pub fn check_project(
     resolved: &ResolvedProject,
     interner: &mut Interner,
 ) -> TirProject {
-    let mut noop = NoopComptimeEngine::default();
+    let mut noop = NoopComptimeEngine;
     check_project_with_comptime(hirs, resolved, interner, &mut noop)
 }
 
@@ -157,7 +159,9 @@ pub fn check_project_with_comptime(
         next_spec_def_id,
         comptime_fns: fx_index_set(),
         comptime_type_fns: fx_index_map(),
-        shorthand_record_exprs: fx_index_map(),
+        ctfe_fns: fx_index_map(),
+        ctfe_consts: fx_index_map(),
+        specializations: SpecializationCache::new(comptime.max_specializations()),
     };
     let mut modules = fx_index_map();
 
@@ -198,8 +202,8 @@ pub fn check_project_with_comptime(
         checker.collect_type_decls(&hir.root_items);
         checker.check_guarded_recursion();
         checker.collect_signatures(&hir.root_items);
-        // Pre-check all `comptime fn` bodies first so 1-field shorthand `{ x }` records are
-        // disambiguated before any `const` or runtime caller invokes CTFE (regardless of item order).
+        // Pre-check all `comptime fn` definitions so their normalized TIR is ready before
+        // any `const` or runtime item invokes CTFE (regardless of declaration order).
         checker.check_comptime_fn_defs(&hir.root_items);
         let mut tir_items = checker.check_items(&hir.root_items);
         let spec_fns = std::mem::take(&mut checker.spec.specialized_fns);
@@ -211,7 +215,6 @@ pub fn check_project_with_comptime(
         for cf in &mut comptime_fns {
             checker.normalize_tir_expr(&mut cf.body);
         }
-        checker.check_module_const_cycles(&tir_items);
 
         let mut norm_locals = fx_index_map();
         for (&lid, &lty) in &checker.local_tys {
@@ -272,7 +275,12 @@ pub(crate) struct ProjectTypeState {
     pub(crate) next_spec_def_id: u32,
     pub(crate) comptime_fns: FxIndexSet<DefId>,
     pub(crate) comptime_type_fns: FxIndexMap<DefId, (FileId, ItemId)>,
-    pub(crate) shorthand_record_exprs: FxIndexMap<(FileId, ExprId), Symbol>,
+    /// Type-checked function TIR available for direct CTFE evaluation in `yuzu_comptime`.
+    pub(crate) ctfe_fns: FxIndexMap<DefId, TirFn>,
+    /// Type-checked constant TIR available for direct CTFE evaluation in `yuzu_comptime`.
+    pub(crate) ctfe_consts: FxIndexMap<DefId, TirConst>,
+    /// Project-wide specialization cache enforcing `max_specializations`.
+    pub(crate) specializations: SpecializationCache,
 }
 
 struct RowConstraintAcc<'a> {
@@ -437,16 +445,43 @@ impl<'a> Checker<'a> {
         f: impl FnOnce(&mut dyn ComptimeEngine, &mut ComptimeHost<'_>) -> R,
     ) -> R {
         let mut host = ComptimeHost {
-            hirs: self.hirs,
+            tir_fns: &self.state.ctfe_fns,
+            tir_consts: &self.state.ctfe_consts,
+            def_tys: &self.state.def_tys,
             resolved: self.resolved,
-            interner: self.interner,
             tys: &mut self.state.tys,
-            diagnostics: &mut self.state.diagnostics,
+            interner: self.interner,
             transparent_scopes: &self.body.transparent_scopes,
-            shorthand_record_exprs: &self.state.shorthand_record_exprs,
-            checking_defs: &self.decls.checking_defs,
+            diagnostics: &mut self.state.diagnostics,
         };
         f(self.comptime, &mut host)
+    }
+
+    pub(crate) fn resolve_type_decl(
+        &mut self,
+        target_ty: TyId,
+        decl_name: &str,
+        span: Span,
+        emit_error: bool,
+    ) -> Option<DefId> {
+        let mut env = ReflectEnv {
+            resolved: self.resolved,
+            tys: &mut self.state.tys,
+            interner: self.interner,
+            transparent_scopes: &self.body.transparent_scopes,
+            diagnostics: &mut self.state.diagnostics,
+        };
+        resolve_type_decl(&mut env, target_ty, decl_name, span, emit_error)
+    }
+
+    pub(crate) fn reserve_specialization(
+        &mut self,
+        key: &SpecializeKey,
+        span: Span,
+    ) -> SpecializeReserve {
+        self.state
+            .specializations
+            .reserve(key, span, &mut self.state.diagnostics)
     }
 
     /// Run `f` with a heap-allocated [`BodyCtx`] pointer swap to keep deep recursion frames small.
@@ -619,7 +654,7 @@ mod tests {
     use yuzu_syntax::parse;
 
     use super::*;
-    use crate::comptime_api::{ComptimeHost, ComptimeValue, SpecializeReserve, SpecializedFnInfo};
+    use crate::comptime_api::{ComptimeHost, ComptimeValue};
 
     #[test]
     fn type_checks_closures_records_pipe_and_rejects_mismatch() {
@@ -880,41 +915,17 @@ type Bad<X> = O<Bad<X>>;
             ) -> Option<ComptimeValue> {
                 Some(self.0.clone())
             }
-            fn eval_expr(
+            fn eval_tir(
                 &mut self,
                 _host: &mut ComptimeHost<'_>,
-                _file: FileId,
-                _expr_id: ExprId,
+                _expr: &TirExpr,
                 _env: &ComptimeEnv,
                 _call_span: Span,
             ) -> Option<ComptimeValue> {
                 Some(ComptimeValue::Int(1))
             }
-            fn reserve_specialization(
-                &mut self,
-                _host: &mut ComptimeHost<'_>,
-                _key: SpecializeKey,
-                _span: Span,
-            ) -> SpecializeReserve {
-                SpecializeReserve::Reserved
-            }
-            fn record_specialization(&mut self, _key: SpecializeKey, _info: SpecializedFnInfo) {}
-            fn remove_specialization(&mut self, _key: &SpecializeKey) {}
-            fn get_specialization(&self, _key: &SpecializeKey) -> Option<SpecializedFnInfo> {
-                None
-            }
             fn consume_fuel_step(&mut self, _host: &mut ComptimeHost<'_>, _span: Span) -> bool {
                 true
-            }
-            fn resolve_type_decl(
-                &mut self,
-                _host: &mut ComptimeHost<'_>,
-                _target_ty: TyId,
-                _decl_name: &str,
-                _span: Span,
-                _emit_error: bool,
-            ) -> Option<DefId> {
-                None
             }
         }
 
@@ -968,7 +979,7 @@ type Bad<X> = O<Bad<X>>;
             );
         }
 
-        // Nested Opaque validation: valid `Outer(Inner(1))` succeeds; bogus `Outer(Outer(1))` fails
+        // Nested Opaque validation: valid underlying `Int(1)` succeeds; mismatched `String` fails
         let opaque_src = r#"
 pub opaque type Inner = Int;
 pub opaque type Outer = Inner;
@@ -980,45 +991,17 @@ pub const C: Outer = f();
             let parsed = parse(FileId::new(0), opaque_src);
             let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
             let resolved = resolve_module(&lowered.hir, &interner);
-            let inner_id = resolved
-                .defs
-                .iter()
-                .find(|d| d.name.display(&interner) == "Inner")
-                .map(|d| d.id)
-                .expect("Inner def");
-            let outer_id = resolved
-                .defs
-                .iter()
-                .find(|d| d.name.display(&interner) == "Outer")
-                .map(|d| d.id)
-                .expect("Outer def");
 
-            // Valid nested opaque
-            let valid_val = ComptimeValue::Opaque {
-                def_id: outer_id,
-                inner: Box::new(ComptimeValue::Opaque {
-                    def_id: inner_id,
-                    inner: Box::new(ComptimeValue::Int(1)),
-                }),
-            };
-            let mut ok_engine = AdversarialEngine(valid_val);
+            let mut ok_engine = AdversarialEngine(ComptimeValue::Int(1));
             let ok_checked =
                 check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut ok_engine);
             assert!(
                 ok_checked.diagnostics.is_empty(),
-                "valid nested Opaque(Outer, Opaque(Inner, 1)) must succeed, got: {:?}",
+                "valid nested opaque underlying Int(1) must succeed, got: {:?}",
                 ok_checked.diagnostics
             );
 
-            // Bogus double-wrapped opaque
-            let bad_val = ComptimeValue::Opaque {
-                def_id: outer_id,
-                inner: Box::new(ComptimeValue::Opaque {
-                    def_id: outer_id,
-                    inner: Box::new(ComptimeValue::Int(1)),
-                }),
-            };
-            let mut bad_engine = AdversarialEngine(bad_val);
+            let mut bad_engine = AdversarialEngine(ComptimeValue::String("wrong".to_owned()));
             let bad_checked =
                 check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut bad_engine);
             assert!(
@@ -1026,7 +1009,7 @@ pub const C: Outer = f();
                     .diagnostics
                     .iter()
                     .any(|d| d.code == ErrorCode::E0503),
-                "double-wrapped Opaque(Outer, Opaque(Outer, 1)) must be rejected with E0503, got: {:?}",
+                "mismatched underlying value for nested opaque must be rejected with E0503, got: {:?}",
                 bad_checked.diagnostics
             );
         }
@@ -1266,41 +1249,17 @@ pub const EXFIL: Int = leak<Array<Secret::T>, Array<Int>>();
             ) -> Option<ComptimeValue> {
                 Some(self.0.clone())
             }
-            fn eval_expr(
+            fn eval_tir(
                 &mut self,
                 _host: &mut ComptimeHost<'_>,
-                _file: FileId,
-                _expr_id: ExprId,
+                _expr: &TirExpr,
                 _env: &ComptimeEnv,
                 _call_span: Span,
             ) -> Option<ComptimeValue> {
                 Some(self.0.clone())
             }
-            fn reserve_specialization(
-                &mut self,
-                _host: &mut ComptimeHost<'_>,
-                _key: SpecializeKey,
-                _span: Span,
-            ) -> SpecializeReserve {
-                SpecializeReserve::Reserved
-            }
-            fn record_specialization(&mut self, _key: SpecializeKey, _info: SpecializedFnInfo) {}
-            fn remove_specialization(&mut self, _key: &SpecializeKey) {}
-            fn get_specialization(&self, _key: &SpecializeKey) -> Option<SpecializedFnInfo> {
-                None
-            }
             fn consume_fuel_step(&mut self, _host: &mut ComptimeHost<'_>, _span: Span) -> bool {
                 true
-            }
-            fn resolve_type_decl(
-                &mut self,
-                _host: &mut ComptimeHost<'_>,
-                _target_ty: TyId,
-                _decl_name: &str,
-                _span: Span,
-                _emit_error: bool,
-            ) -> Option<DefId> {
-                None
             }
         }
 
@@ -1589,9 +1548,11 @@ pub fn main() -> Array<Int> {
             next_spec_def_id: 1,
             comptime_fns: fx_index_set(),
             comptime_type_fns: fx_index_map(),
-            shorthand_record_exprs: fx_index_map(),
+            ctfe_fns: fx_index_map(),
+            ctfe_consts: fx_index_map(),
+            specializations: SpecializationCache::new(1_024),
         };
-        let mut noop = NoopComptimeEngine::default();
+        let mut noop = NoopComptimeEngine;
         let mut checker = Checker {
             hirs: &hirs,
             output_file: file,

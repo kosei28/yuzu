@@ -1,12 +1,11 @@
 //! Declaration collection, guarded recursion validation, signature lowering, and top-level item checking.
 
-use yuzu_base::{FxIndexMap, FxIndexSet, Span, Symbol, fx_index_map, fx_index_set};
+use yuzu_base::{FxIndexMap, Span, Symbol, fx_index_map, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::*;
-use yuzu_resolve::{DefId, DefKind, LocalId, PrimTy, Res, ResolvedFile, ScopeOwner};
+use yuzu_resolve::{DefId, DefKind, LocalId, PrimTy, Res, ScopeOwner};
 
 use crate::abi::FnScheme;
-use crate::const_order::analyze_module_consts;
 use crate::tir::*;
 use crate::ty::{AliasDefInfo, EffectAbi, EffectRow, OpaqueDefInfo, TyId, TyKind};
 
@@ -502,9 +501,8 @@ impl Checker<'_> {
         }
     }
 
-    /// Pre-pass checking all `comptime fn` definitions statically before any `const` or runtime
-    /// item can invoke CTFE. Ensures 1-field shorthand `{ x }` records inside `comptime fn` bodies
-    /// are recorded in `state.shorthand_record_exprs` regardless of item declaration order.
+    /// Pre-pass checking all `comptime fn` definitions statically so their normalized TIR is
+    /// registered in `state.ctfe_fns` before any `const` or runtime item invokes CTFE.
     pub(super) fn check_comptime_fn_defs(&mut self, items: &[ItemId]) {
         for &item_id in items {
             let item = &self.hir.items[item_id];
@@ -522,174 +520,35 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn collect_expr_def_refs(
-        hir: &ModuleHir,
-        rf: &ResolvedFile,
-        expr_id: ExprId,
-        out: &mut Vec<DefId>,
-    ) {
-        match &hir.exprs[expr_id] {
-            Expr::Path(_) => {
-                if let Some(&Res::Def(DefKind::Const | DefKind::Fn, def_id)) =
-                    rf.expr_res.get(&expr_id)
-                {
-                    out.push(def_id);
-                }
-            }
-            Expr::Variant {
-                payload: Some(p), ..
-            } => Self::collect_expr_def_refs(hir, rf, *p, out),
-            Expr::Record { spread, fields } => {
-                if let Some(s) = spread {
-                    Self::collect_expr_def_refs(hir, rf, *s, out);
-                }
-                for &(_, fe) in fields {
-                    Self::collect_expr_def_refs(hir, rf, fe, out);
-                }
-            }
-            Expr::Array(xs) | Expr::Tuple(xs) => {
-                for &x in xs {
-                    Self::collect_expr_def_refs(hir, rf, x, out);
-                }
-            }
-            Expr::Unary { expr, .. }
-            | Expr::Field { base: expr, .. }
-            | Expr::Throw(expr)
-            | Expr::Closure { body: expr, .. } => {
-                Self::collect_expr_def_refs(hir, rf, *expr, out);
-            }
-            Expr::Binary { lhs, rhs, .. }
-            | Expr::Provide {
-                env: lhs,
-                body: rhs,
-            } => {
-                Self::collect_expr_def_refs(hir, rf, *lhs, out);
-                Self::collect_expr_def_refs(hir, rf, *rhs, out);
-            }
-            Expr::Call { callee, args, .. } => {
-                Self::collect_expr_def_refs(hir, rf, *callee, out);
-                for &a in args {
-                    Self::collect_expr_def_refs(hir, rf, a, out);
-                }
-            }
-            Expr::Block { stmts, tail } => {
-                for &sid in stmts {
-                    Self::collect_stmt_def_refs(hir, rf, sid, out);
-                }
-                if let Some(t) = tail {
-                    Self::collect_expr_def_refs(hir, rf, *t, out);
-                }
-            }
-            Expr::If {
-                cond,
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                Self::collect_expr_def_refs(hir, rf, *cond, out);
-                Self::collect_expr_def_refs(hir, rf, *then_branch, out);
-                if let Some(e) = else_branch {
-                    Self::collect_expr_def_refs(hir, rf, *e, out);
-                }
-            }
-            Expr::Match { scrutinee, arms } => {
-                Self::collect_expr_def_refs(hir, rf, *scrutinee, out);
-                for arm in arms {
-                    if let Some(g) = arm.guard {
-                        Self::collect_expr_def_refs(hir, rf, g, out);
-                    }
-                    Self::collect_expr_def_refs(hir, rf, arm.body, out);
-                }
-            }
-            Expr::Try { body, arms, .. } => {
-                Self::collect_expr_def_refs(hir, rf, *body, out);
-                for arm in arms {
-                    if let Some(g) = arm.guard {
-                        Self::collect_expr_def_refs(hir, rf, g, out);
-                    }
-                    Self::collect_expr_def_refs(hir, rf, arm.body, out);
-                }
-            }
-            Expr::Literal(_)
-            | Expr::Variant { payload: None, .. }
-            | Expr::PerformAsk
-            | Expr::Missing => {}
-        }
+    /// Ensure every same-file `const` and `fn` transitively reachable from `expr` has been
+    /// type-checked into `state.ctfe_fns` / `state.ctfe_consts` before CTFE evaluates `expr`.
+    pub(super) fn ensure_tir_deps_checked(&mut self, expr: &TirExpr) {
+        let mut worklist = Vec::new();
+        TirDefRefCollector { out: &mut worklist }.visit_expr(expr);
+        self.drain_tir_dep_worklist(worklist);
     }
 
-    pub(super) fn collect_stmt_def_refs(
-        hir: &ModuleHir,
-        rf: &ResolvedFile,
-        stmt_id: StmtId,
-        out: &mut Vec<DefId>,
-    ) {
-        match &hir.stmts[stmt_id] {
-            Stmt::Let { value, .. }
-            | Stmt::Assign { value, .. }
-            | Stmt::Return(Some(value))
-            | Stmt::Throw(value)
-            | Stmt::Expr(value) => {
-                Self::collect_expr_def_refs(hir, rf, *value, out);
-            }
-            Stmt::Const(c) => {
-                Self::collect_expr_def_refs(hir, rf, c.value, out);
-            }
-            Stmt::For { iter, body, .. } | Stmt::While { cond: iter, body } => {
-                Self::collect_expr_def_refs(hir, rf, *iter, out);
-                Self::collect_expr_def_refs(hir, rf, *body, out);
-            }
-            Stmt::Return(None) | Stmt::Break | Stmt::Continue => {}
-        }
+    /// Ensure `root_def` and every same-file `const` / `fn` it transitively references are
+    /// present in `state.ctfe_fns` / `state.ctfe_consts` before CTFE evaluates `root_def`.
+    pub(super) fn ensure_def_tir_checked(&mut self, root_def: DefId) {
+        self.drain_tir_dep_worklist(vec![root_def]);
     }
 
-    /// Ensure every same-file `const` and `fn` transitively reachable from `expr_id` has been
-    /// statically type-checked (populating `shorthand_record_exprs` and memoizing its TIR)
-    /// before CTFE evaluates `expr_id`.
-    pub(super) fn ensure_ctfe_deps_checked_for_expr(&mut self, expr_id: ExprId) {
-        let mut initial_refs = Vec::new();
-        Self::collect_expr_def_refs(self.hir, self.rf, expr_id, &mut initial_refs);
+    fn drain_tir_dep_worklist(&mut self, mut worklist: Vec<DefId>) {
         let mut visited = fx_index_set();
-        for def_id in initial_refs {
-            self.ensure_ctfe_dep_dfs(def_id, &mut visited);
-        }
-    }
-
-    /// Ensure `root_def` and every same-file `const` / `fn` it transitively references have been
-    /// statically type-checked before CTFE evaluates `root_def`.
-    pub(super) fn ensure_ctfe_deps_checked_for_def(&mut self, root_def: DefId) {
-        let mut visited = fx_index_set();
-        self.ensure_ctfe_dep_dfs(root_def, &mut visited);
-    }
-
-    pub(super) fn ensure_ctfe_dep_dfs(&mut self, def_id: DefId, visited: &mut FxIndexSet<DefId>) {
-        if !visited.insert(def_id) {
-            return;
-        }
-        let Some(&item_id) = self.decls.same_file_item_by_def.get(&def_id) else {
-            return;
-        };
-        if self.state.comptime_type_fns.contains_key(&def_id) {
-            return;
-        }
-        let Some(&out_hir) = self.hirs.get(&self.output_file) else {
-            return;
-        };
-        let Some(out_rf) = self.resolved.files.get(&self.output_file) else {
-            return;
-        };
-        let body_expr = match &out_hir.items[item_id].kind {
-            ItemKind::Const(c) => Some(c.value),
-            ItemKind::Fn(f) => Some(f.body),
-            _ => None,
-        };
-        if let Some(body_id) = body_expr {
-            let mut child_refs = Vec::new();
-            Self::collect_expr_def_refs(out_hir, out_rf, body_id, &mut child_refs);
-            for child in child_refs {
-                self.ensure_ctfe_dep_dfs(child, visited);
+        while let Some(def_id) = worklist.pop() {
+            if !visited.insert(def_id) {
+                continue;
+            }
+            if let Some(&item_id) = self.decls.same_file_item_by_def.get(&def_id) {
+                self.ensure_same_file_def_checked(def_id, item_id);
+            }
+            if let Some(tir_fn) = self.state.ctfe_fns.get(&def_id) {
+                TirDefRefCollector { out: &mut worklist }.visit_expr(&tir_fn.body);
+            } else if let Some(tir_const) = self.state.ctfe_consts.get(&def_id) {
+                TirDefRefCollector { out: &mut worklist }.visit_expr(&tir_const.value);
             }
         }
-        self.ensure_same_file_def_checked(def_id, item_id);
     }
 
     pub(super) fn ensure_same_file_def_checked(&mut self, def_id: DefId, item_id: ItemId) {
@@ -726,7 +585,7 @@ impl Checker<'_> {
                             if f.kind == FnKind::Comptime {
                                 let transparent_scopes =
                                     this.body.transparent_scopes.iter().copied().collect();
-                                this.decls.comptime_tir_fns.push(TirFn {
+                                let tir_fn = TirFn {
                                     def_id,
                                     name: fn_name_sym,
                                     visibility: item.visibility,
@@ -736,22 +595,23 @@ impl Checker<'_> {
                                     ret_ty,
                                     body,
                                     transparent_scopes,
-                                });
+                                };
+                                this.state.ctfe_fns.insert(def_id, tir_fn.clone());
+                                this.decls.comptime_tir_fns.push(tir_fn);
                             } else {
-                                this.decls.prechecked_fns.insert(
+                                let tir_fn = TirFn {
                                     def_id,
-                                    TirFn {
-                                        def_id,
-                                        name: fn_name_sym,
-                                        visibility: item.visibility,
-                                        is_async: f.kind == FnKind::Async,
-                                        abi,
-                                        params,
-                                        ret_ty,
-                                        body,
-                                        transparent_scopes: Vec::new(),
-                                    },
-                                );
+                                    name: fn_name_sym,
+                                    visibility: item.visibility,
+                                    is_async: f.kind == FnKind::Async,
+                                    abi,
+                                    params,
+                                    ret_ty,
+                                    body,
+                                    transparent_scopes: Vec::new(),
+                                };
+                                this.state.ctfe_fns.insert(def_id, tir_fn.clone());
+                                this.decls.prechecked_fns.insert(def_id, tir_fn);
                             }
                         }
                     }
@@ -800,13 +660,16 @@ impl Checker<'_> {
             false,
         );
         self.normalize_tir_expr(&mut value);
-        TirConst {
+        let tir_const = TirConst {
             def_id,
             name: name_sym,
             visibility,
+            span: const_span,
             ty,
             value,
-        }
+        };
+        self.state.ctfe_consts.insert(def_id, tir_const.clone());
+        tir_const
     }
 
     pub(super) fn check_fn_body_item(
@@ -948,7 +811,7 @@ impl Checker<'_> {
                             self.decls.checked_defs.insert(def_id);
                             if let Some(name) = self.resolved.defs[def_id.0 as usize].name.symbol()
                             {
-                                out.push(TirItem::Fn(TirFn {
+                                let tir_fn = TirFn {
                                     def_id,
                                     name,
                                     visibility: item.visibility,
@@ -958,7 +821,9 @@ impl Checker<'_> {
                                     ret_ty,
                                     body,
                                     transparent_scopes: Vec::new(),
-                                }));
+                                };
+                                self.state.ctfe_fns.insert(def_id, tir_fn.clone());
+                                out.push(TirItem::Fn(tir_fn));
                             }
                         }
                     }
@@ -1022,23 +887,17 @@ impl Checker<'_> {
         }
         out
     }
+}
 
-    pub(super) fn check_module_const_cycles(&mut self, items: &[TirItem]) {
-        let order = analyze_module_consts(items);
-        for c in order.cyclic_consts {
-            let name = self.interner.resolve(c.name).to_owned();
-            let span = self
-                .resolved
-                .defs
-                .get(c.def_id.0 as usize)
-                .map_or(c.value.span, |d| d.span);
-            self.state.diagnostics.push(
-                Diagnostic::error(
-                    ErrorCode::E0501,
-                    format!("cyclic `const` initializer detected involving `{name}`"),
-                )
-                .with_primary_label(span, "cyclic `const` initialization"),
-            );
+struct TirDefRefCollector<'a> {
+    out: &'a mut Vec<DefId>,
+}
+
+impl TirVisitor for TirDefRefCollector<'_> {
+    fn visit_expr(&mut self, expr: &TirExpr) {
+        if let TirExprKind::DefRef(def_id) = expr.kind {
+            self.out.push(def_id);
         }
+        walk_expr(self, expr);
     }
 }

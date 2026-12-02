@@ -1162,9 +1162,6 @@ impl Checker<'_> {
                         }
                     });
                 if !ident_already_matches_record {
-                    self.state
-                        .shorthand_record_exprs
-                        .insert((self.hir.file, expr_id), field_sym);
                     let val = self.check_expr(tail_id, exp_fty);
                     return TirExpr {
                         ty: expected_norm,
@@ -1177,9 +1174,6 @@ impl Checker<'_> {
                 }
             }
         }
-        self.state
-            .shorthand_record_exprs
-            .shift_remove(&(self.hir.file, expr_id));
         let mut tir_stmts = Vec::with_capacity(stmts.len());
         let mut diverges = false;
         for &stmt_id in stmts {
@@ -1920,7 +1914,7 @@ impl Checker<'_> {
                     self.local_tys.insert(lid, exp);
                     if !self.body.in_comptime_fn_def
                         && self.state.diagnostics.len() == diag_before
-                        && let Some(cv) = self.try_eval_comptime_expr_silent(c.value, const_span)
+                        && let Some(cv) = self.try_eval_comptime_tir_silent(&val, const_span)
                     {
                         self.body.comptime_env.locals.insert(lid, cv);
                     }

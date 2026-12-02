@@ -124,9 +124,7 @@ impl Checker<'_> {
         }
 
         let key = SpecializeKey::UserFn(self.output_file, def_id, canon_args);
-        let reserved = self.with_comptime(|comptime, host| {
-            comptime.reserve_specialization(host, key.clone(), span)
-        });
+        let reserved = self.reserve_specialization(&key, span);
         let target_is_async =
             self.state.def_tys.get(&def_id).is_some_and(|&ty| {
                 matches!(self.state.tys.get(ty), TyKind::Fn { is_async: true, .. })
@@ -276,7 +274,7 @@ impl Checker<'_> {
                         this.spec
                             .barrier_depth_by_def
                             .insert(spec_def_id, started_barrier);
-                        this.comptime.record_specialization(key.clone(), stub);
+                        this.state.specializations.record(key.clone(), stub);
 
                         let mut param_remap = fx_index_map();
                         let mut fresh_params = Vec::with_capacity(f.sig.params.len());
@@ -376,13 +374,12 @@ impl Checker<'_> {
                     body,
                     transparent_scopes: spec_transparent_scopes,
                 });
-                self.comptime
-                    .record_specialization(key.clone(), info.clone());
+                self.state.specializations.record(key.clone(), info.clone());
                 self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
                 self.exit_specialization();
                 self.finalize_scc_if_root(span);
                 let body_hit_unfinalized = self.spec.hit_unfinalized;
-                let final_cached = self.comptime.get_specialization(&key).unwrap_or(info);
+                let final_cached = self.state.specializations.get(&key).unwrap_or(info);
                 self.spec.hit_unfinalized =
                     prev_hit_unfinalized || (final_cached.in_progress && body_hit_unfinalized);
                 if target_is_async
@@ -616,7 +613,7 @@ impl Checker<'_> {
         let mut def_to_idx: FxIndexMap<DefId, usize> = fx_index_map();
         let mut infos: Vec<(SpecializeKey, DefId, usize, SpecializedFnInfo)> = Vec::new();
         for (key, def_id, fn_idx) in group {
-            if let Some(info) = self.comptime.get_specialization(&key) {
+            if let Some(info) = self.state.specializations.get(&key) {
                 def_to_idx.insert(def_id, infos.len());
                 infos.push((key, def_id, fn_idx, info));
             }
@@ -795,7 +792,7 @@ impl Checker<'_> {
             self.spec.barrier_depth_by_def.shift_remove(&def_id);
             final_abis.insert(def_id, new_abi);
             self.spec.specialized_fns[fn_idx].abi = new_abi;
-            self.comptime.record_specialization(key, info);
+            self.state.specializations.record(key, info);
         }
         for (&def_id, &pos) in &def_to_idx {
             let _ = pos;

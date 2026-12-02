@@ -1,12 +1,12 @@
 //! Destination-Driven TIR-to-JS-AST lowering with pattern decision trees and multi-file ESM.
 
-use yuzu_analysis::{AccessPath, DecisionTree, build_decision_tree};
+use yuzu_analysis::{AccessPath, DecisionTree, analyze_module_consts, build_decision_tree};
 use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index_set};
 use yuzu_hir::{Literal, Visibility};
 use yuzu_ty::{
     DefId, EffectAbi, FnParamAdapt, FnReturnAdapt, ResolvedBinOp, ResolvedUnaryOp, ScopeOwner,
     StdRuntimeFile, TirConst, TirExpr, TirExprKind, TirExternBlock, TirFn, TirItem, TirMatchArm,
-    TirMod, TirModule, TirPat, TirStmt, TyInterner, analyze_module_consts,
+    TirMod, TirModule, TirPat, TirStmt, TyInterner,
 };
 
 use crate::ast::*;

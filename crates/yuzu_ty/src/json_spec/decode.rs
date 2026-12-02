@@ -108,9 +108,7 @@ impl Checker<'_> {
             self.sorted_transparent_scopes(),
             canon,
         );
-        let reserved = self.with_comptime(|comptime, host| {
-            comptime.reserve_specialization(host, key.clone(), span)
-        });
+        let reserved = self.reserve_specialization(&key, span);
         match reserved {
             SpecializeReserve::Hit(hit) => return Some(hit),
             SpecializeReserve::LimitExceeded => return None,
@@ -236,12 +234,11 @@ impl Checker<'_> {
             body,
             transparent_scopes: spec_scopes,
         });
-        self.comptime
-            .record_specialization(key.clone(), info.clone());
+        self.state.specializations.record(key.clone(), info.clone());
         self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
         self.exit_specialization();
         self.pop_and_finalize_scc_frame(span);
-        Some(self.comptime.get_specialization(&key).unwrap_or(info))
+        Some(self.state.specializations.get(&key).unwrap_or(info))
     }
 
     fn specialize_json_decode_value(
@@ -256,9 +253,7 @@ impl Checker<'_> {
             self.sorted_transparent_scopes(),
             canon,
         );
-        let reserved = self.with_comptime(|comptime, host| {
-            comptime.reserve_specialization(host, key.clone(), span)
-        });
+        let reserved = self.reserve_specialization(&key, span);
         match reserved {
             SpecializeReserve::Hit(hit) => return Some(hit),
             SpecializeReserve::LimitExceeded => return None,
@@ -292,7 +287,7 @@ impl Checker<'_> {
             in_progress: true,
             has_explicit_effects: false,
         };
-        self.comptime.record_specialization(key.clone(), stub);
+        self.state.specializations.record(key.clone(), stub);
 
         let v_lid = self.alloc_synth_local(json_val_ty);
         let v_sym = self.interner.intern("v");
@@ -301,7 +296,7 @@ impl Checker<'_> {
         let Some(body) = self.build_decode_value_body(target_ty, v_lid, span, &mut acc_effects)
         else {
             // Evict poisoned stub so subsequent calls don't get a false cache hit!
-            self.comptime.remove_specialization(&key);
+            self.state.specializations.remove(&key);
             self.exit_specialization();
             self.finalize_scc_if_root(span);
             return None;
@@ -330,12 +325,13 @@ impl Checker<'_> {
             body,
             transparent_scopes: spec_scopes,
         });
-        self.comptime
-            .record_specialization(key.clone(), final_info.clone());
+        self.state
+            .specializations
+            .record(key.clone(), final_info.clone());
         self.record_completed_in_scc(key.clone(), spec_def_id, fn_idx);
         self.exit_specialization();
         self.finalize_scc_if_root(span);
-        Some(self.comptime.get_specialization(&key).unwrap_or(final_info))
+        Some(self.state.specializations.get(&key).unwrap_or(final_info))
     }
 
     fn build_decode_value_body(
@@ -376,9 +372,7 @@ impl Checker<'_> {
 
         // 3. Opaque type -> MUST delegate to `pub fn parseJson(v: Json::Value) -> T` (Spec §8.2 & §9)
         if let TyKind::Opaque { def_id, .. } = self.state.tys.get(target_ty).clone() {
-            let parse_def = self.with_comptime(|comptime, host| {
-                comptime.resolve_type_decl(host, target_ty, "parseJson", span, false)
-            });
+            let parse_def = self.resolve_type_decl(target_ty, "parseJson", span, false);
             let Some(parse_def_id) = parse_def else {
                 let oname = self
                     .state

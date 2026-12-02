@@ -56,7 +56,14 @@ pub struct AmbientEffects {
 
 ---
 
-## 2. 網羅性検査・Row Narrowing・決定木（`yuzu_analysis::exhaustiveness`）
+## 2. 静的解析・網羅性検査・決定木（`yuzu_analysis`）
+
+`yuzu_analysis` は TIR に対する静的解析とコード生成向け中間構造の構築を担当します（`TyInterner` を `&mut` で借用し、クローンなしで解析を実行します）：
+
+- `exhaustiveness.rs`: `TirVisitor` を用いた Maranget パターン行列による網羅性検査（`E0410`）および到達不能アーム検出（`W0410`）
+- `inhabited.rs`: 再帰型・空バリアントを考慮した最小不動点による型居住性判定（`is_inhabited`）
+- `decision_tree.rs`: JS コード生成用の決定木（`DecisionTree` / `AccessPath`）構築（`exhaustiveness.rs` と共通の正規化リテラルキー `LitKey` を共有）
+- `const_order.rs`: モジュール内 eager `const` の依存グラフ構築、循環初期化検出（`E0501`）、およびトポロジカル評価順（`ModuleConstOrder`）算出
 
 `match` 式および `try ... catch` に対して、**Luc Maranget のパターン行列（Usefulness）アルゴリズム**を採用します。
 
