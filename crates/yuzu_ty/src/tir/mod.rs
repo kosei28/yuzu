@@ -291,7 +291,6 @@ pub enum TirStmt {
         body: TirExpr,
     },
     Return(Option<TirExpr>),
-    Throw(TirExpr),
     Break,
     Continue,
     Expr(TirExpr),

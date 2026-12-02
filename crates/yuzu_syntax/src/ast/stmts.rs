@@ -15,7 +15,6 @@ ast_node!(AssignStmt, ASSIGN_STMT);
 ast_node!(ForStmt, FOR_STMT);
 ast_node!(WhileStmt, WHILE_STMT);
 ast_node!(ReturnStmt, RETURN_STMT);
-ast_node!(ThrowStmt, THROW_STMT);
 ast_node!(BreakStmt, BREAK_STMT);
 ast_node!(ContinueStmt, CONTINUE_STMT);
 ast_node!(ExprStmt, EXPR_STMT);
@@ -28,7 +27,6 @@ pub enum Stmt {
     For(ForStmt),
     While(WhileStmt),
     Return(ReturnStmt),
-    Throw(ThrowStmt),
     Break(BreakStmt),
     Continue(ContinueStmt),
     Expr(ExprStmt),
@@ -44,7 +42,6 @@ impl AstNode for Stmt {
                 | SyntaxKind::FOR_STMT
                 | SyntaxKind::WHILE_STMT
                 | SyntaxKind::RETURN_STMT
-                | SyntaxKind::THROW_STMT
                 | SyntaxKind::BREAK_STMT
                 | SyntaxKind::CONTINUE_STMT
                 | SyntaxKind::EXPR_STMT
@@ -59,7 +56,6 @@ impl AstNode for Stmt {
             SyntaxKind::FOR_STMT => Self::For(ForStmt(node)),
             SyntaxKind::WHILE_STMT => Self::While(WhileStmt(node)),
             SyntaxKind::RETURN_STMT => Self::Return(ReturnStmt(node)),
-            SyntaxKind::THROW_STMT => Self::Throw(ThrowStmt(node)),
             SyntaxKind::BREAK_STMT => Self::Break(BreakStmt(node)),
             SyntaxKind::CONTINUE_STMT => Self::Continue(ContinueStmt(node)),
             SyntaxKind::EXPR_STMT => Self::Expr(ExprStmt(node)),
@@ -75,7 +71,6 @@ impl AstNode for Stmt {
             Self::For(n) => &n.0,
             Self::While(n) => &n.0,
             Self::Return(n) => &n.0,
-            Self::Throw(n) => &n.0,
             Self::Break(n) => &n.0,
             Self::Continue(n) => &n.0,
             Self::Expr(n) => &n.0,
@@ -162,13 +157,6 @@ impl WhileStmt {
 }
 
 impl ReturnStmt {
-    #[must_use]
-    pub fn expr(&self) -> Option<Expr> {
-        child(&self.0)
-    }
-}
-
-impl ThrowStmt {
     #[must_use]
     pub fn expr(&self) -> Option<Expr> {
         child(&self.0)

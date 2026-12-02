@@ -850,6 +850,27 @@ fn closureParamTypeBeforeBinding() -> Int {
   f(10, 5)
 }
 
+fn tailThrowAndClosureEffectNoArrow(flag: Bool) -> Int {
+  let caught = try {
+    if flag {
+      10
+    } else {
+      throw #Boom(4)
+    }
+  } catch _ {
+    #Boom(n) => n,
+  };
+  let pureFn = () ! {} => 3;
+  let askFn = (x: Int) ! { Ask<{ k: Int }> } => {
+    let env = perform Ask();
+    x + env.k
+  };
+  let withAsk = provide { k: 5 } {
+    askFn(caught + pureFn())
+  };
+  withAsk
+}
+
 pub fn main() -> {
   shadowY: Int,
   fallbackZ: Int,
@@ -860,6 +881,8 @@ pub fn main() -> {
   blockNegFalse: Int,
   matchClosure: Int,
   closureParamScope: Int,
+  tailThrowTrue: Int,
+  tailThrowFalse: Int,
 } {
   {
     shadowY: ShadowUse::getY(),
@@ -871,6 +894,8 @@ pub fn main() -> {
     blockNegFalse: blockThenUnaryNeg(false, 4),
     matchClosure: matchTypedBraceClosure(),
     closureParamScope: closureParamTypeBeforeBinding(),
+    tailThrowTrue: tailThrowAndClosureEffectNoArrow(true),
+    tailThrowFalse: tailThrowAndClosureEffectNoArrow(false),
   }
 }
 "#;
@@ -884,5 +909,7 @@ pub fn main() -> {
     assert_eq!(res["blockNegFalse"], -4);
     assert_eq!(res["matchClosure"], 7);
     assert_eq!(res["closureParamScope"], 15);
+    assert_eq!(res["tailThrowTrue"], 18);
+    assert_eq!(res["tailThrowFalse"], 12);
     Ok(())
 }

@@ -118,10 +118,7 @@ impl LowerCtx<'_> {
                         };
                         self.alloc_type(kind, range)
                     }),
-                    effects: f
-                        .effect_clause()
-                        .map(|ec| self.lower_effects(&ec))
-                        .unwrap_or_default(),
+                    effects: f.effect_clause().map(|ec| self.lower_effects(&ec)),
                 };
                 let body = f
                     .body()
@@ -186,10 +183,7 @@ impl LowerCtx<'_> {
                 };
                 self.alloc_type(kind, range)
             }),
-            effects: ef
-                .effect_clause()
-                .map(|ec| self.lower_effects(&ec))
-                .unwrap_or_default(),
+            effects: ef.effect_clause().map(|ec| self.lower_effects(&ec)),
         };
         ExternFnDecl {
             visibility,

@@ -1191,10 +1191,15 @@ impl Checker<'_> {
         let mut diverges = false;
         for &stmt_id in stmts {
             let s = self.check_stmt(stmt_id);
-            if matches!(
-                s,
-                TirStmt::Return(_) | TirStmt::Throw(_) | TirStmt::Break | TirStmt::Continue
-            ) {
+            let stmt_diverges = match &s {
+                TirStmt::Return(_) | TirStmt::Break | TirStmt::Continue => true,
+                TirStmt::Expr(e) => {
+                    let norm = self.unify.normalize(&mut self.state.tys, e.ty);
+                    matches!(self.state.tys.get(norm), TyKind::Never)
+                }
+                _ => false,
+            };
+            if stmt_diverges {
                 diverges = true;
             }
             tir_stmts.push(s);
@@ -2023,10 +2028,6 @@ impl Checker<'_> {
                 TirStmt::Continue
             }
             Stmt::Expr(e) => TirStmt::Expr(self.synth_expr(*e)),
-            Stmt::Throw(e) => {
-                let span = self.hir.source_map.stmt_span(stmt_id);
-                TirStmt::Throw(self.check_throw_expr(*e, span))
-            }
         }
     }
 

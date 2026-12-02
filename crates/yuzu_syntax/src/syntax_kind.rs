@@ -164,7 +164,6 @@ define_syntax_kinds! {
     FOR_STMT => "for statement",
     WHILE_STMT => "while statement",
     RETURN_STMT => "return statement",
-    THROW_STMT => "throw statement",
     BREAK_STMT => "break statement",
     CONTINUE_STMT => "continue statement",
     EXPR_STMT => "expression statement",

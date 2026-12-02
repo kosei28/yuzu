@@ -137,7 +137,7 @@ pub fn walk_stmt<V: TirVisitor>(visitor: &mut V, stmt: &TirStmt) {
             visitor.visit_pat(pat);
             visitor.visit_expr(value);
         }
-        TirStmt::Assign { value, .. } | TirStmt::Throw(value) | TirStmt::Expr(value) => {
+        TirStmt::Assign { value, .. } | TirStmt::Expr(value) => {
             visitor.visit_expr(value);
         }
         TirStmt::For { pat, iter, body } => {
@@ -321,7 +321,7 @@ pub fn walk_stmt_mut<V: TirMutVisitor>(visitor: &mut V, stmt: &mut TirStmt) {
             visitor.visit_pat_mut(pat);
             visitor.visit_expr_mut(value);
         }
-        TirStmt::Assign { value, .. } | TirStmt::Throw(value) | TirStmt::Expr(value) => {
+        TirStmt::Assign { value, .. } | TirStmt::Expr(value) => {
             visitor.visit_expr_mut(value);
         }
         TirStmt::For { pat, iter, body } => {

@@ -318,7 +318,13 @@ impl FileResolver<'_> {
                 ItemKind::Use(u) if u.from.is_none() => {
                     let entry = pending.entry(owner).or_insert_with(fx_index_map);
                     for binding in &u.bindings {
-                        *entry.entry(binding.alias).or_insert(0) += 1;
+                        // A bare self-import (`use X;`) imports `X` from an enclosing scope rather
+                        // than introducing a new shadowed target in `owner`.
+                        let is_bare_self =
+                            binding.path.len() == 1 && binding.path[0] == binding.alias;
+                        if !is_bare_self {
+                            *entry.entry(binding.alias).or_insert(0) += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -609,8 +615,7 @@ impl FileResolver<'_> {
                         if resolved_bindings.contains(&(item_id, idx)) {
                             continue;
                         }
-                        if !emit_errors
-                            && let Some(&first_seg) = binding.path.first()
+                        if let Some(&first_seg) = binding.path.first()
                             && self.has_pending_shadowing_use(
                                 owner,
                                 first_seg,
@@ -618,6 +623,22 @@ impl FileResolver<'_> {
                                 pending_aliases,
                             )
                         {
+                            if emit_errors {
+                                let bspan = Span::new(self.hir.file, binding.range);
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0200,
+                                        format!(
+                                            "cyclic or unresolved local `use` binding `{}`",
+                                            self.interner.resolve(first_seg)
+                                        ),
+                                    )
+                                    .with_primary_label(
+                                        bspan,
+                                        "cannot resolve due to cyclic or unresolved local `use`",
+                                    ),
+                                );
+                            }
                             continue;
                         }
                         let bspan = Span::new(self.hir.file, binding.range);
@@ -625,9 +646,12 @@ impl FileResolver<'_> {
                             Ok((entry, target_vis, diags)) => {
                                 self.state.diagnostics.extend(diags);
                                 resolved_bindings.insert((item_id, idx));
-                                if let Some(count) = pending_aliases
-                                    .get_mut(&owner)
-                                    .and_then(|m| m.get_mut(&binding.alias))
+                                let is_bare_self =
+                                    binding.path.len() == 1 && binding.path[0] == binding.alias;
+                                if !is_bare_self
+                                    && let Some(count) = pending_aliases
+                                        .get_mut(&owner)
+                                        .and_then(|m| m.get_mut(&binding.alias))
                                 {
                                     *count = count.saturating_sub(1);
                                 }

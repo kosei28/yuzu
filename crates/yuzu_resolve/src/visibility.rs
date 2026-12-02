@@ -128,7 +128,7 @@ impl PipChecker<'_> {
             self.check_type(hir, rf, p.ty);
         }
         self.check_type(hir, rf, sig.ret_ty);
-        for eff in &sig.effects {
+        for eff in sig.effects.iter().flatten() {
             match eff {
                 EffectItem::Ask(t) | EffectItem::Throw(t) => self.check_type(hir, rf, *t),
                 EffectItem::RowVar(_) => {}

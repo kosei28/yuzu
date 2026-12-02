@@ -73,12 +73,6 @@ impl LowerCtx<'_> {
                     Stmt::While { cond, body }
                 }
                 ast::Stmt::Return(r) => Stmt::Return(r.expr().map(|e| self.lower_expr(&e))),
-                ast::Stmt::Throw(t) => {
-                    let expr = t.expr().map(|e| self.lower_expr(&e)).unwrap_or_else(|| {
-                        self.alloc_expr(Expr::Missing, ExprOrigin::Direct(range))
-                    });
-                    Stmt::Throw(expr)
-                }
                 ast::Stmt::Break(_) => Stmt::Break,
                 ast::Stmt::Continue(_) => Stmt::Continue,
                 ast::Stmt::Expr(e) => {

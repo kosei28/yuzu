@@ -1,0 +1,43 @@
+// mode: check-fail
+// expect-error: E0200
+// expect-error: E0202
+// expect-error: E0204
+// expect-error: E0401
+// expect-error: E0402
+
+from "std:prelude" use { Int }; //~ ERROR E0204
+
+const A: Int = 1;
+const B: Int = 2;
+
+mod CyclicUse {
+  use B as A; //~ ERROR E0200
+  use A as B; //~ ERROR E0200
+}
+
+mod DupSelfUse {
+  use A;
+  use A; //~ ERROR E0202
+}
+
+mod ShadowPrimFn {
+  fn String() -> Int { 1 }
+  pub fn bad(x: String) -> Int { //~ ERROR E0200
+    String()
+  }
+}
+
+fn pureClosureWithoutArrow() -> Unit {
+  let _ = () ! {} => {
+    let env = perform Ask(); //~ ERROR E0401
+    env.x
+  };
+}
+
+fn pureComptimeTemplate<comptime T: type>() -> Int ! {} {
+  throw #Boom //~ ERROR E0402
+}
+
+fn triggerPureComptimeTemplate() -> Int {
+  pureComptimeTemplate<Int>()
+}

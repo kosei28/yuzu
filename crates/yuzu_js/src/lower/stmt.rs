@@ -127,10 +127,6 @@ impl FnLowerer<'_, '_, '_> {
                     self.emit_return(None, out);
                 }
             }
-            TirStmt::Throw(expr) => {
-                let thrown = self.lower_throw_payload(expr, out);
-                out.push(JsStmt::Throw(thrown));
-            }
             TirStmt::Break => {
                 let label = if self.in_while_cond > 0
                     && let Some(outer) = self.loop_stack.last_mut()

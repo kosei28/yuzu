@@ -145,7 +145,7 @@ impl FileResolver<'_> {
                             r.resolve_type(p.ty);
                         }
                         r.resolve_type(f.sig.ret_ty);
-                        for eff in &f.sig.effects {
+                        for eff in f.sig.effects.iter().flatten() {
                             r.resolve_effect_item(eff);
                         }
                         r.with_local_scope(|r| {
@@ -181,7 +181,7 @@ impl FileResolver<'_> {
                                 r.resolve_type(p.ty);
                             }
                             r.resolve_type(efn.sig.ret_ty);
-                            for eff in &efn.sig.effects {
+                            for eff in efn.sig.effects.iter().flatten() {
                                 r.resolve_effect_item(eff);
                             }
                         });
@@ -331,20 +331,26 @@ impl FileResolver<'_> {
                         }
                         return Res::Def(kind, def_id);
                     }
-                    _ => {}
+                    _ => {
+                        // A non-type module item shadows primitives in type position unless a
+                        // local comptime `type` binding is in scope.
+                        if let Some(lid) = local_opt {
+                            return Res::Local(lid);
+                        }
+                    }
                 }
-            }
+            } else {
+                let name = self.interner.resolve(sym);
+                if let Some(prim) = lookup_prim_ty(name) {
+                    if let Some(lid) = local_opt {
+                        self.type_local_candidates.insert(ty_id, lid);
+                    }
+                    return Res::Prim(prim);
+                }
 
-            let name = self.interner.resolve(sym);
-            if let Some(prim) = lookup_prim_ty(name) {
                 if let Some(lid) = local_opt {
-                    self.type_local_candidates.insert(ty_id, lid);
+                    return Res::Local(lid);
                 }
-                return Res::Prim(prim);
-            }
-
-            if let Some(lid) = local_opt {
-                return Res::Local(lid);
             }
         }
 
@@ -605,7 +611,7 @@ impl FileResolver<'_> {
                     self.resolve_expr(*e);
                 }
             }
-            Stmt::Throw(expr) | Stmt::Expr(expr) => self.resolve_expr(*expr),
+            Stmt::Expr(expr) => self.resolve_expr(*expr),
             Stmt::Break | Stmt::Continue => {}
         }
     }

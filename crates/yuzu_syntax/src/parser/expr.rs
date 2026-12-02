@@ -36,14 +36,13 @@ impl Parser<'_> {
     }
 
     /// Parse an expression in statement position: stops immediately after a block-like primary
-    /// expression (`{ ... }`, `if`, `match`, `try`, `provide`) when followed by `-`, so a
-    /// following unary `-x` statement is never misparsed as binary subtraction.
+    /// expression (`{ ... }`, `if`, `match`, `try`, `provide`) so binary and pipe operators never
+    /// attach across a statement boundary.
     pub(super) fn parse_stmt_expr(&mut self) -> Option<CompletedMarker> {
         let lhs = self.parse_prefix_or_postfix()?;
         if self
             .completed_kind(lhs)
             .is_some_and(SyntaxKind::is_block_like_expr)
-            && self.at(SyntaxKind::MINUS)
         {
             return Some(lhs);
         }
@@ -398,9 +397,9 @@ impl Parser<'_> {
         self.expect(SyntaxKind::R_PAREN);
         if self.eat(SyntaxKind::ARROW) {
             self.parse_type();
-            if self.at(SyntaxKind::BANG) {
-                self.parse_effect_clause();
-            }
+        }
+        if self.at(SyntaxKind::BANG) {
+            self.parse_effect_clause();
         }
         if self.eat(SyntaxKind::FAT_ARROW) {
             self.parse_expr();

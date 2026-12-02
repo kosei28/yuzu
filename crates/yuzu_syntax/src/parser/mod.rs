@@ -558,21 +558,38 @@ if true {
         );
         assert!(has_unary, "expected unary `-x` as tail expression");
 
-        // Block-like statement followed by `(x)` or `!c` stays separated, while valid
-        // block-headed binary/pipe expressions in statement/tail/let position still parse.
+        // Block-like statement followed by `(x)` or `!c` stays separated, and `let` / parenthesized
+        // block-headed binary/pipe expressions, tail `throw`, and `() ! {} => ...` closures parse.
         for valid in [
             "fn f(c: Bool, x: Int) -> Int { if c { 1; }\n(x) }",
             "fn f(c: Bool) -> Bool { if c { 1; }\n!c }",
             "fn f(c: Bool) -> Int { let x = if c { 1 } else { 2 } + 3; x }",
-            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } + 3 }",
-            "fn f() -> Int { { 1 } + 2 }",
-            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } |> inc() }",
-            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } + 3; 0 }",
+            "fn f(c: Bool) -> Int { (if c { 1 } else { 2 }) + 3 }",
+            "fn f() -> Int { ({ 1 }) + 2 }",
+            "fn f(c: Bool) -> Int { (if c { 1 } else { 2 }) |> inc() }",
+            "fn f(c: Bool) -> Int ! { Throw<[#A]> } { if c { 1 } else { throw #A } }",
+            "fn f() -> Int ! { Throw<[#A]> } { throw #A }",
+            "fn f() -> () -> Int { () ! {} => 1 }",
+            "fn f() -> (Int) -> Int ! { Ask<{ a: Int }> } { (x: Int) ! { Ask<{ a: Int }> } { x } }",
         ] {
             let p = parse(FileId::new(0), valid);
             assert!(
                 p.diagnostics().is_empty(),
                 "expected `{valid}` to parse cleanly, got {:?}",
+                p.diagnostics()
+            );
+        }
+
+        // Unparenthesized binary/pipe operators after a block-like statement stop at the block boundary.
+        for split_bad in [
+            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } + 3 }",
+            "fn f() -> Int { { 1 } + 2 }",
+            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } |> inc() }",
+        ] {
+            let p = parse(FileId::new(0), split_bad);
+            assert!(
+                p.diagnostics().iter().any(|d| d.code == ErrorCode::E0104),
+                "expected E0104 for unparenthesized operator after block stmt `{split_bad}`, got {:?}",
                 p.diagnostics()
             );
         }

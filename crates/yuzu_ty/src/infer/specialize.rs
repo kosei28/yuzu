@@ -281,9 +281,9 @@ impl Checker<'_> {
                             .map(|p| this.lower_type_expr(p.ty))
                             .collect();
                         let ret_ty = this.lower_type_expr(f.sig.ret_ty);
-                        let has_explicit_eff = !f.sig.effects.is_empty();
-                        let decl_effects = if has_explicit_eff {
-                            this.lower_effects(&f.sig.effects, fn_span)
+                        let has_explicit_eff = f.sig.effects.is_some();
+                        let decl_effects = if let Some(effs) = &f.sig.effects {
+                            this.lower_effects(effs, fn_span)
                         } else {
                             EffectRow::pure()
                         };
