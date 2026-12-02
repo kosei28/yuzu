@@ -13,9 +13,9 @@
 
 ---
 
-## 2. 内部型表現（`yuzu_ty::ty`）
+## 2. 内部型表現（`yuzu_ty::ty` / `yuzu_ty::tir`）
 
-型は `TyInterner`（アリーナ）で管理し、安価な `Copy` ID（`TyId`）で扱います。
+型は `TyInterner`（アリーナ）で管理し、安価な `Copy` ID（`TyId`）で扱います。`yuzu_ty::ty` は責務別に `fold`（`TyResolver` / `TyVisitor` / `TyFolder` / `TypeSubstituter` / `NormalizeFolder`）、`canon`（`CanonTy` / `canonicalize_ty`）、`expand`（`HeadExpander` / `extract_option_inner`）、`display` へ分割し、`yuzu_ty::tir` は `visit`（`TirVisitor` / `TirMutVisitor`）と `builder`（`TirBuilder`）を提供します。
 
 ```rust
 pub enum TyKind {
@@ -118,19 +118,17 @@ pub enum EffectTail {
 
 JavaScript のプレーンオブジェクトは重複キーを保持できず必ず上書きするため、Scoped Labels（同一行内の重複ラベル許容）ではレコード拡張・制限時に実行時型不整合が起きるか、ゼロコストな JS オブジェクト表現を放棄せざるを得ません。そのため、Yuzu のレコード行とバリアント行は**ラベル一意性**を強制する **Rémy 方式 + Lacks 制約** を採用します（表面構文に専用 Lacks 記法は持たず、`{ k: T, ..R }` の整形式条件として暗黙に `R \ k` を導入）。
 
-### 3.1 単一化テーブル（Union-Find + 一般化レベル + Lacks）
+### 3.1 単一化テーブル（`yuzu_ty::unify`）
 
-各推論変数は `UnifyTable` 内で管理します：
+`UnifyTable` はサブモジュール（`vars`, `row`, `effect`, `coinductive`）に分割して管理します：
 
-- `TyVarState`:
-  - `Unbound { level: u32 }`
-  - `Link(TyId)`
-- `RowVarState`:
-  - `Unbound { kind: RowKind, level: u32, lacks: FxIndexSet<Symbol> }`
-  - `Link(RecordRow | VariantRow)`
-- `EffVarState`:
-  - `Unbound { level: u32 }`
-  - `Link(EffectRow)`
+- **`vars::VarStore`**: 推論変数の状態をカプセル化し、スナップショット／ロールバック（`VarSnapshot`）とリンク鎖を辿るフラグ検査・伝播を提供する。
+  - `TyVarState`: `Unbound` / `Linked(TyId)`
+  - `RowVarState`: `Unbound { kind: RowKind, lacks: FxIndexSet<Symbol> }` / `LinkedRecord(RecordRow)` / `LinkedVariant(VariantRow)`
+  - `EffVarState`: `Unbound { pinned_with_ctx, no_throw }` / `Linked { row, pinned_with_ctx, no_throw }`
+- **`row::RowSpec`**: レコード行・バリアント行・`Ask`・`Throw` で共通する Rémy 行単一化・Lacks 制約検証・エフェクト部分行照合・行マージを単一のジェネリック実装へ統一する。
+- **`effect`**: エフェクト行の正規化・検証・`merge_effect_rows`・`unify_effect_rows` および 2 層 Effect ABI（`Pure` / `WithCtx`）判定を担う。
+- **`coinductive`**: 余帰納仮定集合 `active_pairs: FxIndexSet<(CanonTy, CanonTy)>` および `container_depth` / `fn_depth` / `unfold_depth` をスコープ付きガードで管理する。
 
 ### 3.2 レコード行の単一化（`unify_record_rows(r1, r2)`）
 
@@ -212,7 +210,7 @@ pub type Value = [ #Null | #Bool(Bool) | #Num(Float) | #Str(String) | #Arr(Array
 - **違法（Unguarded Cycle）**: `type A = A;` や `type A = B; type B = A;` のようにガードなしで循環している → コンパイルエラー `E0330`。
 
 ### 5.2 単一化時の余帰納的仮定（Coinductive Unification）
-`Ty::Alias` は HIR→TIR 変換時に一括展開せず、単一化時に必要になった時点でのみ 1 段展開します。その際、`active_pairs: FxIndexSet<(TyId, TyId)>` に現在単一化中のペアを記録し、同一ペアに再到達したら即座に成功とみなす（Equi-recursive coinductive unification）ことで、無限ループを防ぎつつ `Value` 同士・`Value` と展開後バリアント型の単一化を高速かつ完全に終了させます。
+`TyKind::Alias` は HIR→TIR 変換時に一括展開せず、単一化時に必要になった時点でのみ 1 段展開します。その際、`active_pairs: FxIndexSet<(CanonTy, CanonTy)>` に現在単一化中の有向ペア（`actual <: expected`）を記録し、同一ペアに再到達したら即座に成功とみなす（Equi-recursive coinductive unification）ことで、無限ループを防ぎつつ `Value` 同士・ジェネリック再帰エイリアス・展開後バリアント型の単一化を高速かつ完全に終了させます。
 
 ---
 

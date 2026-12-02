@@ -5,9 +5,8 @@ use yuzu_base::{FxIndexSet, Interner, Span, Symbol, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::Literal;
 use yuzu_ty::{
-    CanonArg, CanonRecordRow, CanonTy, CanonVariantRow, RowTail, ScopeOwner, TirExpr, TirExprKind,
-    TirItem, TirMatchArm, TirModule, TirPat, TirProject, TirStmt, TyId, TyInterner, TyKind,
-    VariantRow,
+    CanonTy, RowTail, ScopeOwner, TirExpr, TirExprKind, TirItem, TirMatchArm, TirModule, TirPat,
+    TirProject, TirStmt, TyId, TyInterner, TyKind, VariantRow,
 };
 
 /// Run exhaustiveness and unreachable-arm analysis across all modules in a [`TirProject`].
@@ -530,7 +529,7 @@ impl Analyzer<'_> {
                     return true;
                 };
                 let key = self.tys.canonical_key(ty, 16);
-                let track_cycle = !canon_ty_has_depth_cap(&key);
+                let track_cycle = !key.has_depth_cap();
                 if track_cycle && !visiting.insert(key.clone()) {
                     return false;
                 }
@@ -549,7 +548,7 @@ impl Analyzer<'_> {
                     return true;
                 }
                 let key = self.tys.canonical_key(ty, 16);
-                let track_cycle = !canon_ty_has_depth_cap(&key);
+                let track_cycle = !key.has_depth_cap();
                 if track_cycle && !visiting.insert(key.clone()) {
                     return false;
                 }
@@ -620,61 +619,6 @@ fn col0_has_variant_constructors(matrix: &[Vec<Pat>]) -> bool {
         }
     }
     false
-}
-
-fn canon_arg_has_depth_cap(arg: &CanonArg) -> bool {
-    match arg {
-        CanonArg::Type(t) => canon_ty_has_depth_cap(t),
-        CanonArg::RecordRow(fs, _) => fs.iter().any(|(_, t)| canon_ty_has_depth_cap(t)),
-        CanonArg::VariantRow(cs, _) => cs
-            .iter()
-            .any(|(_, opt_t)| opt_t.as_ref().is_some_and(canon_ty_has_depth_cap)),
-        CanonArg::RowTail(_) => false,
-    }
-}
-
-fn canon_record_row_has_depth_cap(r: &CanonRecordRow) -> bool {
-    r.0.iter().any(|(_, t)| canon_ty_has_depth_cap(t))
-}
-
-fn canon_variant_row_has_depth_cap(v: &CanonVariantRow) -> bool {
-    v.0.iter()
-        .any(|(_, opt_t)| opt_t.as_ref().is_some_and(canon_ty_has_depth_cap))
-}
-
-fn canon_ty_has_depth_cap(ct: &CanonTy) -> bool {
-    match ct {
-        CanonTy::DepthCap => true,
-        CanonTy::Tuple(xs) => xs.iter().any(canon_ty_has_depth_cap),
-        CanonTy::Array(e) => canon_ty_has_depth_cap(e),
-        CanonTy::Dict(k, v) | CanonTy::Task(k, v) => {
-            canon_ty_has_depth_cap(k) || canon_ty_has_depth_cap(v)
-        }
-        CanonTy::Record(fs, _) => fs.iter().any(|(_, t)| canon_ty_has_depth_cap(t)),
-        CanonTy::Variant(cs, _) => cs
-            .iter()
-            .any(|(_, opt_t)| opt_t.as_ref().is_some_and(canon_ty_has_depth_cap)),
-        CanonTy::Fn(_, ps, ret, ask, throw, _, _) => {
-            ps.iter().any(canon_ty_has_depth_cap)
-                || canon_ty_has_depth_cap(ret)
-                || ask.as_ref().is_some_and(canon_record_row_has_depth_cap)
-                || throw.as_ref().is_some_and(canon_variant_row_has_depth_cap)
-        }
-        CanonTy::Opaque(_, args) | CanonTy::Extern(_, args) | CanonTy::Alias(_, args) => {
-            args.iter().any(canon_arg_has_depth_cap)
-        }
-        CanonTy::Unit
-        | CanonTy::Never
-        | CanonTy::Bool
-        | CanonTy::Int
-        | CanonTy::Float
-        | CanonTy::BigInt
-        | CanonTy::String
-        | CanonTy::Unknown
-        | CanonTy::Param(_)
-        | CanonTy::Infer(_)
-        | CanonTy::Error => false,
-    }
 }
 
 /// Simplified pattern representation for Maranget matrix operations.

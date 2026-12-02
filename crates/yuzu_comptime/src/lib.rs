@@ -1802,41 +1802,16 @@ fn expect_type_val(
     }
 }
 
-/// Expand `TyKind::Alias` ONLY — NEVER expands `TyKind::Opaque` so opaque boundaries are 100% enforced!
-fn expand_aliases_only(tys: &mut TyInterner, mut ty: TyId) -> TyId {
-    for _ in 0..64 {
-        if let TyKind::Alias { def_id, args } = tys.get(ty).clone()
-            && let Some(info) = tys.alias_defs.get(&def_id).cloned()
-        {
-            ty = tys.substitute(info.target, &info.type_params, &args);
-        } else {
-            break;
-        }
-    }
-    ty
+fn expand_aliases_only(tys: &mut TyInterner, ty: TyId) -> TyId {
+    yuzu_ty::HeadExpander::aliases_only().expand_static(tys, ty)
 }
 
-/// Returns `Some(inner)` iff `ty` is `Option<inner>` = `[#Some(inner) | #None]` (closed).
 fn extract_option_inner(
     tys: &TyInterner,
     interner: &yuzu_base::Interner,
     ty: TyId,
 ) -> Option<TyId> {
-    let TyKind::Variant(row) = tys.get(ty) else {
-        return None;
-    };
-    if row.tail != yuzu_ty::RowTail::Closed || row.cases.len() != 2 {
-        return None;
-    }
-    let some = interner.lookup("Some")?;
-    let none = interner.lookup("None")?;
-    if !matches!(row.cases.get(&none), Some(None)) {
-        return None;
-    }
-    match row.cases.get(&some) {
-        Some(Some(inner)) => Some(*inner),
-        _ => None,
-    }
+    yuzu_ty::extract_option_inner(tys, interner, ty)
 }
 
 /// Look up a `pub fn <decl_name>` inside the defining module of an `opaque type` (or `extern type`).
