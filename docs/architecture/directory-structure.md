@@ -133,6 +133,7 @@ flowchart BT
     driver --> comptime
     driver --> analysis
     driver --> js
+    cli --> base
     cli --> driver
     cli --> diag
 ```
@@ -173,7 +174,7 @@ flowchart BT
 ### `yuzu_syntax`
 - `syntax_kind.rs`: マクロ生成の `SyntaxKind`（トークン・構文ノード種別）と `YuzuLanguage`
 - `lexer.rs`: 手書き UTF-8 字句解析器（ネストコメント・`///`・`#Tag`・数値リテラル）
-- `parser/`: イベント駆動パーサ（`mod.rs`, `event.rs`, `sink.rs`, `lookahead.rs`）
+- `parser/`: イベント駆動パーサ（`mod.rs`, `event.rs`, `sink.rs`, `lookahead.rs`, `item.rs`, `ty.rs`, `expr.rs`, `stmt.rs`, `pat.rs`）
 - `ast/`: `SyntaxNode` をラップする型安全 AST ビュー（`mod.rs`, `items.rs`, `types.rs`, `exprs.rs`, `stmts.rs`, `pats.rs`, `support.rs`）
 
 ### `yuzu_hir`

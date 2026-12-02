@@ -346,14 +346,19 @@ fn check_no_historical_markers(root: &Path, violations: &mut Vec<String>) -> Res
 
     for path in files {
         let rel = path.strip_prefix(root).unwrap_or(&path);
-        let rel_str = rel.to_string_lossy();
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
         // Policy files intentionally quote forbidden examples; this linter defines them.
         if matches!(
-            rel_str.as_ref(),
+            rel_str.as_str(),
             "AGENTS.md" | "docs/contributing/standards.md" | "xtask/src/main.rs"
         ) || rel_str.starts_with(".github/")
         {
             continue;
+        }
+        if let Some(marker) = find_historical_marker(&rel_str) {
+            violations.push(format!(
+                "historical/process marker `{marker}` in file path `{rel_str}`"
+            ));
         }
         let text = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
@@ -452,6 +457,7 @@ mod tests {
         assert!(find_historical_marker("fn e2e_slice_a_test()").is_some());
         assert!(find_historical_marker("fn e2e_slice1_test()").is_some());
         assert!(find_historical_marker("fn reviewer_soundness()").is_some());
+        assert!(find_historical_marker("tests/ui/effects/slice_z_regression.yuzu").is_some());
         assert!(find_historical_marker("// 監査指摘対応").is_some());
 
         // Legitimate prose and Rust/Yuzu syntax (including multibyte UTF-8) must not trigger.

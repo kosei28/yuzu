@@ -122,7 +122,7 @@ pub fn main() -> {
         "effect-poly `mapArray` must take $ctx:\n{js}"
     );
 
-    let res = run_yuzu_e2e("m3_effects_and_poly_hof", src)?;
+    let res = run_yuzu_e2e("effects_and_poly_hof", src)?;
     assert_eq!(res["pureMapped"], serde_json::json!([2, 4, 6]));
     assert_eq!(res["closureMapped"], serde_json::json!([11, 12, 13]));
     assert_eq!(res["askMapped"], serde_json::json!([2, 4, 6]));
@@ -218,7 +218,7 @@ pub async fn main() -> {
   }
 }
 "#;
-    let res = run_yuzu_e2e("m3_async_concurrency", src)?;
+    let res = run_yuzu_e2e("async_concurrency_and_all", src)?;
     assert_eq!(res["okUser"], "user:alice");
     assert_eq!(res["okCart"], 42);
     assert_eq!(res["okAgain"], "user:alice");

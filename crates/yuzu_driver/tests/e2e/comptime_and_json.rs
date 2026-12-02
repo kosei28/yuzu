@@ -168,7 +168,7 @@ pub fn main() -> {
         "comptime fn `lit` must be erased from JS output:\n{js}"
     );
 
-    let res = run_yuzu_e2e("m4_comptime_json", src)?;
+    let res = run_yuzu_e2e("comptime_json_roundtrip", src)?;
     assert_eq!(res["port"], 8080);
     assert_eq!(
         res["fields"],
@@ -327,7 +327,7 @@ pub fn main() -> {
         "parameter named `Infinity` must be escaped to `$Infinity`:\n{js}"
     );
 
-    let res = run_yuzu_e2e("issue11_ctfe_soundness", src)?;
+    let res = run_yuzu_e2e("ctfe_shorthand_and_floats", src)?;
     assert_eq!(res["boxX"], 42);
     assert_eq!(res["constDepEq"], true);
     assert_eq!(res["helperDepEq"], true);
@@ -443,7 +443,7 @@ pub fn main() -> {
   }
 }
 "#;
-    let res = run_yuzu_e2e("issue13_comptime_if_cond", src)?;
+    let res = run_yuzu_e2e("comptime_if_cond_shorthand", src)?;
     assert_eq!(res["shorthandLhs"], 1);
     assert_eq!(res["shorthandRhs"], 10);
     assert_eq!(res["shorthandCall"], 100);
@@ -552,7 +552,7 @@ pub fn main() -> {
   }
 }
 "#;
-    let res = run_yuzu_e2e("issue15_comptime_for_and_return", src)?;
+    let res = run_yuzu_e2e("comptime_for_composite_values", src)?;
     assert_eq!(res["recordSum"], 33);
     assert_eq!(res["nested2dSum"], 10);
     assert_eq!(res["opaqueSum"], 42);

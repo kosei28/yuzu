@@ -133,7 +133,7 @@ pub fn main() -> {
 }
 "#;
 
-    let res = run_yuzu_e2e("m2_rows_variants_opaque", src)?;
+    let res = run_yuzu_e2e("rows_variants_opaque", src)?;
     assert_eq!(res["auditSum"], 42);
     assert_eq!(res["narrowed"], "timeout");
     assert_eq!(res["greetNamed"], "Hello, Yuzu");
