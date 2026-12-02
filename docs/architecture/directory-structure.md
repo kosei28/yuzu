@@ -143,7 +143,7 @@ flowchart BT
 1. **`yuzu_ty` と `yuzu_comptime` の相互連携（循環依存の回避）**:
    - パイプライン上は型検査と Comptime 評価が協調動作するが、クレート間の循環依存は Rust が許可しないし保守性も壊す。
    - 解決策として、**依存性逆転の原則（DIP）**を適用する：
-     - `yuzu_ty` が `trait ComptimeEngine`（`eval_comptime_fn`, `eval_tir`, `eval_tir_speculative`, `consume_fuel_step`, `max_specializations`）を定義する。
+     - `yuzu_ty` が `trait ComptimeEngine`（`is_attached`, `eval_comptime_fn`, `eval_tir`, `consume_fuel_step`, `max_specializations`）を定義する。
      - `yuzu_comptime` が `yuzu_ty` に依存して `ComptimeEngine` を実装する。
      - `yuzu_driver` が両者を結線（DI）して実行する。
    - これにより、`yuzu_ty` 単体でもモック/スタブ実装で純粋に単体テストでき、`yuzu_comptime` の変更が `yuzu_ty` の再コンパイルを引き起こさない。
@@ -205,7 +205,7 @@ flowchart BT
 - `reflect.rs`: `std:type` リフレクション述語・フィールド/バリアント抽出・`resolve_type_decl`
 
 ### `yuzu_comptime`
-- `budget.rs`: `EvalBudget`, 値ノード上限, `ComptimeError`, RAII ガード（`CallFrameGuard`, `ConstEvalGuard`, `SpeculativeGuard`）
+- `budget.rs`: `EvalBudget`, 値ノード上限, `ComptimeError`, RAII ガード（`CallFrameGuard`, `ConstEvalGuard`）
 - `eval.rs`: ゼロコピー TIR インタプリタと `LocalBindingsGuard`
 - `ops.rs`: `ResolvedUnaryOp` / `ResolvedBinOp` 評価（安全整数範囲・Gleam 風除算・`BigInt` 上限・UTF-16 比較）
 - `builtins.rs`: `Compile::error`・`Int`・`String`・`Array`・`Type` 組み込み関数評価

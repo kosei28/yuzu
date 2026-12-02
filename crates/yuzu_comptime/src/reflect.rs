@@ -101,7 +101,7 @@ pub(crate) fn eval_type_builtin(
                 resolved: host.resolved,
                 tys: host.tys,
                 interner: host.interner,
-                transparent_scopes: host.transparent_scopes,
+                caller_scopes: host.reflect_caller_scopes,
                 diagnostics: host.diagnostics,
             };
             let found = resolve_type_decl(&mut env, target_ty, name, span, false).is_some();
@@ -120,7 +120,7 @@ pub(crate) fn eval_type_builtin(
                 resolved: host.resolved,
                 tys: host.tys,
                 interner: host.interner,
-                transparent_scopes: host.transparent_scopes,
+                caller_scopes: host.reflect_caller_scopes,
                 diagnostics: host.diagnostics,
             };
             let def_id = resolve_type_decl(&mut env, target_ty, name, span, true)

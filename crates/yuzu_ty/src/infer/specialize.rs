@@ -152,7 +152,12 @@ impl Checker<'_> {
             canon_args.push(c);
         }
 
-        let key = SpecializeKey::UserFn(self.output_file, def_id, canon_args);
+        let key = SpecializeKey::UserFn(
+            self.output_file,
+            def_id,
+            self.sorted_reflect_caller_scopes(),
+            canon_args,
+        );
         let reserved = self.reserve_specialization(&key, span);
         let target_is_async =
             self.state.def_tys.get(&def_id).is_some_and(|&ty| {
@@ -245,7 +250,10 @@ impl Checker<'_> {
                 let prev_hit_unfinalized = std::mem::replace(&mut self.spec.hit_unfinalized, false);
                 let synth_start = self.spec.next_synth_local;
 
-                let mut spec_ctx = BodyCtx::new(def_scopes);
+                let mut spec_ctx = BodyCtx::with_reflect_scopes(
+                    def_scopes,
+                    self.body.reflect_caller_scopes.clone(),
+                );
                 if let Some(scheme) = self.state.fn_schemes.get(&def_id) {
                     spec_ctx.current_param_lacks = scheme.param_lacks.clone();
                     spec_ctx.current_row_kinds = scheme.row_kinds.clone();
@@ -837,8 +845,8 @@ impl Checker<'_> {
         }
     }
 
-    pub(crate) fn sorted_transparent_scopes(&self) -> Vec<ScopeOwner> {
-        let mut scopes: Vec<ScopeOwner> = self.body.transparent_scopes.iter().copied().collect();
+    pub(crate) fn sorted_reflect_caller_scopes(&self) -> Vec<ScopeOwner> {
+        let mut scopes: Vec<ScopeOwner> = self.body.reflect_caller_scopes.iter().copied().collect();
         scopes.sort();
         scopes
     }

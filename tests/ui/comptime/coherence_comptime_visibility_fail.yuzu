@@ -1,0 +1,72 @@
+// mode: check-fail
+
+from "std:type" use Type;
+
+// 1. Strict `const` CTFE: closures, safe-int overflow, `provide`, and cycles fail at compile time.
+const BAD_CLOSURE: (Int) -> Int = (x) => x; //~ ERROR E0503
+const BAD_OVERFLOW: Int = 9007199254740991 + 1; //~ ERROR E0503
+const BAD_PROVIDE: Int = provide { x: 1 } { (perform Ask()).x }; //~ ERROR E0503
+const CYC_A: Int = CYC_B + 1; //~ ERROR E0501
+const CYC_B: Int = CYC_A + 1; //~ ERROR E0501
+
+// 2. `comptime` type parameters must precede runtime type/row parameters.
+fn badParamOrder<T, comptime U: type>(x: T) -> T { //~ ERROR E0301
+  let _ = Type::isPrimitive(U);
+  x
+}
+
+// 3. Caller-site reflection visibility applies identically to user `fn<comptime T: type>`.
+fn myDecode<comptime T: type>(n: Int) -> T {
+  Type::callDecl(T, "fromInt", n) //~ ERROR E0511
+}
+
+mod PrivFn {
+  pub opaque type T = Int;
+  fn fromInt(n: Int) -> T { n }
+  pub fn okInside() -> T {
+    myDecode<T>(42)
+  }
+}
+
+mod Outer {
+  mod Inner {
+    pub opaque type Secret = Int;
+    pub fn fromInt(n: Int) -> Secret { n }
+    pub fn okInner() -> Secret {
+      myDecode<Secret>(7)
+    }
+  }
+  pub use Inner::Secret;
+  pub fn okOuter() -> Secret {
+    myDecode<Secret>(8)
+  }
+}
+
+fn badOutsidePrivFn() -> PrivFn::T {
+  myDecode<PrivFn::T>(1)
+}
+
+fn badOutsideNested() -> Outer::Secret {
+  myDecode<Outer::Secret>(2)
+}
+
+// 4. Local `const` is strict CTFE (even inside `if false`) and `let` literals are runtime variables.
+fn spinForever() -> Int {
+  let mut k = 0;
+  while true {
+    k = k + 1;
+  }
+  k
+}
+
+fn badLocalConsts() -> Int {
+  const L_CLOSURE: (Int) -> Int = (x) => x; //~ ERROR E0503
+  let _ = L_CLOSURE;
+  let x = 5;
+  let _ = comptime if x == 5 { 1 } else { 0 }; //~ ERROR E0503
+  if false {
+    const DEAD_SPIN: Int = spinForever(); //~ ERROR E0501
+    let _ = DEAD_SPIN;
+  }
+  0
+}

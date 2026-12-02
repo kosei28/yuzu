@@ -590,6 +590,29 @@ impl Checker<'_> {
                                 == TypeParamKind::ComptimeType
                         });
                         if has_comptime_type_param {
+                            let mut seen_runtime_tp = false;
+                            for &tp in &type_params {
+                                if self.resolved.type_params[tp.0 as usize].kind
+                                    == TypeParamKind::ComptimeType
+                                {
+                                    if seen_runtime_tp {
+                                        let tp_span = self.resolved.type_params[tp.0 as usize].span;
+                                        self.state.diagnostics.push(
+                                            Diagnostic::error(
+                                                ErrorCode::E0301,
+                                                "`comptime` type parameters must precede runtime type and row parameters",
+                                            )
+                                            .with_primary_label(
+                                                tp_span,
+                                                "move `comptime` type parameter before runtime parameters",
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                } else {
+                                    seen_runtime_tp = true;
+                                }
+                            }
                             if f.kind == FnKind::Comptime {
                                 self.state.diagnostics.push(
                                     Diagnostic::error(
@@ -816,7 +839,8 @@ impl Checker<'_> {
             .get(&def_id)
             .copied()
             .unwrap_or(self.state.tys.error);
-        let mut const_ctx = BodyCtx::new(self.body.transparent_scopes.clone());
+        let diag_before = self.state.diagnostics.len();
+        let mut const_ctx = self.body.inherit_scopes();
         const_ctx.comptime_env = self.body.comptime_env.clone();
         let (mut value, inner_ctx) = self.with_body_ctx(const_ctx, |this| {
             let v = this.check_expr(c.value, ty);
@@ -839,6 +863,13 @@ impl Checker<'_> {
             false,
         );
         self.normalize_tir_expr(&mut value);
+        if self.state.diagnostics.len() == diag_before
+            && self.comptime.is_attached()
+            && let Some(cv) = self.eval_comptime_tir(&value, const_span)
+        {
+            value = self.comptime_value_to_tir(cv, ty, const_span);
+            self.normalize_tir_expr(&mut value);
+        }
         let tir_const = TirConst {
             def_id,
             name: name_sym,
@@ -895,7 +926,7 @@ impl Checker<'_> {
         if let Some(ask_row) = &decl_effects.ask {
             fn_init_ambient.known_ask_fields = self.unify.normalize_record_row(ask_row).fields;
         }
-        let mut fn_ctx = BodyCtx::new(self.body.transparent_scopes.clone());
+        let mut fn_ctx = self.body.inherit_scopes();
         if let Some(scheme) = self.state.fn_schemes.get(&def_id) {
             fn_ctx.current_param_lacks = scheme.param_lacks.clone();
             fn_ctx.current_row_kinds = scheme.row_kinds.clone();
@@ -927,7 +958,7 @@ impl Checker<'_> {
             return Vec::new();
         }
         let first_span = self.hir.source_map.stmt_span(stmts[0]);
-        let mut top_ctx = BodyCtx::new(self.body.transparent_scopes.clone());
+        let mut top_ctx = self.body.inherit_scopes();
         // File-root statements run in native ES Module top-level scope: top-level `await` and
         // unhandled `Throw` are permitted, while `Ask` still requires `provide` and `return` is forbidden.
         top_ctx.ambient = AmbientEffects::new(true, false);

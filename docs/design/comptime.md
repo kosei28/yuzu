@@ -61,7 +61,7 @@ pub enum ComptimeValue {
 
 `yuzu_comptime` は HIR を再解釈せず、型検査済みの **TIR（`TirExpr` / `TirStmt` / `TirPat` / `TirFn` / `TirConst`）を直接評価**します。これにより演算子オーバーロード解決・レコード shorthand 展開・`Int`/`Float`/`BigInt` 数値型判別・`ComptimeValue` への型整合性検証がすべて `yuzu_ty` に一元化されます。
 
-- `budget.rs`: `EvalBudget`、値ノード割り当て上限、呼び出しスタック追跡、構造化エラー `ComptimeError`、および RAII ガード（`CallFrameGuard` / `ConstEvalGuard` / `SpeculativeGuard`）
+- `budget.rs`: `EvalBudget`、値ノード割り当て上限、呼び出しスタック追跡、構造化エラー `ComptimeError`、および RAII ガード（`CallFrameGuard` / `ConstEvalGuard`）
 - `eval.rs`: ゼロコピー TIR インタプリタ（式・文・ガード付き OR パターン遅延 DFS バックトラック照合・`comptime fn` 呼び出し）と `LocalBindingsGuard`
 - `ops.rs`: `ResolvedUnaryOp` / `ResolvedBinOp` の決定論的評価（安全整数範囲検査、Gleam 風整数除算 `b == 0 => 0`、`BigInt` 65,536-bit 上限、UTF-16 文字列比較）
 - `builtins.rs`: `Compile::error`・`Int::div`/`rem`・`String::len`/`contains`・`Array::len`/`get`・`Type::*` 組み込み関数評価
@@ -79,7 +79,7 @@ pub struct FuelBudget {
 ```
 
 - 各式評価・ループ反復・関数呼び出しごとに `consume_step()` を呼び出し、0 に達したら「コンパイル時評価のステップ上限を超過しました（無限ループの可能性があります）」エラー（`E0501`）を**評価スタックトレース付き**で報告する。
-- 投機的評価（通常 `const` 初期化子の折り畳み等）は `SpeculativeGuard` により独立したステップ上限で実行し、失敗時に診断や親の燃料を汚染しない。
+- モジュールレベルおよびローカル `const` 宣言は常に必須のコンパイル時評価（CTFE）を行い、評価結果へ折り畳む（非定数式・オーバーフロー・燃料切れは実行時フォールバックせず `E0501`/`E0502`/`E0503` でエラーとする）。
 - `comptime fn` 自体は純粋同期関数であることを宣言時に検証する（`async`・`Ask`・`Throw`・`extern` 呼び出しを禁止）。
 - `Compile::error(msg)` が実行されると、評価を即中断し、`msg` をメッセージ本文・呼び出し元（例：`Port::lit(99999)`）をプライマリスパン・`Compile::error` 位置をセカンダリラベルとした診断 `E0502` を発行する。
 
@@ -129,8 +129,9 @@ sequenceDiagram
    - 各要素 `elem` に対して `item` をコンパイル時定数環境へ束縛し、`body` を複製・展開（ループアンロール）して連結する。
    - アンロール中に `elem.name`（`String`）はレコードフィールド参照やキー比較のリテラルへ、`elem.ty`（`TypeVal`）は再帰呼び出し `decodeValue<elem.ty>(...)` の型引数へ直接埋め込まれる。
 3. **混合ジェネリクス（`fn<comptime T: type, U, ..R>`）の特殊化**:
-   - `comptime T: type` パラメータと通常の型／行パラメータを併せ持つ関数では、呼び出し箇所で `comptime` 型引数を確定したうえで残りの型／行パラメータを単一化・推論して特殊化する（先頭プレフィックスの `comptime` 型引数のみ明示して後続の通常型引数を省略することも可能）。
-   - 明示的エフェクト節を持たない再帰的特殊化が `async` やエフェクト境界を跨ぐ場合は `E0503` で拒否する。
+   - `comptime T: type` パラメータは通常の型／行パラメータより前に宣言しなければならない（順序違反は宣言時に `E0301`）。呼び出し箇所で `comptime` 型引数を確定したうえで残りの型／行パラメータを単一化・推論して特殊化する（先頭プレフィックスの `comptime` 型引数のみ明示して後続の通常型引数を省略することも可能）。
+   - 特殊化キャッシュ（`SpecializeKey::UserFn`）はファイル・定義・呼び出し元のリフレクション可視性スコープ・正規化型引数組をキーとし、特殊化本体は定義モジュールの不透明境界（`transparent_scopes`）を保ちつつ呼び出し元の可視性スコープ（`reflect_caller_scopes`）を継承する。
+   - エフェクト節を省略した `fn<comptime T: type>` は本体からエフェクトを推論し、`! {}` を明示した場合は純粋関数として検査する。明示的エフェクト節を持たない再帰的特殊化が `async` やエフェクト境界を跨ぐ場合は `E0503` で拒否する。
 
 ### 3.2 `std:type` リフレクション API と不透明型セキュリティ境界
 
@@ -143,8 +144,8 @@ sequenceDiagram
 | `Type::variants(T)` | `Array<{ tag: String, hasPayload: Bool, payloadTy: type }>` | バリアント以外（外部不透明型含む）はコンパイルエラー `E0510` |
 | `Type::isOption(T)` / `Type::inner(T)` | `Option<U>` 判定および `Option<U>` / `Array<U>` の内部型 `U` の取得 | `false`（不透明型の内部を覗かない） |
 | `Type::isPrimitive(T)` / `Type::isTuple(T)` / `Type::isArray(T)` / `Type::isDict(T)` | プリミティブ・タプル・配列・辞書の判定 | `false` |
-| `Type::hasDecl(T, name)` | `T` の定義モジュールに `pub` 宣言 `name` があるか | **許可**：`pub` 宣言の有無のみ `Bool` で返す |
-| `Type::callDecl(T, name, args...)` | `T` の定義モジュールの `pub fn <name>(args...)` への直接呼び出しノードへ展開 | **許可**：可視性検査を通過した `pub` 関数のみ展開。存在しない場合はエラー `E0511` |
+| `Type::hasDecl(T, name)` | 呼び出し元からアクセス可能な宣言 `name` が `T` の定義モジュールにあるか | 通常の可視性規則に従い `Bool` を返す（定義モジュール内は非公開も可、他ファイルからは公開到達可能な `pub` 宣言のみ） |
+| `Type::callDecl(T, name, args...)` | 呼び出し元からアクセス可能な `T` の定義モジュールの関数 `<name>(args...)` への直接呼び出しノードへ展開 | 通常の可視性規則を満たす関数のみ展開。未定義・アクセス不可の場合はエラー `E0511` |
 
 > **設計の要点**: `Type::callDecl(Email::T, "parseJson", val)` は、特殊化フェーズで通常の関数呼び出し TIR へと直接展開されます。そのため、`Email::parseJson` の引数型・戻り値型・`Throw<[#InvalidEmail(String) | #ExpectedString]>` はすべて既存の型チェッカによって自動検証・自動伝播されます。
 

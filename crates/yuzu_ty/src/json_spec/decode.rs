@@ -105,7 +105,7 @@ impl Checker<'_> {
         let canon = self.require_exact_canon_ty(target_ty, span)?;
         let key = SpecializeKey::JsonDecodeEntry(
             self.output_file,
-            self.sorted_transparent_scopes(),
+            self.sorted_reflect_caller_scopes(),
             canon,
         );
         let reserved = self.reserve_specialization(&key, span);
@@ -250,7 +250,7 @@ impl Checker<'_> {
         let canon = self.require_exact_canon_ty(target_ty, span)?;
         let key = SpecializeKey::JsonDecodeValue(
             self.output_file,
-            self.sorted_transparent_scopes(),
+            self.sorted_reflect_caller_scopes(),
             canon,
         );
         let reserved = self.reserve_specialization(&key, span);
@@ -364,7 +364,7 @@ impl Checker<'_> {
             return self.build_decode_value_body(expanded, v_lid, span, acc_effects);
         }
 
-        // 3. Opaque type -> MUST delegate to `pub fn parseJson(v: Json::Value) -> T` (Spec §8.2 & §9)
+        // 3. Opaque type -> MUST delegate to an accessible `parseJson(v: Json::Value) -> T` (Spec §8.2 & §9)
         if let TyKind::Opaque { def_id, .. } = self.state.tys.get(target_ty).clone() {
             let parse_def = self.resolve_type_decl(target_ty, "parseJson", span, false);
             let Some(parse_def_id) = parse_def else {
@@ -379,10 +379,10 @@ impl Checker<'_> {
                     Diagnostic::error(
                         ErrorCode::E0502,
                         format!(
-                            "opaque type `{oname}` does not define `pub fn parseJson(v: Json::Value) -> {oname}`"
+                            "opaque type `{oname}` does not have an accessible `parseJson(v: Json::Value) -> {oname}`"
                         ),
                     )
-                    .with_primary_label(span, "missing `parseJson` for opaque type"),
+                    .with_primary_label(span, "missing accessible `parseJson` for opaque type"),
                 );
                 return None;
             };
@@ -392,7 +392,7 @@ impl Checker<'_> {
                 self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0502,
-                        "`parseJson` must be a runtime `pub fn`, not a `comptime` function",
+                        "`parseJson` must be a runtime `fn`, not a `comptime` function",
                     )
                     .with_primary_label(
                         span,

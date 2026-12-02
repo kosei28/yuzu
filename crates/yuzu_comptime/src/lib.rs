@@ -21,7 +21,7 @@ use yuzu_diagnostics::ErrorCode;
 use yuzu_resolve::DefId;
 use yuzu_ty::{ComptimeEngine, ComptimeEnv, ComptimeHost, ComptimeValue, FuelBudget, TirExpr};
 
-use crate::budget::{ComptimeError, EvalBudget, SpeculativeGuard};
+use crate::budget::{ComptimeError, EvalBudget};
 use crate::eval::EvalFlow;
 
 /// Default deterministic CTFE interpreter injected by `yuzu_driver`.
@@ -104,36 +104,6 @@ impl ComptimeEngine for DefaultComptimeEngine {
                 None
             }
         }
-    }
-
-    fn eval_tir_speculative(
-        &mut self,
-        host: &mut ComptimeHost<'_>,
-        expr: &TirExpr,
-        env: &ComptimeEnv,
-        call_span: Span,
-    ) -> Option<ComptimeValue> {
-        let mut guard = SpeculativeGuard::enter(self);
-        let mut scratch_diags = Vec::new();
-        let mut scratch_host = ComptimeHost {
-            tir_fns: host.tir_fns,
-            tir_consts: host.tir_consts,
-            def_tys: host.def_tys,
-            resolved: host.resolved,
-            tys: host.tys,
-            interner: host.interner,
-            transparent_scopes: host.transparent_scopes,
-            diagnostics: &mut scratch_diags,
-        };
-        let mut local_env = env.clone();
-        let res = match guard.eval_tir_expr(&mut scratch_host, expr, &mut local_env, call_span) {
-            Ok(EvalFlow::Value(v)) if scratch_diags.is_empty() => Some(v),
-            _ => None,
-        };
-        if res.is_some() {
-            guard.commit();
-        }
-        res
     }
 
     fn consume_fuel_step(&mut self, host: &mut ComptimeHost<'_>, span: Span) -> bool {

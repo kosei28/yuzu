@@ -224,28 +224,16 @@ const VIA_FN_B: Int = 40;
 fn applyThunk(f: () -> Int) -> Int {
   f()
 }
-const HOF_FORWARD_A: Int = applyThunk(() => HOF_FORWARD_B);
 const HOF_FORWARD_B: Int = 77;
 
-const FACT: (Int) -> Int = (n: Int) -> Int => if n == 0 { 1 } else { n * FACT(n - 1) };
-const FACT_5: Int = FACT(5);
+fn factFn(n: Int) -> Int {
+  if n == 0 { 1 } else { n * factFn(n - 1) }
+}
+const FACT_5: Int = factFn(5);
 
-// Forward references through record-wrapped & curried closures
-const BOX_THUNK: { f: () -> Int } = { f: () => BOX_TARGET };
-const BOX_CALL: Int = BOX_THUNK.f();
 const BOX_TARGET: Int = 55;
-
-const CURRIED_THUNK: () -> () -> Int = () => () => CURRIED_TARGET;
-const CURRIED_CALL: Int = CURRIED_THUNK()();
 const CURRIED_TARGET: Int = 66;
-
-const CONST_APPLY: (() -> Int) -> Int = (f: () -> Int) => f();
-const CONST_APPLY_CALL: Int = CONST_APPLY(() => CONST_APPLY_TARGET);
 const CONST_APPLY_TARGET: Int = 88;
-
-const PROVIDE_FORWARD_CALL: Int = provide { f: () => PROVIDE_FORWARD_TARGET } {
-  (perform Ask()).f()
-};
 const PROVIDE_FORWARD_TARGET: Int = 91;
 
 pub mod M1 {
@@ -354,6 +342,17 @@ pub fn main() -> {
     && match Dict::get(dBig, 9n) { #Some(b) => b, #None => false };
   let dictOpaqueInternal = KeyMod::lookup("ok");
 
+  let hofForwardA = applyThunk(() => HOF_FORWARD_B);
+  let boxThunk: { f: () -> Int } = { f: () => BOX_TARGET };
+  let boxCall = boxThunk.f();
+  let curriedThunk: () -> () -> Int = () => () => CURRIED_TARGET;
+  let curriedCall = curriedThunk()();
+  let constApply: (() -> Int) -> Int = (f: () -> Int) => f();
+  let constApplyCall = constApply(() => CONST_APPLY_TARGET);
+  let provideForwardCall = provide { f: () => PROVIDE_FORWARD_TARGET } {
+    (perform Ask()).f()
+  };
+
   {
     arrNanNone,
     arrInfNone,
@@ -375,12 +374,12 @@ pub fn main() -> {
     dictOpaqueInternal,
     forwardA: FORWARD_A,
     viaFnA: VIA_FN_A,
-    hofForwardA: HOF_FORWARD_A,
+    hofForwardA,
     fact5: FACT_5,
-    boxCall: BOX_CALL,
-    curriedCall: CURRIED_CALL,
-    constApplyCall: CONST_APPLY_CALL,
-    provideForwardCall: PROVIDE_FORWARD_CALL,
+    boxCall,
+    curriedCall,
+    constApplyCall,
+    provideForwardCall,
     crossModConst: M1::X,
     modMangleAll: [A::b(), A::c, A__b(), A__c, A::B::d(), A::B__d()],
   }

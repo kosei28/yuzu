@@ -345,6 +345,10 @@ pub(super) enum AliasTargetState {
 /// Per-body checking context swapped as a single unit across nested items and specialization.
 pub(crate) struct BodyCtx {
     pub(crate) transparent_scopes: FxIndexSet<ScopeOwner>,
+    /// Caller-site lexical scope stack governing `Type::hasDecl`, `Type::callDecl`, and `std:json`
+    /// declaration lookup. Inherited by specialized `fn<comptime T: type>` templates without
+    /// expanding their `transparent_scopes` (opaque encapsulation stays bound to the defining module).
+    pub(crate) reflect_caller_scopes: FxIndexSet<ScopeOwner>,
     pub(crate) current_param_lacks: FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
     pub(crate) current_row_kinds: FxIndexMap<TypeParamId, RowKind>,
     pub(crate) current_effect_params: FxIndexSet<TypeParamId>,
@@ -360,8 +364,17 @@ pub(crate) struct BodyCtx {
 
 impl BodyCtx {
     fn new(transparent_scopes: FxIndexSet<ScopeOwner>) -> Box<Self> {
+        let reflect_caller_scopes = transparent_scopes.clone();
+        Self::with_reflect_scopes(transparent_scopes, reflect_caller_scopes)
+    }
+
+    fn with_reflect_scopes(
+        transparent_scopes: FxIndexSet<ScopeOwner>,
+        reflect_caller_scopes: FxIndexSet<ScopeOwner>,
+    ) -> Box<Self> {
         Box::new(Self {
             transparent_scopes,
+            reflect_caller_scopes,
             current_param_lacks: fx_index_map(),
             current_row_kinds: fx_index_map(),
             current_effect_params: fx_index_set(),
@@ -372,6 +385,13 @@ impl BodyCtx {
             in_comptime_fn_def: false,
             pending_dict_key_checks: Vec::new(),
         })
+    }
+
+    fn inherit_scopes(&self) -> Box<Self> {
+        Self::with_reflect_scopes(
+            self.transparent_scopes.clone(),
+            self.reflect_caller_scopes.clone(),
+        )
     }
 
     fn for_file(file_id: FileId) -> Box<Self> {
@@ -510,6 +530,7 @@ impl<'a> Checker<'a> {
             tys: &mut self.state.tys,
             interner: self.interner,
             transparent_scopes: &self.body.transparent_scopes,
+            reflect_caller_scopes: &self.body.reflect_caller_scopes,
             diagnostics: &mut self.state.diagnostics,
         };
         f(self.comptime, &mut host)
@@ -526,7 +547,7 @@ impl<'a> Checker<'a> {
             resolved: self.resolved,
             tys: &mut self.state.tys,
             interner: self.interner,
-            transparent_scopes: &self.body.transparent_scopes,
+            caller_scopes: &self.body.reflect_caller_scopes,
             diagnostics: &mut self.state.diagnostics,
         };
         resolve_type_decl(&mut env, target_ty, decl_name, span, emit_error)
@@ -607,10 +628,14 @@ impl<'a> Checker<'a> {
         scope: ScopeOwner,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let inserted = self.body.transparent_scopes.insert(scope);
+        let inserted_t = self.body.transparent_scopes.insert(scope);
+        let inserted_r = self.body.reflect_caller_scopes.insert(scope);
         let res = f(self);
-        if inserted {
+        if inserted_t {
             self.body.transparent_scopes.shift_remove(&scope);
+        }
+        if inserted_r {
+            self.body.reflect_caller_scopes.shift_remove(&scope);
         }
         res
     }

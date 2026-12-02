@@ -11,7 +11,6 @@ use crate::DefaultComptimeEngine;
 
 pub(crate) const MAX_COMPTIME_VALUE_NODES: usize = 65_536;
 pub(crate) const MAX_COMPTIME_TOTAL_NODES: usize = 524_288;
-pub(crate) const SPECULATIVE_STEP_CAP: u64 = 10_000;
 
 /// Structured CTFE failure ensuring every error path either carries a concrete [`Diagnostic`]
 /// or explicitly acknowledges that a diagnostic was already emitted.
@@ -232,61 +231,5 @@ impl DerefMut for ConstEvalGuard<'_> {
 impl Drop for ConstEvalGuard<'_> {
     fn drop(&mut self) {
         self.0.budget.eval_in_progress_consts.pop();
-    }
-}
-
-/// RAII guard capping fuel for speculative evaluation and rolling back budget on failure.
-pub(crate) struct SpeculativeGuard<'a> {
-    engine: &'a mut DefaultComptimeEngine,
-    saved_steps: u64,
-    saved_nodes: usize,
-    cap: u64,
-    committed: bool,
-}
-
-impl<'a> SpeculativeGuard<'a> {
-    pub(crate) fn enter(engine: &'a mut DefaultComptimeEngine) -> Self {
-        let saved_steps = engine.budget.fuel.remaining_steps;
-        let saved_nodes = engine.budget.allocated_nodes;
-        let cap = saved_steps.min(SPECULATIVE_STEP_CAP);
-        engine.budget.fuel.remaining_steps = cap;
-        Self {
-            engine,
-            saved_steps,
-            saved_nodes,
-            cap,
-            committed: false,
-        }
-    }
-
-    pub(crate) fn commit(mut self) {
-        let used = self
-            .cap
-            .saturating_sub(self.engine.budget.fuel.remaining_steps);
-        self.engine.budget.fuel.remaining_steps = self.saved_steps.saturating_sub(used);
-        self.committed = true;
-    }
-}
-
-impl Deref for SpeculativeGuard<'_> {
-    type Target = DefaultComptimeEngine;
-
-    fn deref(&self) -> &Self::Target {
-        self.engine
-    }
-}
-
-impl DerefMut for SpeculativeGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.engine
-    }
-}
-
-impl Drop for SpeculativeGuard<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.engine.budget.fuel.remaining_steps = self.saved_steps;
-            self.engine.budget.allocated_nodes = self.saved_nodes;
-        }
     }
 }
