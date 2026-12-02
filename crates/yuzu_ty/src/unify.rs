@@ -2592,7 +2592,7 @@ impl UnifyTable {
         }
     }
 
-    /// Rémy record row unification with Lacks constraints (ADR-0003).
+    /// Rémy record row unification with Lacks constraints.
     pub fn unify_record_rows(
         &mut self,
         tys: &mut TyInterner,
@@ -2807,7 +2807,7 @@ impl UnifyTable {
         }
     }
 
-    /// Rémy variant row unification with Lacks constraints (ADR-0003).
+    /// Rémy variant row unification with Lacks constraints.
     pub fn unify_variant_rows(
         &mut self,
         tys: &mut TyInterner,

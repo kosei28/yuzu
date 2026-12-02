@@ -210,7 +210,7 @@ pub enum TirExprKind {
         callee: Box<TirExpr>,
         callee_abi: EffectAbi,
         is_async_call: bool,
-        /// `true` when directly wrapped in `await f(...)` so `$yuzuSpawn` can be omitted (ADR-0005).
+        /// `true` when directly wrapped in `await f(...)` so the fallback `$yuzuSpawn` guard can be omitted.
         immediate_await: bool,
         args: Vec<TirExpr>,
     },
@@ -243,7 +243,7 @@ pub enum TirExprKind {
     },
     Throw(Box<TirExpr>),
     Await(Box<TirExpr>),
-    /// General Effect ABI adapter between `Pure` and `WithCtx` calling conventions (ADR-0005),
+    /// General Effect ABI adapter between `Pure` and `WithCtx` calling conventions,
     /// including higher-order callback parameters and returned function values.
     EffectAdapt {
         inner: Box<TirExpr>,

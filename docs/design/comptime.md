@@ -1,7 +1,9 @@
 # コンパイル時評価・特殊化設計（`yuzu_comptime`）
 
 本ドキュメントは、Yuzu の単一言語コンパイル時計算（`comptime fn`、`const`、`comptime T: type`、`comptime if` / `comptime for`、`std:type` リフレクション、`std:json` 展開）の詳細設計を定義します。  
-対応仕様：[`language-spec.md` §7, §8.2](../spec/language-spec.md) / 関連 ADR：[ADR-0004](../adr/0004-interleaved-comptime-specialization.md)
+対応仕様：[`language-spec.md` §7, §8.2](../spec/language-spec.md)
+
+> **設計根拠（オンデマンド協調と DIP）**: `Json::decode<T>` やユーザー定義 `comptime T: type` 関数が内部の `Type::callDecl` 経由で送出する `Throw`/`Ask` エフェクトは特殊化を展開して初めて確定し、呼び出し元の `try ... catch` 型検査・網羅性検査に影響します。そのため「型検査後に一括展開」する直列パイプラインではなく、`yuzu_ty` が `trait ComptimeEngine` を定義し `yuzu_comptime` が実装する DIP 構成で型検査と特殊化をオンデマンド協調させます。
 
 ---
 

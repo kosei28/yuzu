@@ -1,5 +1,5 @@
 //! On-demand `Json::decode<T>` and `Json::encode<T>` specialization generating clean TIR
-//! functions via [`ComptimeEngine`] (spec §8.2, §9, §10; ADR-0004).
+//! functions via [`ComptimeEngine`] (spec §8.2, §9, §10).
 
 use yuzu_base::{Span, Symbol, fx_index_map};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};

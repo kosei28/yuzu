@@ -25,7 +25,7 @@ jobs:
           import os, re, sys
           title = os.environ["PR_TITLE"]
           allowed_types = "feat|fix|refactor|perf|test|docs|build|ci|style|chore|revert"
-          allowed_scopes = "base|diagnostics|syntax|hir|resolve|ty|comptime|analysis|js|std|driver|cli|harness|spec|arch|design|adr|git|ai|deps|xtask|release|workspace"
+          allowed_scopes = "base|diagnostics|syntax|hir|resolve|ty|comptime|analysis|js|std|driver|cli|harness|spec|arch|design|git|ai|deps|xtask|release|workspace"
           pat = rf"^({allowed_types})(\(({allowed_scopes})\))?!?: .+"
           if not re.match(pat, title):
               print(f"ERROR: PR title must follow Conventional Commits v1.0.0: {title!r}", file=sys.stderr)
@@ -56,15 +56,17 @@ jobs:
           if re.match(r"^[a-z]+(\([^)]+\))?!:", title):
               tier3_reasons.append("breaking change (`!`) in PR title")
 
-          protected_prefixes = (
+          protected_exact = (
               "docs/spec/language-spec.md",
-              "docs/adr/",
-              ".github/workflows/",
+              "Cargo.toml",
               "deny.toml",
               "clippy.toml",
           )
+          protected_prefixes = (
+              ".github/",
+          )
           for path in changed:
-              if any(path == p or path.startswith(p) for p in protected_prefixes):
+              if path in protected_exact or any(path.startswith(p) for p in protected_prefixes):
                   tier3_reasons.append(f"protected path modified: {path}")
 
           if tier3_reasons:

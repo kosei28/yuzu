@@ -1044,7 +1044,7 @@ impl Emitter<'_> {
 
                 let err_var = self.hygiene.fresh_temp();
                 let mut catch_body = Vec::new();
-                // Re-throw non-Yuzu JS exceptions (TypeError, RangeError, etc.) immediately (ADR-0005)
+                // Re-throw non-Yuzu JS exceptions (TypeError, RangeError, etc.) immediately.
                 let not_yuzu = JsExpr::Binary {
                     op: "||",
                     lhs: Box::new(JsExpr::Unary {

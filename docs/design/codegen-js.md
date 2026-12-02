@@ -1,7 +1,7 @@
 # JavaScript コード生成・ランタイム表現設計（`yuzu_js`）
 
 本ドキュメントは、検証済み TIR から人間可読な ES Modules（`.mjs`）および Source Map v3（`.mjs.map`）を生成するバックエンド（`yuzu_js`）の詳細設計を定義します。  
-対応仕様：[`language-spec.md` §1, §8, §9](../spec/language-spec.md) / 関連 ADR：[ADR-0005](../adr/0005-effect-abi-and-js-runtime-strategy.md)
+対応仕様：[`language-spec.md` §1, §8, §9](../spec/language-spec.md)
 
 ---
 
@@ -40,7 +40,9 @@
 
 ## 3. エフェクト呼び出し規約（Effect ABI）と変換規則
 
-[ADR-0005](../adr/0005-effect-abi-and-js-runtime-strategy.md) に基づき、各関数の JS シグネチャ（呼び出し規約）を明確に 3 分類します。
+各関数の JS シグネチャ（呼び出し規約）を明確に 3 分類します。
+
+> **設計根拠（3 区分 ABI と極小 `_std/` ランタイム）**: 全関数に `$ctx` を渡す統一 ABI は純粋関数の JS 可読性と相互運用性を損ない、逆に全高階関数をモジュール横断で完全モノモーフィゼーションすると 1 ファイル 1 モジュールの分割コンパイル原則に反します。3 区分 ABI＋最小アダプタ（`EffectAdapt`）と、オンデマンド出力の極小 `_std/` ランタイムにより、自然な JS 出力・分割コンパイル・`Task` 非同化安全性を両立します。
 
 | 関数のエフェクト種別 | JS シグネチャ | 例 |
 | :--- | :--- | :--- |

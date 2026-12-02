@@ -22,7 +22,7 @@ pub struct RowVarId(pub u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EffVarId(pub u32);
 
-/// 3-tier JS calling convention for functions and closures (ADR-0005).
+/// 3-tier JS calling convention for functions and closures.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EffectAbi {
     /// Pure or `Throw`-only (no `Ask`, no `..E`): `function f(args...)`
@@ -192,7 +192,7 @@ impl EffectRow {
         }
     }
 
-    /// Determine the JS Effect ABI (ADR-0005): `WithCtx` iff `Ask`, pinned ABI, or effect row tail is present.
+    /// Determine the JS Effect ABI: `WithCtx` iff `Ask`, pinned ABI, or effect row tail is present.
     #[must_use]
     pub const fn abi(&self) -> EffectAbi {
         if self.pinned_with_ctx

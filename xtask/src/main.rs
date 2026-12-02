@@ -1,7 +1,7 @@
 //! Development and CI fitness-function runner (`cargo xtask <cmd>`).
 //!
 //! Enforces architectural invariants defined in `docs/architecture/directory-structure.md`
-//! and `docs/contributing/ai-guardrails.md`.
+//! and `docs/contributing/standards.md`.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
