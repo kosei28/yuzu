@@ -43,18 +43,15 @@ impl Parser<'_> {
     fn parse_fn_type(&mut self) {
         let m = self.start();
         self.eat(SyntaxKind::KW_ASYNC);
+        let params = self.start();
         self.expect(SyntaxKind::L_PAREN);
-        while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
-            let before = self.pos;
-            self.parse_type();
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-            if self.pos == before {
-                self.bump();
-            }
-        }
+        self.parse_delimited(SyntaxKind::R_PAREN, SyntaxKind::COMMA, |p| {
+            let before = p.pos;
+            p.parse_type();
+            p.pos > before
+        });
         self.expect(SyntaxKind::R_PAREN);
+        self.complete(params, SyntaxKind::FN_PARAM_TYPES);
         self.expect(SyntaxKind::ARROW);
         self.parse_type();
         if self.at(SyntaxKind::BANG) {
@@ -64,7 +61,6 @@ impl Parser<'_> {
     }
 
     fn parse_paren_or_fn_or_tuple_type(&mut self) {
-        // Check if `(...)` is followed by `->` (function type)
         let mut i = 1usize;
         let mut depth = 1u32;
         while depth > 0 {
@@ -82,7 +78,7 @@ impl Parser<'_> {
         }
 
         let m = self.start();
-        self.bump(); // `(`
+        self.bump();
         if self.eat(SyntaxKind::R_PAREN) {
             self.complete(m, SyntaxKind::UNIT_TYPE);
             return;
@@ -105,7 +101,7 @@ impl Parser<'_> {
 
     fn parse_record_type(&mut self) {
         let m = self.start();
-        self.bump(); // `{`
+        self.bump();
         while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
             if self.at(SyntaxKind::DOT2) {
                 let tail = self.start();
@@ -134,7 +130,7 @@ impl Parser<'_> {
 
     fn parse_variant_type(&mut self) {
         let m = self.start();
-        self.bump(); // `[`
+        self.bump();
         self.eat(SyntaxKind::PIPE);
         while !self.at(SyntaxKind::R_BRACKET) && !self.at_eof() {
             if self.at(SyntaxKind::DOT2) {
@@ -166,24 +162,21 @@ impl Parser<'_> {
     pub(super) fn parse_type_args(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::LT);
-        while !self.at(SyntaxKind::GT) && !self.at_eof() {
-            let arg = self.start();
-            if self.eat(SyntaxKind::DOT2) {
-                self.expect(SyntaxKind::IDENT);
+        self.parse_delimited(SyntaxKind::GT, SyntaxKind::COMMA, |p| {
+            let arg = p.start();
+            if p.eat(SyntaxKind::DOT2) {
+                p.expect(SyntaxKind::IDENT);
             } else {
-                let before = self.pos;
-                self.parse_type();
-                if self.pos == before {
-                    self.abandon(arg);
-                    self.bump();
-                    continue;
+                let before = p.pos;
+                p.parse_type();
+                if p.pos == before {
+                    p.abandon(arg);
+                    return false;
                 }
             }
-            self.complete(arg, SyntaxKind::TYPE_ARG);
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-        }
+            p.complete(arg, SyntaxKind::TYPE_ARG);
+            true
+        });
         self.expect(SyntaxKind::GT);
         self.complete(m, SyntaxKind::TYPE_ARGS);
     }
@@ -192,44 +185,41 @@ impl Parser<'_> {
         let m = self.start();
         self.expect(SyntaxKind::BANG);
         self.expect(SyntaxKind::L_BRACE);
-        while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
-            let item = self.start();
-            if self.eat(SyntaxKind::DOT2) {
-                self.expect(SyntaxKind::IDENT);
-            } else if self.at(SyntaxKind::IDENT) {
-                let name = self.nth_text(0).to_owned();
-                let is_known = name == "Ask" || name == "Throw";
+        self.parse_delimited(SyntaxKind::R_BRACE, SyntaxKind::COMMA, |p| {
+            let item = p.start();
+            if p.eat(SyntaxKind::DOT2) {
+                p.expect(SyntaxKind::IDENT);
+            } else if p.at(SyntaxKind::IDENT) {
+                let is_known = p.at_contextual_kw("Ask") || p.at_contextual_kw("Throw");
+                let name = p.nth_text(0);
                 if !is_known {
-                    self.error_at_current(
+                    p.error_at_current(
                         ErrorCode::E0104,
                         format!(
                             "unknown effect `{name}`; expected `Ask<...>`, `Throw<...>`, or `..E`"
                         ),
                     );
                 }
-                self.bump();
-                if self.at(SyntaxKind::LT) {
-                    self.parse_type_args();
+                p.bump();
+                if p.at(SyntaxKind::LT) {
+                    p.parse_type_args();
                 } else if is_known {
-                    self.error_at_current(
+                    p.error_at_current(
                         ErrorCode::E0104,
                         format!("effect `{name}` requires a type argument, e.g. `{name}<...>`"),
                     );
                 }
             } else {
-                self.abandon(item);
-                self.error_at_current(
+                p.abandon(item);
+                p.error_at_current(
                     ErrorCode::E0104,
                     "expected `Ask<...>`, `Throw<...>`, or `..E`",
                 );
-                self.bump();
-                continue;
+                return false;
             }
-            self.complete(item, SyntaxKind::EFFECT_ITEM);
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-        }
+            p.complete(item, SyntaxKind::EFFECT_ITEM);
+            true
+        });
         self.expect(SyntaxKind::R_BRACE);
         self.complete(m, SyntaxKind::EFFECT_CLAUSE);
     }

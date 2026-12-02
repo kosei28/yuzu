@@ -40,12 +40,14 @@
 Token Stream ──▶ Parser (Vec<Event>) ──▶ TreeSink (Trivia 付与 + GreenNodeBuilder) ──▶ SyntaxNode (rowan)
                                                                                          │
                                                                                          ▼
-                                                                                 Typed AST Wrappers
+                                                                             yuzu_syntax::ast (AstNode)
 ```
 
-- パーサ本体は `Trivia`（空白・通常コメント）を自動的に読み飛ばし、`StartNode` / `Token` / `FinishNode` / `Error` イベント列のみを生成する。
+- パーサ本体は `Trivia`（空白・通常コメント）を自動的に読み飛ばし、`StartNode` / `Token` / `FinishNode` / `Error` イベント列のみを生成する。`Marker` はデバッグビルドで drop bomb として未完了・未破棄のノード開始を検出する。
 - `TreeSink` が `GreenNode` 構築時に Trivia を適切なノード境界に再接続し、元のソースと完全一致する Lossless CST を構築する。
 - `///` ドキュメントコメントは直後の `Item` ノードの先頭子要素として取り込む。
+- 位置依存の曖昧さを避けるため、関数型の引数リストは `FN_PARAM_TYPES`、マッチ腕のガード式は `MATCH_GUARD` として独立した CST ノードに包む。
+- `yuzu_syntax::ast` モジュール群（`items`, `types`, `exprs`, `stmts`, `pats`）は `AstNode` トレイトと型付きスロットアクセサを提供し、`yuzu_hir` 側が生の `rowan` ノード列を位置ベースで走査しない構造を維持する。
 
 ### 式の優先順位（Pratt Parsing）
 仕様 §4.1 の 9 段階優先順位をそのまま Binding Power テーブルへ写像します。
@@ -98,25 +100,33 @@ CST はツール向けには最適ですが、型検査や Comptime で直接扱
 
 ```rust
 pub struct ModuleHir {
-    pub module_id: ModuleId,
-    pub items: Vec<ItemId>,
+    pub file: FileId,
+    pub root_items: Vec<ItemId>,
+    pub items: Arena<Item>,
     pub exprs: Arena<Expr>,
     pub stmts: Arena<Stmt>,
     pub pats: Arena<Pat>,
     pub types: Arena<TypeExpr>,
+    pub row_uses: Arena<RowUse>,
     pub source_map: HirSourceMap,
 }
 
 pub enum ExprOrigin {
     Direct(TextRange),
     /// `lhs |> f(args)` から脱糖された呼び出し（診断時に元のパイプ位置を指せる）
-    DesugaredPipe { pipe_span: TextRange, callee_span: TextRange },
+    DesugaredPipe { pipe_range: TextRange, callee_range: TextRange },
     /// `{ x, }` から脱糖されたフィールド値
     RecordShorthand(TextRange),
     /// 省略された `-> Unit`
     ImplicitUnit(TextRange),
 }
 ```
+
+- 宣言名や引数名などの識別子は `Option<Symbol>` として保持し、構文エラー回復時にダミー文字列センチネル（`"_error"` 等）を生成しない。
+- `FnDecl` と `ExternFnDecl` のシグネチャ部（ジェネリクス・引数・戻り値型・エフェクト行）は `FnSig` として共有する。
+- `UseDecl` の参照元モジュール指定子は `Option<ImportSource>`（指定子文字列とテキスト範囲の組）として保持する。
+- 行変数参照（`..R`）は `row_uses: Arena<RowUse>` に各出現の `Symbol` と `TextRange` を格納して `RowUseId` を付与し、`yuzu_hir` と `yuzu_resolve` が出現位置の正確なスパンを保持する。
+- ローワリング実装は `yuzu_hir::lower` の責務別サブモジュール（`item`, `ty`, `expr`, `stmt`, `pat`, `literal`）へ分割し、`yuzu_syntax::ast` の型付きアクセサ経由で変換する。
 
 ### HIR ローワリングで行う脱糖（構文糖衣のみ）
 1. **パイプ演算子**: 右辺は必ず呼び出し形 `PipeTarget` とし（括弧なしの `x |> f` は構文エラー）、`x |> f(a, b)` → `Call { callee: f, args: [x, a, b] }`、`x |> f()` → `Call { callee: f, args: [x] }` へ統一脱糖する（`ExprOrigin::DesugaredPipe` を記録）。

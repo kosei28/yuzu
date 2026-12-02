@@ -2,188 +2,213 @@
 
 use yuzu_base::ice;
 
-/// All lexical tokens and composite syntax nodes in the Yuzu CST.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u16)]
-#[allow(non_camel_case_types)]
-pub enum SyntaxKind {
-    // --- Trivia ---
-    WHITESPACE = 0,
-    LINE_COMMENT,
-    BLOCK_COMMENT,
-    DOC_COMMENT,
+macro_rules! define_syntax_kinds {
+    ($( $variant:ident => $display:literal ),* $(,)?) => {
+        #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[repr(u16)]
+        #[allow(non_camel_case_types)]
+        pub enum SyntaxKind {
+            $($variant,)*
+            #[doc(hidden)]
+            __LAST,
+        }
 
-    // --- Keywords (31) ---
-    KW_AS,
-    KW_ASYNC,
-    KW_AWAIT,
-    KW_BREAK,
-    KW_CATCH,
-    KW_COMPTIME,
-    KW_CONST,
-    KW_CONTINUE,
-    KW_ELSE,
-    KW_EXTERN,
-    KW_FALSE,
-    KW_FN,
-    KW_FOR,
-    KW_FROM,
-    KW_IF,
-    KW_IN,
-    KW_LET,
-    KW_MATCH,
-    KW_MOD,
-    KW_MUT,
-    KW_OPAQUE,
-    KW_PERFORM,
-    KW_PROVIDE,
-    KW_PUB,
-    KW_RETURN,
-    KW_THROW,
-    KW_TRUE,
-    KW_TRY,
-    KW_TYPE,
-    KW_USE,
-    KW_WHILE,
+        impl SyntaxKind {
+            #[must_use]
+            pub const fn display_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $display,)*
+                    Self::__LAST => "<invalid>",
+                }
+            }
 
-    // --- Literals & Identifiers ---
-    IDENT,
-    VARIANT_TAG, // #Ident
-    INT_LIT,
-    FLOAT_LIT,
-    BIGINT_LIT,
-    STRING_LIT,
+            #[must_use]
+            fn from_u16(code: u16) -> Self {
+                const ALL: &[SyntaxKind] = &[$(SyntaxKind::$variant),*];
+                ALL.get(code as usize)
+                    .copied()
+                    .unwrap_or_else(|| ice!("SyntaxKind index out of bounds: {code}"))
+            }
+        }
+    };
+}
 
-    // --- Punctuation & Operators ---
-    L_PAREN,    // (
-    R_PAREN,    // )
-    L_BRACE,    // {
-    R_BRACE,    // }
-    L_BRACKET,  // [
-    R_BRACKET,  // ]
-    COMMA,      // ,
-    SEMI,       // ;
-    COLON,      // :
-    COLON2,     // ::
-    DOT,        // .
-    DOT2,       // ..
-    DOT3,       // ...
-    ARROW,      // ->
-    FAT_ARROW,  // =>
-    PIPE_GT,    // |>
-    PIPE,       // |
-    PIPE2,      // ||
-    AMP2,       // &&
-    BANG,       // !
-    EQ,         // =
-    EQ2,        // ==
-    BANG_EQ,    // !=
-    LT,         // <
-    LT_EQ,      // <=
-    GT,         // >
-    GT_EQ,      // >=
-    PLUS,       // +
-    PLUS2,      // ++
-    MINUS,      // -
-    STAR,       // *
-    SLASH,      // /
-    UNDERSCORE, // _
+define_syntax_kinds! {
+    // Trivia
+    WHITESPACE => "whitespace",
+    LINE_COMMENT => "line comment",
+    BLOCK_COMMENT => "block comment",
+    DOC_COMMENT => "doc comment",
 
-    // --- Special Tokens ---
-    ERROR,
-    EOF,
+    // Keywords (31)
+    KW_AS => "`as`",
+    KW_ASYNC => "`async`",
+    KW_AWAIT => "`await`",
+    KW_BREAK => "`break`",
+    KW_CATCH => "`catch`",
+    KW_COMPTIME => "`comptime`",
+    KW_CONST => "`const`",
+    KW_CONTINUE => "`continue`",
+    KW_ELSE => "`else`",
+    KW_EXTERN => "`extern`",
+    KW_FALSE => "`false`",
+    KW_FN => "`fn`",
+    KW_FOR => "`for`",
+    KW_FROM => "`from`",
+    KW_IF => "`if`",
+    KW_IN => "`in`",
+    KW_LET => "`let`",
+    KW_MATCH => "`match`",
+    KW_MOD => "`mod`",
+    KW_MUT => "`mut`",
+    KW_OPAQUE => "`opaque`",
+    KW_PERFORM => "`perform`",
+    KW_PROVIDE => "`provide`",
+    KW_PUB => "`pub`",
+    KW_RETURN => "`return`",
+    KW_THROW => "`throw`",
+    KW_TRUE => "`true`",
+    KW_TRY => "`try`",
+    KW_TYPE => "`type`",
+    KW_USE => "`use`",
+    KW_WHILE => "`while`",
 
-    // --- Composite CST Nodes ---
-    SOURCE_FILE,
-    ERROR_NODE,
+    // Literals & Identifiers
+    IDENT => "identifier",
+    VARIANT_TAG => "variant tag",
+    INT_LIT => "integer literal",
+    FLOAT_LIT => "float literal",
+    BIGINT_LIT => "BigInt literal",
+    STRING_LIT => "string literal",
+
+    // Punctuation & Operators
+    L_PAREN => "`(`",
+    R_PAREN => "`)`",
+    L_BRACE => "`{`",
+    R_BRACE => "`}`",
+    L_BRACKET => "`[`",
+    R_BRACKET => "`]`",
+    COMMA => "`,`",
+    SEMI => "`;`",
+    COLON => "`:`",
+    COLON2 => "`::`",
+    DOT => "`.`",
+    DOT2 => "`..`",
+    DOT3 => "`...`",
+    ARROW => "`->`",
+    FAT_ARROW => "`=>`",
+    PIPE_GT => "`|>`",
+    PIPE => "`|`",
+    PIPE2 => "`||`",
+    AMP2 => "`&&`",
+    BANG => "`!`",
+    EQ => "`=`",
+    EQ2 => "`==`",
+    BANG_EQ => "`!=`",
+    LT => "`<`",
+    LT_EQ => "`<=`",
+    GT => "`>`",
+    GT_EQ => "`>=`",
+    PLUS => "`+`",
+    PLUS2 => "`++`",
+    MINUS => "`-`",
+    STAR => "`*`",
+    SLASH => "`/`",
+    UNDERSCORE => "`_`",
+
+    // Special Tokens
+    ERROR => "invalid token",
+    EOF => "end of file",
+
+    // Composite CST Nodes
+    SOURCE_FILE => "source file",
+    ERROR_NODE => "syntax error",
 
     // Items
-    MOD_DECL,
-    TYPE_DECL,
-    OPAQUE_DECL,
-    CONST_DECL,
-    USE_DECL,
-    USE_TREE,
-    USE_MEMBER,
-    EXTERN_DECL,
-    EXTERN_BLOCK,
-    EXTERN_FN,
-    FN_DECL,
-    TYPE_PARAMS,
-    TYPE_PARAM,
-    PARAM_LIST,
-    PARAM,
-    EFFECT_CLAUSE,
-    EFFECT_ITEM,
+    MOD_DECL => "module declaration",
+    TYPE_DECL => "type alias declaration",
+    OPAQUE_DECL => "opaque type declaration",
+    CONST_DECL => "const declaration",
+    USE_DECL => "use declaration",
+    USE_TREE => "use tree",
+    USE_MEMBER => "use member",
+    EXTERN_DECL => "extern type declaration",
+    EXTERN_BLOCK => "extern block",
+    EXTERN_FN => "extern function declaration",
+    FN_DECL => "function declaration",
+    TYPE_PARAMS => "type parameters",
+    TYPE_PARAM => "type parameter",
+    PARAM_LIST => "parameter list",
+    PARAM => "parameter",
+    EFFECT_CLAUSE => "effect clause",
+    EFFECT_ITEM => "effect item",
 
     // Types
-    PATH_TYPE,
-    UNIT_TYPE,
-    TUPLE_TYPE,
-    RECORD_TYPE,
-    FIELD_TYPE,
-    ROW_TAIL_TYPE,
-    VARIANT_TYPE,
-    VARIANT_CASE,
-    FN_TYPE,
-    TYPE_ARGS,
-    TYPE_ARG,
+    PATH_TYPE => "path type",
+    UNIT_TYPE => "unit type",
+    TUPLE_TYPE => "tuple type",
+    RECORD_TYPE => "record type",
+    FIELD_TYPE => "record field type",
+    ROW_TAIL_TYPE => "row tail",
+    VARIANT_TYPE => "variant type",
+    VARIANT_CASE => "variant case",
+    FN_TYPE => "function type",
+    FN_PARAM_TYPES => "function parameter types",
+    TYPE_ARGS => "type arguments",
+    TYPE_ARG => "type argument",
 
     // Statements & Blocks
-    BLOCK,
-    LET_STMT,
-    ASSIGN_STMT,
-    FOR_STMT,
-    WHILE_STMT,
-    RETURN_STMT,
-    THROW_STMT,
-    BREAK_STMT,
-    CONTINUE_STMT,
-    EXPR_STMT,
+    BLOCK => "block",
+    LET_STMT => "let statement",
+    ASSIGN_STMT => "assignment statement",
+    FOR_STMT => "for statement",
+    WHILE_STMT => "while statement",
+    RETURN_STMT => "return statement",
+    THROW_STMT => "throw statement",
+    BREAK_STMT => "break statement",
+    CONTINUE_STMT => "continue statement",
+    EXPR_STMT => "expression statement",
 
     // Expressions
-    PIPE_EXPR,
-    BINARY_EXPR,
-    UNARY_EXPR,
-    FIELD_EXPR,
-    CALL_EXPR,
-    ARG_LIST,
-    PATH_EXPR,
-    VARIANT_EXPR,
-    RECORD_EXPR,
-    RECORD_FIELD,
-    RECORD_SPREAD,
-    ARRAY_EXPR,
-    TUPLE_EXPR,
-    PAREN_EXPR,
-    UNIT_EXPR,
-    IF_EXPR,
-    MATCH_EXPR,
-    MATCH_ARM,
-    TRY_EXPR,
-    PERFORM_ASK_EXPR,
-    PROVIDE_EXPR,
-    THROW_EXPR,
-    CLOSURE_EXPR,
-    CLOSURE_PARAM,
-    LITERAL_EXPR,
+    PIPE_EXPR => "pipe expression",
+    BINARY_EXPR => "binary expression",
+    UNARY_EXPR => "unary expression",
+    FIELD_EXPR => "field access expression",
+    CALL_EXPR => "call expression",
+    ARG_LIST => "argument list",
+    PATH_EXPR => "path expression",
+    VARIANT_EXPR => "variant expression",
+    RECORD_EXPR => "record expression",
+    RECORD_FIELD => "record field",
+    RECORD_SPREAD => "record spread",
+    ARRAY_EXPR => "array expression",
+    TUPLE_EXPR => "tuple expression",
+    PAREN_EXPR => "parenthesized expression",
+    UNIT_EXPR => "unit expression",
+    IF_EXPR => "if expression",
+    MATCH_EXPR => "match expression",
+    MATCH_ARM => "match arm",
+    MATCH_GUARD => "match guard",
+    TRY_EXPR => "try expression",
+    PERFORM_ASK_EXPR => "perform Ask expression",
+    PROVIDE_EXPR => "provide expression",
+    THROW_EXPR => "throw expression",
+    CLOSURE_EXPR => "closure expression",
+    CLOSURE_PARAM => "closure parameter",
+    LITERAL_EXPR => "literal expression",
 
     // Patterns
-    WILDCARD_PAT,
-    LITERAL_PAT,
-    IDENT_PAT,
-    VARIANT_PAT,
-    TUPLE_PAT,
-    RECORD_PAT,
-    FIELD_PAT,
-    OR_PAT,
-
-    #[doc(hidden)]
-    __LAST,
+    WILDCARD_PAT => "wildcard pattern",
+    LITERAL_PAT => "literal pattern",
+    IDENT_PAT => "identifier pattern",
+    VARIANT_PAT => "variant pattern",
+    TUPLE_PAT => "tuple pattern",
+    RECORD_PAT => "record pattern",
+    FIELD_PAT => "record field pattern",
+    OR_PAT => "or pattern",
 }
 
 impl SyntaxKind {
-    /// Return `true` for tokens skipped automatically by the parser (`WHITESPACE`, comments).
     #[must_use]
     pub const fn is_trivia(self) -> bool {
         matches!(
@@ -192,7 +217,29 @@ impl SyntaxKind {
         )
     }
 
-    /// Map an identifier slice to its keyword [`SyntaxKind`], if any.
+    #[must_use]
+    pub const fn is_item_kind(self) -> bool {
+        matches!(
+            self,
+            Self::MOD_DECL
+                | Self::TYPE_DECL
+                | Self::OPAQUE_DECL
+                | Self::CONST_DECL
+                | Self::USE_DECL
+                | Self::EXTERN_DECL
+                | Self::EXTERN_BLOCK
+                | Self::FN_DECL
+        )
+    }
+
+    #[must_use]
+    pub const fn is_block_like_expr(self) -> bool {
+        matches!(
+            self,
+            Self::IF_EXPR | Self::MATCH_EXPR | Self::TRY_EXPR | Self::PROVIDE_EXPR | Self::BLOCK
+        )
+    }
+
     #[must_use]
     pub fn from_keyword(text: &str) -> Option<Self> {
         Some(match text {
@@ -239,7 +286,6 @@ impl From<SyntaxKind> for rowan::SyntaxKind {
     }
 }
 
-/// Marker type binding `rowan` to [`SyntaxKind`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum YuzuLanguage {}
 
@@ -251,9 +297,7 @@ impl rowan::Language for YuzuLanguage {
         if code >= SyntaxKind::__LAST as u16 {
             ice!("invalid raw SyntaxKind({code})");
         }
-        // Safe conversion without `unsafe`: exhaustive table generated via match?
-        // Actually we can use a clean safe helper function!
-        syntax_kind_from_u16(code)
+        SyntaxKind::from_u16(code)
     }
 
     fn kind_to_raw(kind: Self::Kind) -> rowan::SyntaxKind {
@@ -261,168 +305,9 @@ impl rowan::Language for YuzuLanguage {
     }
 }
 
-/// Type aliases for Yuzu `rowan` CST nodes and tokens.
 pub type SyntaxNode = rowan::SyntaxNode<YuzuLanguage>;
 pub type SyntaxToken = rowan::SyntaxToken<YuzuLanguage>;
 pub type SyntaxElement = rowan::SyntaxElement<YuzuLanguage>;
-
-fn syntax_kind_from_u16(code: u16) -> SyntaxKind {
-    use SyntaxKind::*;
-    const ALL: &[SyntaxKind] = &[
-        WHITESPACE,
-        LINE_COMMENT,
-        BLOCK_COMMENT,
-        DOC_COMMENT,
-        KW_AS,
-        KW_ASYNC,
-        KW_AWAIT,
-        KW_BREAK,
-        KW_CATCH,
-        KW_COMPTIME,
-        KW_CONST,
-        KW_CONTINUE,
-        KW_ELSE,
-        KW_EXTERN,
-        KW_FALSE,
-        KW_FN,
-        KW_FOR,
-        KW_FROM,
-        KW_IF,
-        KW_IN,
-        KW_LET,
-        KW_MATCH,
-        KW_MOD,
-        KW_MUT,
-        KW_OPAQUE,
-        KW_PERFORM,
-        KW_PROVIDE,
-        KW_PUB,
-        KW_RETURN,
-        KW_THROW,
-        KW_TRUE,
-        KW_TRY,
-        KW_TYPE,
-        KW_USE,
-        KW_WHILE,
-        IDENT,
-        VARIANT_TAG,
-        INT_LIT,
-        FLOAT_LIT,
-        BIGINT_LIT,
-        STRING_LIT,
-        L_PAREN,
-        R_PAREN,
-        L_BRACE,
-        R_BRACE,
-        L_BRACKET,
-        R_BRACKET,
-        COMMA,
-        SEMI,
-        COLON,
-        COLON2,
-        DOT,
-        DOT2,
-        DOT3,
-        ARROW,
-        FAT_ARROW,
-        PIPE_GT,
-        PIPE,
-        PIPE2,
-        AMP2,
-        BANG,
-        EQ,
-        EQ2,
-        BANG_EQ,
-        LT,
-        LT_EQ,
-        GT,
-        GT_EQ,
-        PLUS,
-        PLUS2,
-        MINUS,
-        STAR,
-        SLASH,
-        UNDERSCORE,
-        ERROR,
-        EOF,
-        SOURCE_FILE,
-        ERROR_NODE,
-        MOD_DECL,
-        TYPE_DECL,
-        OPAQUE_DECL,
-        CONST_DECL,
-        USE_DECL,
-        USE_TREE,
-        USE_MEMBER,
-        EXTERN_DECL,
-        EXTERN_BLOCK,
-        EXTERN_FN,
-        FN_DECL,
-        TYPE_PARAMS,
-        TYPE_PARAM,
-        PARAM_LIST,
-        PARAM,
-        EFFECT_CLAUSE,
-        EFFECT_ITEM,
-        PATH_TYPE,
-        UNIT_TYPE,
-        TUPLE_TYPE,
-        RECORD_TYPE,
-        FIELD_TYPE,
-        ROW_TAIL_TYPE,
-        VARIANT_TYPE,
-        VARIANT_CASE,
-        FN_TYPE,
-        TYPE_ARGS,
-        TYPE_ARG,
-        BLOCK,
-        LET_STMT,
-        ASSIGN_STMT,
-        FOR_STMT,
-        WHILE_STMT,
-        RETURN_STMT,
-        THROW_STMT,
-        BREAK_STMT,
-        CONTINUE_STMT,
-        EXPR_STMT,
-        PIPE_EXPR,
-        BINARY_EXPR,
-        UNARY_EXPR,
-        FIELD_EXPR,
-        CALL_EXPR,
-        ARG_LIST,
-        PATH_EXPR,
-        VARIANT_EXPR,
-        RECORD_EXPR,
-        RECORD_FIELD,
-        RECORD_SPREAD,
-        ARRAY_EXPR,
-        TUPLE_EXPR,
-        PAREN_EXPR,
-        UNIT_EXPR,
-        IF_EXPR,
-        MATCH_EXPR,
-        MATCH_ARM,
-        TRY_EXPR,
-        PERFORM_ASK_EXPR,
-        PROVIDE_EXPR,
-        THROW_EXPR,
-        CLOSURE_EXPR,
-        CLOSURE_PARAM,
-        LITERAL_EXPR,
-        WILDCARD_PAT,
-        LITERAL_PAT,
-        IDENT_PAT,
-        VARIANT_PAT,
-        TUPLE_PAT,
-        RECORD_PAT,
-        FIELD_PAT,
-        OR_PAT,
-    ];
-    ALL.get(code as usize)
-        .copied()
-        .unwrap_or_else(|| ice!("SyntaxKind index out of bounds: {code}"))
-}
 
 #[cfg(test)]
 mod tests {
@@ -435,6 +320,7 @@ mod tests {
         for raw in 0..(SyntaxKind::__LAST as u16) {
             let kind = YuzuLanguage::kind_from_raw(rowan::SyntaxKind(raw));
             assert_eq!(kind as u16, raw);
+            assert!(!kind.display_name().is_empty());
         }
     }
 }

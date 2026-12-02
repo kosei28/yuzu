@@ -350,7 +350,7 @@ impl DefaultComptimeEngine {
             );
             return None;
         }
-        if !f.effects.is_empty() {
+        if !f.sig.effects.is_empty() {
             host.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0503,
@@ -360,13 +360,13 @@ impl DefaultComptimeEngine {
             );
             return None;
         }
-        if f.params.len() != args.len() {
+        if f.sig.params.len() != args.len() {
             host.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0301,
                     format!(
                         "expected {} argument(s), found {}",
-                        f.params.len(),
+                        f.sig.params.len(),
                         args.len()
                     ),
                 )
@@ -382,7 +382,10 @@ impl DefaultComptimeEngine {
             }
         }
 
-        let fn_name = host.interner.resolve(f.name).to_owned();
+        let fn_name = f.name.map_or_else(
+            || "<unnamed>".to_owned(),
+            |s| host.interner.resolve(s).to_owned(),
+        );
         let body_id = f.body;
         let file = def_info.file;
 

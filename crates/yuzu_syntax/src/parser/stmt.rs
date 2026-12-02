@@ -4,7 +4,8 @@ use yuzu_diagnostics::ErrorCode;
 
 use crate::SyntaxKind;
 
-use super::{CompletedMarker, Parser};
+use super::event::CompletedMarker;
+use super::{ExprRestrictions, Parser};
 
 impl Parser<'_> {
     pub(super) fn parse_block(&mut self) -> CompletedMarker {
@@ -12,22 +13,18 @@ impl Parser<'_> {
         if !self.expect(SyntaxKind::L_BRACE) {
             return self.complete(m, SyntaxKind::BLOCK);
         }
-        let prev_brace = self.allow_brace_closure;
-        let prev_fat = self.allow_fat_arrow_closure;
-        self.allow_brace_closure = true;
-        self.allow_fat_arrow_closure = true;
-        while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
-            let before = self.pos;
-            self.parse_stmt_or_tail_expr();
-            if self.pos == before {
-                let err = self.start();
-                self.error_at_current(ErrorCode::E0104, "unexpected token in block");
-                self.bump();
-                self.complete(err, SyntaxKind::ERROR_NODE);
+        self.with_restrictions(ExprRestrictions::UNRESTRICTED, |p| {
+            while !p.at(SyntaxKind::R_BRACE) && !p.at_eof() {
+                let before = p.pos;
+                p.parse_stmt_or_tail_expr();
+                if p.pos == before {
+                    let err = p.start();
+                    p.error_at_current(ErrorCode::E0104, "unexpected token in block");
+                    p.bump();
+                    p.complete(err, SyntaxKind::ERROR_NODE);
+                }
             }
-        }
-        self.allow_brace_closure = prev_brace;
-        self.allow_fat_arrow_closure = prev_fat;
+        });
         self.expect(SyntaxKind::R_BRACE);
         self.complete(m, SyntaxKind::BLOCK)
     }
@@ -101,8 +98,8 @@ impl Parser<'_> {
             }
             SyntaxKind::IDENT if self.nth(1) == SyntaxKind::EQ => {
                 let m = self.start();
-                self.bump(); // Ident
-                self.bump(); // `=`
+                self.bump();
+                self.bump();
                 self.parse_expr();
                 self.expect(SyntaxKind::SEMI);
                 self.complete(m, SyntaxKind::ASSIGN_STMT);
@@ -116,17 +113,9 @@ impl Parser<'_> {
                     self.bump();
                     self.complete(stmt, SyntaxKind::EXPR_STMT);
                 } else if !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
-                    let is_block_expr = matches!(
-                        self.events.get(expr.pos),
-                        Some(super::Event::Start {
-                            kind: SyntaxKind::IF_EXPR
-                                | SyntaxKind::MATCH_EXPR
-                                | SyntaxKind::TRY_EXPR
-                                | SyntaxKind::PROVIDE_EXPR
-                                | SyntaxKind::BLOCK,
-                            ..
-                        })
-                    );
+                    let is_block_expr = self
+                        .completed_kind(expr)
+                        .is_some_and(SyntaxKind::is_block_like_expr);
                     let stmt = self.precede(expr);
                     if !is_block_expr {
                         self.error_at_current(

@@ -65,7 +65,13 @@ impl Parser<'_> {
             SyntaxKind::KW_FROM => {
                 self.bump();
                 self.expect(SyntaxKind::STRING_LIT);
-                if self.at(SyntaxKind::KW_EXTERN) && !has_pub {
+                if self.at(SyntaxKind::KW_EXTERN) {
+                    if has_pub {
+                        self.error_at_current(
+                            ErrorCode::E0104,
+                            "extern blocks cannot be `pub`; place `pub` on individual `fn` declarations inside the block",
+                        );
+                    }
                     self.bump();
                     self.expect(SyntaxKind::L_BRACE);
                     while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
@@ -137,21 +143,18 @@ impl Parser<'_> {
     fn parse_use_tree(&mut self) {
         let m = self.start();
         if self.eat(SyntaxKind::L_BRACE) {
-            while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
-                let member = self.start();
-                if !self.expect(SyntaxKind::IDENT) {
-                    self.abandon(member);
-                    self.bump();
-                    continue;
+            self.parse_delimited(SyntaxKind::R_BRACE, SyntaxKind::COMMA, |p| {
+                let member = p.start();
+                if !p.expect(SyntaxKind::IDENT) {
+                    p.abandon(member);
+                    return false;
                 }
-                if self.eat(SyntaxKind::KW_AS) {
-                    self.expect(SyntaxKind::IDENT);
+                if p.eat(SyntaxKind::KW_AS) {
+                    p.expect(SyntaxKind::IDENT);
                 }
-                self.complete(member, SyntaxKind::USE_MEMBER);
-                if !self.eat(SyntaxKind::COMMA) {
-                    break;
-                }
-            }
+                p.complete(member, SyntaxKind::USE_MEMBER);
+                true
+            });
             self.expect(SyntaxKind::R_BRACE);
         } else if self.eat(SyntaxKind::IDENT) {
             if self.eat(SyntaxKind::COLON2) {
@@ -191,24 +194,21 @@ impl Parser<'_> {
     pub(super) fn parse_type_params(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::LT);
-        while !self.at(SyntaxKind::GT) && !self.at_eof() {
-            let tp = self.start();
-            if self.eat(SyntaxKind::DOT2) {
-                self.expect(SyntaxKind::IDENT);
-            } else if self.eat(SyntaxKind::KW_COMPTIME) {
-                self.expect(SyntaxKind::IDENT);
-                self.expect(SyntaxKind::COLON);
-                self.expect(SyntaxKind::KW_TYPE);
-            } else if !self.expect(SyntaxKind::IDENT) {
-                self.abandon(tp);
-                self.bump();
-                continue;
+        self.parse_delimited(SyntaxKind::GT, SyntaxKind::COMMA, |p| {
+            let tp = p.start();
+            if p.eat(SyntaxKind::DOT2) {
+                p.expect(SyntaxKind::IDENT);
+            } else if p.eat(SyntaxKind::KW_COMPTIME) {
+                p.expect(SyntaxKind::IDENT);
+                p.expect(SyntaxKind::COLON);
+                p.expect(SyntaxKind::KW_TYPE);
+            } else if !p.expect(SyntaxKind::IDENT) {
+                p.abandon(tp);
+                return false;
             }
-            self.complete(tp, SyntaxKind::TYPE_PARAM);
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-        }
+            p.complete(tp, SyntaxKind::TYPE_PARAM);
+            true
+        });
         self.expect(SyntaxKind::GT);
         self.complete(m, SyntaxKind::TYPE_PARAMS);
     }
@@ -216,21 +216,18 @@ impl Parser<'_> {
     fn parse_param_list(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::L_PAREN);
-        while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
-            let p = self.start();
-            self.eat(SyntaxKind::KW_COMPTIME);
-            if !self.expect(SyntaxKind::IDENT) {
-                self.abandon(p);
-                self.bump();
-                continue;
+        self.parse_delimited(SyntaxKind::R_PAREN, SyntaxKind::COMMA, |p| {
+            let param = p.start();
+            p.eat(SyntaxKind::KW_COMPTIME);
+            if !p.expect(SyntaxKind::IDENT) {
+                p.abandon(param);
+                return false;
             }
-            self.expect(SyntaxKind::COLON);
-            self.parse_type();
-            self.complete(p, SyntaxKind::PARAM);
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-        }
+            p.expect(SyntaxKind::COLON);
+            p.parse_type();
+            p.complete(param, SyntaxKind::PARAM);
+            true
+        });
         self.expect(SyntaxKind::R_PAREN);
         self.complete(m, SyntaxKind::PARAM_LIST);
     }

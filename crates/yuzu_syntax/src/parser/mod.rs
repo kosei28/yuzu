@@ -1,19 +1,24 @@
 //! Event-based recursive-descent + Pratt parser producing a lossless `rowan` CST.
 
+mod event;
 mod expr;
 mod item;
+mod lookahead;
 mod pat;
+mod sink;
 mod stmt;
 mod ty;
 
-use rowan::{GreenNode, GreenNodeBuilder};
+use rowan::GreenNode;
 use yuzu_base::{FileId, Span, TextRange, TextSize, ice};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 
+use crate::ast::{AstNode, SourceFile};
 use crate::lexer::{Token, lex};
 use crate::{SyntaxKind, SyntaxNode};
 
-/// Result of parsing a single Yuzu source file.
+use self::event::{CompletedMarker, Event, Marker};
+
 #[derive(Clone, Debug)]
 pub struct Parse {
     green: GreenNode,
@@ -21,19 +26,22 @@ pub struct Parse {
 }
 
 impl Parse {
-    /// Construct a typed [`SyntaxNode`] root over the parsed green tree.
     #[must_use]
     pub fn syntax(&self) -> SyntaxNode {
         SyntaxNode::new_root(self.green.clone())
     }
 
-    /// Diagnostics produced during lexing and parsing.
+    #[must_use]
+    pub fn tree(&self) -> SourceFile {
+        SourceFile::cast(self.syntax())
+            .unwrap_or_else(|| ice!("Parse root must always be SOURCE_FILE"))
+    }
+
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
 
-    /// Consume and return the collected diagnostics.
     #[must_use]
     pub fn into_diagnostics(self) -> Vec<Diagnostic> {
         self.diagnostics
@@ -65,37 +73,41 @@ pub fn parse(file_id: FileId, source: &str) -> Parse {
         pos: 0,
         events: Vec::new(),
         diagnostics: lexed.diagnostics,
-        allow_brace_closure: true,
-        allow_fat_arrow_closure: true,
+        restrictions: ExprRestrictions::UNRESTRICTED,
     };
     parser.parse_source_file();
 
-    let green = build_green_tree(source, &lexed.tokens, &non_trivia, parser.events);
+    let green = sink::build_green_tree(source, &lexed.tokens, &non_trivia, parser.events);
     Parse {
         green,
         diagnostics: parser.diagnostics,
     }
 }
 
-#[derive(Debug)]
-enum Event {
-    Start {
-        kind: SyntaxKind,
-        forward_parent: Option<usize>,
-    },
-    Finish,
-    Token,
-    Tombstone,
+/// Disambiguation flags scoped to expression sub-contexts.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExprRestrictions {
+    /// False inside control-flow header expressions (`if`/`while`/`for`/`match`/`provide`)
+    /// so `(cond) { ... }` is never misparsed as a block-bodied closure.
+    pub(super) allow_brace_closure: bool,
+    /// False at the top level of a `match`/`catch` guard (`pat if expr => body`) so `(y) => 1`
+    /// does not steal the arm separator.
+    pub(super) allow_fat_arrow_closure: bool,
 }
 
-#[derive(Debug)]
-struct Marker {
-    pos: usize,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct CompletedMarker {
-    pos: usize,
+impl ExprRestrictions {
+    pub(super) const UNRESTRICTED: Self = Self {
+        allow_brace_closure: true,
+        allow_fat_arrow_closure: true,
+    };
+    pub(super) const HEADER: Self = Self {
+        allow_brace_closure: false,
+        allow_fat_arrow_closure: true,
+    };
+    pub(super) const GUARD: Self = Self {
+        allow_brace_closure: true,
+        allow_fat_arrow_closure: false,
+    };
 }
 
 struct Parser<'a> {
@@ -107,13 +119,7 @@ struct Parser<'a> {
     pos: usize,
     events: Vec<Event>,
     diagnostics: Vec<Diagnostic>,
-    /// False inside control-flow header expressions (`if`/`while`/`for`/`match`/`provide`)
-    /// so `(cond) { ... }` or `(a, b) { ... }` is never misparsed as a block-bodied closure.
-    allow_brace_closure: bool,
-    /// False at the top level of a `match` / `catch` guard expression (`pat if expr => body`)
-    /// so `(y) => 1` is parsed as parenthesized guard `(y)` followed by the arm's `=> 1`
-    /// rather than a closure consuming the arm separator.
-    allow_fat_arrow_closure: bool,
+    restrictions: ExprRestrictions,
 }
 
 impl<'a> Parser<'a> {
@@ -123,7 +129,6 @@ impl<'a> Parser<'a> {
             let before = self.pos;
             self.parse_item();
             if self.pos == before {
-                // Guaranteed forward progress on unexpected token at top level
                 let err_m = self.start();
                 self.error_at_current(ErrorCode::E0104, "unexpected token at top level");
                 self.bump();
@@ -131,6 +136,18 @@ impl<'a> Parser<'a> {
             }
         }
         self.complete(m, SyntaxKind::SOURCE_FILE);
+    }
+
+    fn with_restrictions<R>(
+        &mut self,
+        restrictions: ExprRestrictions,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let prev = self.restrictions;
+        self.restrictions = restrictions;
+        let result = f(self);
+        self.restrictions = prev;
+        result
     }
 
     fn current(&self) -> SyntaxKind {
@@ -157,6 +174,10 @@ impl<'a> Parser<'a> {
         self.current() == kind
     }
 
+    fn at_contextual_kw(&self, kw: &str) -> bool {
+        self.at(SyntaxKind::IDENT) && self.nth_text(0) == kw
+    }
+
     fn at_eof(&self) -> bool {
         self.pos >= self.non_trivia.len()
     }
@@ -175,20 +196,22 @@ impl<'a> Parser<'a> {
     fn start(&mut self) -> Marker {
         let pos = self.events.len();
         self.events.push(Event::Tombstone);
-        Marker { pos }
+        Marker::new(pos)
     }
 
     fn complete(&mut self, m: Marker, kind: SyntaxKind) -> CompletedMarker {
-        self.events[m.pos] = Event::Start {
+        let pos = m.disarm();
+        self.events[pos] = Event::Start {
             kind,
             forward_parent: None,
         };
         self.events.push(Event::Finish);
-        CompletedMarker { pos: m.pos }
+        CompletedMarker { pos }
     }
 
     fn abandon(&mut self, m: Marker) {
-        self.events[m.pos] = Event::Tombstone;
+        let pos = m.disarm();
+        self.events[pos] = Event::Tombstone;
     }
 
     fn precede(&mut self, cm: CompletedMarker) -> Marker {
@@ -203,6 +226,13 @@ impl<'a> Parser<'a> {
             ice!("CompletedMarker must point to Event::Start");
         }
         new_m
+    }
+
+    fn completed_kind(&self, cm: CompletedMarker) -> Option<SyntaxKind> {
+        match self.events.get(cm.pos) {
+            Some(Event::Start { kind, .. }) => Some(*kind),
+            _ => None,
+        }
     }
 
     fn bump(&mut self) {
@@ -227,9 +257,38 @@ impl<'a> Parser<'a> {
         } else {
             self.error_at_current(
                 ErrorCode::E0104,
-                format!("expected `{kind:?}`, found `{:?}`", self.current()),
+                format!(
+                    "expected {}, found {}",
+                    kind.display_name(),
+                    self.current().display_name()
+                ),
             );
             false
+        }
+    }
+
+    /// Parse a delimited, separator-separated list with guaranteed forward progress on recovery.
+    fn parse_delimited(
+        &mut self,
+        close: SyntaxKind,
+        sep: SyntaxKind,
+        mut parse_elem: impl FnMut(&mut Self) -> bool,
+    ) {
+        while !self.at(close) && !self.at_eof() {
+            let before = self.pos;
+            let parsed = parse_elem(self);
+            if !parsed {
+                if self.pos == before {
+                    self.bump();
+                }
+                continue;
+            }
+            if !self.eat(sep) {
+                break;
+            }
+            if self.pos == before {
+                self.bump();
+            }
         }
     }
 
@@ -253,287 +312,6 @@ impl<'a> Parser<'a> {
         };
         cur_tok > prev_tok + 1
     }
-
-    /// Lookahead: check if `<` at current position starts a balanced `<TypeArgs>(` call.
-    fn is_type_arg_list_before_call(&self) -> bool {
-        if !self.at(SyntaxKind::LT) || self.has_trivia_before(0) {
-            return false;
-        }
-        let mut i = 1usize;
-        let mut angle_depth = 1u32;
-        let mut paren_depth = 0u32;
-        let mut brace_depth = 0u32;
-        let mut bracket_depth = 0u32;
-
-        loop {
-            match self.nth(i) {
-                SyntaxKind::EOF | SyntaxKind::SEMI => return false,
-                SyntaxKind::LT => angle_depth += 1,
-                SyntaxKind::GT => {
-                    angle_depth -= 1;
-                    if angle_depth == 0 {
-                        return i > 1
-                            && paren_depth == 0
-                            && brace_depth == 0
-                            && bracket_depth == 0
-                            && self.nth(i + 1) == SyntaxKind::L_PAREN
-                            && !self.has_trivia_before(i + 1);
-                    }
-                }
-                SyntaxKind::L_PAREN => paren_depth += 1,
-                SyntaxKind::R_PAREN => {
-                    if paren_depth == 0 {
-                        return false;
-                    }
-                    paren_depth -= 1;
-                }
-                SyntaxKind::L_BRACE => brace_depth += 1,
-                SyntaxKind::R_BRACE => {
-                    if brace_depth == 0 {
-                        return false;
-                    }
-                    brace_depth -= 1;
-                }
-                SyntaxKind::L_BRACKET => bracket_depth += 1,
-                SyntaxKind::R_BRACKET => {
-                    if bracket_depth == 0 {
-                        return false;
-                    }
-                    bracket_depth -= 1;
-                }
-                // Only tokens that can legally appear at the current nesting depth inside a Yuzu
-                // type argument list are permitted; expression operators (`&&`, `||`, `+`, `==`,
-                // literals, record-field `:` at depth 0, etc.) immediately rule out `<TypeArgs>(`
-                // so comparisons like `a < b && c > (1 + 2)` or `{ x: a < b, y: c > (1 + 2) }`
-                // are never misparsed as generic calls.
-                SyntaxKind::COLON if brace_depth > 0 => {}
-                SyntaxKind::PIPE | SyntaxKind::VARIANT_TAG if bracket_depth > 0 => {}
-                SyntaxKind::BANG if self.nth(i + 1) == SyntaxKind::L_BRACE => {}
-                SyntaxKind::KW_ASYNC if self.nth(i + 1) == SyntaxKind::L_PAREN => {}
-                SyntaxKind::IDENT
-                | SyntaxKind::COMMA
-                | SyntaxKind::COLON2
-                | SyntaxKind::DOT2
-                | SyntaxKind::ARROW => {}
-                _ => return false,
-            }
-            i += 1;
-        }
-    }
-
-    /// Lookahead: check if `(` at current position begins a closure `(params) [-> T] (=> | {)`.
-    fn is_closure_start(&self) -> bool {
-        if self.at(SyntaxKind::KW_ASYNC) && self.nth(1) == SyntaxKind::L_PAREN {
-            return true;
-        }
-        if !self.at(SyntaxKind::L_PAREN) {
-            return false;
-        }
-        let mut i = 1usize;
-        let mut depth = 1u32;
-        let mut valid_params = true;
-        let mut expect_param_ident = true;
-
-        while depth > 0 {
-            match self.nth(i) {
-                SyntaxKind::EOF => return false,
-                SyntaxKind::L_PAREN => {
-                    valid_params = false;
-                    depth += 1;
-                }
-                SyntaxKind::R_PAREN => {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                SyntaxKind::IDENT if depth == 1 && expect_param_ident => {
-                    expect_param_ident = false;
-                    // Optional `: Type` skipped until `,` or `)` at depth 1
-                    if self.nth(i + 1) == SyntaxKind::COLON {
-                        i += 2;
-                        let mut nested = 0u32;
-                        loop {
-                            match self.nth(i) {
-                                SyntaxKind::EOF => return false,
-                                SyntaxKind::L_PAREN
-                                | SyntaxKind::L_BRACE
-                                | SyntaxKind::L_BRACKET
-                                | SyntaxKind::LT => nested += 1,
-                                SyntaxKind::R_BRACE | SyntaxKind::R_BRACKET | SyntaxKind::GT => {
-                                    nested = nested.saturating_sub(1);
-                                }
-                                SyntaxKind::R_PAREN => {
-                                    if nested == 0 {
-                                        break;
-                                    }
-                                    nested -= 1;
-                                }
-                                SyntaxKind::COMMA if nested == 0 => break,
-                                _ => {}
-                            }
-                            i += 1;
-                        }
-                        continue;
-                    }
-                }
-                SyntaxKind::COMMA if depth == 1 && !expect_param_ident => {
-                    expect_param_ident = true;
-                }
-                _ => {
-                    valid_params = false;
-                }
-            }
-            i += 1;
-        }
-
-        if !valid_params {
-            return false;
-        }
-
-        match self.nth(i) {
-            SyntaxKind::FAT_ARROW => self.allow_fat_arrow_closure,
-            SyntaxKind::ARROW => true,
-            SyntaxKind::L_BRACE => self.allow_brace_closure,
-            _ => false,
-        }
-    }
-
-    /// Lookahead: check if `{` in `PrimaryExpr` position starts a record literal rather than a block.
-    fn is_record_literal_start(&self) -> bool {
-        if !self.at(SyntaxKind::L_BRACE) {
-            return false;
-        }
-        match self.nth(1) {
-            // `{}` in expression position is always empty record literal
-            SyntaxKind::R_BRACE => true,
-            // `{ ...base, ... }`
-            SyntaxKind::DOT3 => true,
-            // `{ field: expr }` or `{ field, ... }`
-            SyntaxKind::IDENT => matches!(self.nth(2), SyntaxKind::COLON | SyntaxKind::COMMA),
-            _ => false,
-        }
-    }
-}
-
-fn is_item_kind(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        SyntaxKind::MOD_DECL
-            | SyntaxKind::TYPE_DECL
-            | SyntaxKind::OPAQUE_DECL
-            | SyntaxKind::CONST_DECL
-            | SyntaxKind::USE_DECL
-            | SyntaxKind::EXTERN_DECL
-            | SyntaxKind::EXTERN_BLOCK
-            | SyntaxKind::FN_DECL
-    )
-}
-
-fn build_green_tree(
-    source: &str,
-    tokens: &[Token],
-    non_trivia: &[usize],
-    mut events: Vec<Event>,
-) -> GreenNode {
-    let mut builder = GreenNodeBuilder::new();
-    let mut raw_idx = 0usize;
-    let mut byte_offset = 0usize;
-    let mut non_trivia_cursor = 0usize;
-    let mut started_root = false;
-
-    let eat_trivia = |builder: &mut GreenNodeBuilder<'_>,
-                      raw_idx: &mut usize,
-                      byte_offset: &mut usize,
-                      stop_at_doc: bool| {
-        while let Some(tok) = tokens.get(*raw_idx) {
-            if !tok.kind.is_trivia() {
-                break;
-            }
-            if stop_at_doc && tok.kind == SyntaxKind::DOC_COMMENT {
-                break;
-            }
-            let len = usize::from(tok.len);
-            builder.token(tok.kind.into(), &source[*byte_offset..*byte_offset + len]);
-            *byte_offset += len;
-            *raw_idx += 1;
-        }
-    };
-
-    for idx in 0..events.len() {
-        let ev = std::mem::replace(&mut events[idx], Event::Tombstone);
-        match ev {
-            Event::Start {
-                kind,
-                forward_parent,
-            } => {
-                let mut kinds = vec![kind];
-                let mut cur_idx = idx;
-                let mut fp = forward_parent;
-                while let Some(delta) = fp {
-                    cur_idx += delta;
-                    match std::mem::replace(&mut events[cur_idx], Event::Tombstone) {
-                        Event::Start {
-                            kind: parent_kind,
-                            forward_parent: next_fp,
-                        } => {
-                            kinds.push(parent_kind);
-                            fp = next_fp;
-                        }
-                        _ => ice!("forward_parent must point to Event::Start"),
-                    }
-                }
-                if started_root {
-                    let outermost = kinds.last().copied().unwrap_or(kind);
-                    eat_trivia(
-                        &mut builder,
-                        &mut raw_idx,
-                        &mut byte_offset,
-                        is_item_kind(outermost),
-                    );
-                } else {
-                    started_root = true;
-                }
-                for k in kinds.into_iter().rev() {
-                    builder.start_node(k.into());
-                }
-            }
-            Event::Token => {
-                if let Some(&target_raw) = non_trivia.get(non_trivia_cursor) {
-                    while raw_idx < target_raw {
-                        let tok = tokens[raw_idx];
-                        let len = usize::from(tok.len);
-                        builder.token(tok.kind.into(), &source[byte_offset..byte_offset + len]);
-                        byte_offset += len;
-                        raw_idx += 1;
-                    }
-                    let tok = tokens[raw_idx];
-                    let len = usize::from(tok.len);
-                    builder.token(tok.kind.into(), &source[byte_offset..byte_offset + len]);
-                    byte_offset += len;
-                    raw_idx += 1;
-                    non_trivia_cursor += 1;
-                }
-            }
-            Event::Finish => {
-                // Before closing the root SOURCE_FILE, flush all remaining trailing tokens/trivia
-                if idx + 1 == events.len() {
-                    while raw_idx < tokens.len() {
-                        let tok = tokens[raw_idx];
-                        let len = usize::from(tok.len);
-                        builder.token(tok.kind.into(), &source[byte_offset..byte_offset + len]);
-                        byte_offset += len;
-                        raw_idx += 1;
-                    }
-                }
-                builder.finish_node();
-            }
-            Event::Tombstone => {}
-        }
-    }
-
-    builder.finish()
 }
 
 #[cfg(test)]
@@ -645,6 +423,55 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
             "fn f(a: Int, b: Int) -> Int { if (a > 0) { match (a, b) { (1, 2) => 3, _ => 4 } } else { 0 } }",
         );
         assert!(p3.diagnostics().is_empty(), "{:?}", p3.diagnostics());
+    }
+
+    #[test]
+    fn handles_lookahead_edge_cases_and_human_readable_errors() {
+        let p_method = parse(FileId::new(0), "fn f(o: A) -> Int { o.get<Int>(1) }");
+        assert!(
+            p_method.diagnostics().is_empty(),
+            "{:?}",
+            p_method.diagnostics()
+        );
+
+        let p_cmp = parse(
+            FileId::new(0),
+            "fn f(a: Int, b: Int, c: Int) -> (Bool, Bool) { (a < b, c > (1 + 2)) }",
+        );
+        assert!(p_cmp.diagnostics().is_empty(), "{:?}", p_cmp.diagnostics());
+
+        let p_pub_extern = parse(
+            FileId::new(0),
+            "pub from \"npm:x\" extern { fn a() -> Int; }",
+        );
+        assert!(
+            p_pub_extern
+                .diagnostics()
+                .iter()
+                .any(|d| d.message.contains("extern blocks cannot be `pub`")),
+            "{:?}",
+            p_pub_extern.diagnostics()
+        );
+
+        let p_semi = parse(FileId::new(0), "fn f() -> Int { let x = 1 }");
+        assert!(
+            p_semi
+                .diagnostics()
+                .iter()
+                .any(|d| d.message.contains("`;`") && !d.message.contains("KW_SEMI")),
+            "{:?}",
+            p_semi.diagnostics()
+        );
+
+        let p_header_closures = parse(
+            FileId::new(0),
+            "fn f(x: Int) -> Int { let a = match async () { 1 } { g => g }; let b = match (y: Int) -> Int { y } { g => g(x) }; match x { y if (y) => 1, _ => b } }",
+        );
+        assert!(
+            p_header_closures.diagnostics().is_empty(),
+            "{:?}",
+            p_header_closures.diagnostics()
+        );
     }
 
     proptest! {

@@ -3,10 +3,28 @@
 use la_arena::Arena;
 use yuzu_base::{FileId, Symbol, TextRange};
 
-use crate::id::{ExprId, ItemId, PatId, StmtId, TypeExprId};
+use crate::id::{ExprId, ItemId, PatId, RowUseId, StmtId, TypeExprId};
 use crate::source_map::HirSourceMap;
 
-/// Lowered HIR for a single `.yuzu` file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpannedSym {
+    pub sym: Symbol,
+    pub range: TextRange,
+}
+
+/// Occurrence of a row or effect row variable (`..R`, `..V`, `..E`) in a type, type argument, or effect clause.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RowUse {
+    pub name: Symbol,
+    pub range: TextRange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSource {
+    pub specifier: String,
+    pub range: TextRange,
+}
+
 #[derive(Clone, Debug)]
 pub struct ModuleHir {
     pub file: FileId,
@@ -16,6 +34,7 @@ pub struct ModuleHir {
     pub stmts: Arena<Stmt>,
     pub pats: Arena<Pat>,
     pub types: Arena<TypeExpr>,
+    pub row_uses: Arena<RowUse>,
     pub source_map: HirSourceMap,
 }
 
@@ -46,35 +65,34 @@ pub enum ItemKind {
 
 #[derive(Clone, Debug)]
 pub struct ModDecl {
-    pub name: Symbol,
+    pub name: Option<Symbol>,
     pub items: Vec<ItemId>,
 }
 
 #[derive(Clone, Debug)]
 pub struct TypeAliasDecl {
-    pub name: Symbol,
+    pub name: Option<Symbol>,
     pub type_params: Vec<TypeParam>,
     pub ty: TypeExprId,
 }
 
 #[derive(Clone, Debug)]
 pub struct OpaqueTypeDecl {
-    pub name: Symbol,
+    pub name: Option<Symbol>,
     pub type_params: Vec<TypeParam>,
     pub underlying: TypeExprId,
 }
 
 #[derive(Clone, Debug)]
 pub struct ConstDecl {
-    pub name: Symbol,
+    pub name: Option<Symbol>,
     pub ty: TypeExprId,
     pub value: ExprId,
 }
 
 #[derive(Clone, Debug)]
 pub struct UseDecl {
-    pub from: Option<String>,
-    pub from_range: Option<TextRange>,
+    pub from: Option<ImportSource>,
     pub bindings: Vec<ImportBinding>,
 }
 
@@ -82,14 +100,14 @@ pub struct UseDecl {
 pub struct ImportBinding {
     pub path: Vec<Symbol>,
     pub alias: Symbol,
-    /// `true` for whole-file module binding (`from "./a.yuzu" use Foo [as Bar];`).
+    /// True for whole-file module binding (`from "./a.yuzu" use Foo [as Bar];`).
     pub is_namespace: bool,
     pub range: TextRange,
 }
 
 #[derive(Clone, Debug)]
 pub struct ExternTypeDecl {
-    pub name: Symbol,
+    pub name: Option<Symbol>,
     pub type_params: Vec<TypeParam>,
 }
 
@@ -99,15 +117,21 @@ pub struct ExternBlock {
     pub fns: Vec<ExternFnDecl>,
 }
 
+/// Shared function signature components for both regular and `extern` functions.
 #[derive(Clone, Debug)]
-pub struct ExternFnDecl {
-    pub visibility: Visibility,
-    pub is_async: bool,
-    pub name: Symbol,
+pub struct FnSig {
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExprId,
     pub effects: Vec<EffectItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExternFnDecl {
+    pub visibility: Visibility,
+    pub is_async: bool,
+    pub name: Option<Symbol>,
+    pub sig: FnSig,
     pub range: TextRange,
 }
 
@@ -121,11 +145,8 @@ pub enum FnKind {
 #[derive(Clone, Debug)]
 pub struct FnDecl {
     pub kind: FnKind,
-    pub name: Symbol,
-    pub type_params: Vec<TypeParam>,
-    pub params: Vec<Param>,
-    pub ret_ty: TypeExprId,
-    pub effects: Vec<EffectItem>,
+    pub name: Option<Symbol>,
+    pub sig: FnSig,
     pub body: ExprId,
 }
 
@@ -146,7 +167,7 @@ pub struct TypeParam {
 #[derive(Clone, Debug)]
 pub struct Param {
     pub is_comptime: bool,
-    pub name: Symbol,
+    pub name: Option<Symbol>,
     pub ty: TypeExprId,
     pub range: TextRange,
 }
@@ -155,7 +176,7 @@ pub struct Param {
 pub enum EffectItem {
     Ask(TypeExprId),
     Throw(TypeExprId),
-    RowVar(Symbol),
+    RowVar(RowUseId),
 }
 
 #[derive(Clone, Debug)]
@@ -168,11 +189,11 @@ pub enum TypeExpr {
     Tuple(Vec<TypeExprId>),
     Record {
         fields: Vec<(Symbol, TypeExprId)>,
-        tail: Option<Symbol>,
+        tail: Option<RowUseId>,
     },
     Variant {
         cases: Vec<(Symbol, Option<TypeExprId>)>,
-        tail: Option<Symbol>,
+        tail: Option<RowUseId>,
     },
     Fn {
         is_async: bool,
@@ -186,7 +207,7 @@ pub enum TypeExpr {
 #[derive(Clone, Debug)]
 pub enum TypeArg {
     Type(TypeExprId),
-    RowVar(Symbol),
+    RowVar(RowUseId),
 }
 
 #[derive(Clone, Debug)]
@@ -302,7 +323,7 @@ pub enum Expr {
     },
     Try {
         body: ExprId,
-        catch_binder: Option<Symbol>,
+        catch_binder: Option<SpannedSym>,
         arms: Vec<MatchArm>,
     },
     PerformAsk,
@@ -331,7 +352,7 @@ pub struct MatchArm {
 
 #[derive(Clone, Debug)]
 pub struct ClosureParam {
-    pub name: Symbol,
+    pub name: Option<Symbol>,
     pub ty: Option<TypeExprId>,
     pub range: TextRange,
 }

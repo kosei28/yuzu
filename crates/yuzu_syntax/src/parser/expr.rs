@@ -4,7 +4,8 @@ use yuzu_diagnostics::ErrorCode;
 
 use crate::SyntaxKind;
 
-use super::{CompletedMarker, Parser};
+use super::event::CompletedMarker;
+use super::{ExprRestrictions, Parser};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Assoc {
@@ -35,25 +36,11 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_header_expr(&mut self) -> Option<CompletedMarker> {
-        let prev_brace = self.allow_brace_closure;
-        let prev_fat = self.allow_fat_arrow_closure;
-        self.allow_brace_closure = false;
-        self.allow_fat_arrow_closure = true;
-        let res = self.parse_expr_bp(0);
-        self.allow_brace_closure = prev_brace;
-        self.allow_fat_arrow_closure = prev_fat;
-        res
+        self.with_restrictions(ExprRestrictions::HEADER, |p| p.parse_expr_bp(0))
     }
 
     fn parse_nested_expr(&mut self) -> Option<CompletedMarker> {
-        let prev_brace = self.allow_brace_closure;
-        let prev_fat = self.allow_fat_arrow_closure;
-        self.allow_brace_closure = true;
-        self.allow_fat_arrow_closure = true;
-        let res = self.parse_expr();
-        self.allow_brace_closure = prev_brace;
-        self.allow_fat_arrow_closure = prev_fat;
-        res
+        self.with_restrictions(ExprRestrictions::UNRESTRICTED, Self::parse_expr)
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Option<CompletedMarker> {
@@ -78,23 +65,14 @@ impl Parser<'_> {
             if op == SyntaxKind::PIPE_GT {
                 let rhs_span = self.current_span();
                 let rhs = self.parse_expr_bp(r_bp);
-                // Pipe RHS must be a call form `f(args)` or `f()`
-                if let Some(rhs_cm) = rhs {
-                    let is_call = matches!(
-                        self.events.get(rhs_cm.pos),
-                        Some(super::Event::Start {
-                            kind: SyntaxKind::CALL_EXPR,
-                            ..
-                        })
+                if let Some(rhs_cm) = rhs
+                    && self.completed_kind(rhs_cm) != Some(SyntaxKind::CALL_EXPR)
+                {
+                    let msg = "right-hand side of `|>` must be a call expression (e.g. `x |> f()`)";
+                    self.diagnostics.push(
+                        yuzu_diagnostics::Diagnostic::error(ErrorCode::E0107, msg)
+                            .with_primary_label(rhs_span, msg),
                     );
-                    if !is_call {
-                        let msg =
-                            "right-hand side of `|>` must be a call expression (e.g. `x |> f()`)";
-                        self.diagnostics.push(
-                            yuzu_diagnostics::Diagnostic::error(ErrorCode::E0107, msg)
-                                .with_primary_label(rhs_span, msg),
-                        );
-                    }
                 }
                 lhs = self.complete(m, SyntaxKind::PIPE_EXPR);
             } else {
@@ -124,17 +102,9 @@ impl Parser<'_> {
         }
 
         let mut lhs = self.parse_primary()?;
-        let mut is_block_like = matches!(
-            self.events.get(lhs.pos),
-            Some(super::Event::Start {
-                kind: SyntaxKind::IF_EXPR
-                    | SyntaxKind::MATCH_EXPR
-                    | SyntaxKind::TRY_EXPR
-                    | SyntaxKind::PROVIDE_EXPR
-                    | SyntaxKind::BLOCK,
-                ..
-            })
-        );
+        let mut is_block_like = self
+            .completed_kind(lhs)
+            .is_some_and(SyntaxKind::is_block_like_expr);
         loop {
             match self.current() {
                 SyntaxKind::DOT => {
@@ -143,6 +113,12 @@ impl Parser<'_> {
                     self.expect(SyntaxKind::IDENT);
                     lhs = self.complete(m, SyntaxKind::FIELD_EXPR);
                     is_block_like = false;
+                }
+                SyntaxKind::LT if !is_block_like && self.is_type_arg_list_before_call() => {
+                    let m = self.precede(lhs);
+                    self.parse_type_args();
+                    self.parse_arg_list();
+                    lhs = self.complete(m, SyntaxKind::CALL_EXPR);
                 }
                 SyntaxKind::L_PAREN if !is_block_like => {
                     let m = self.precede(lhs);
@@ -177,15 +153,7 @@ impl Parser<'_> {
                 while self.eat(SyntaxKind::COLON2) {
                     self.expect(SyntaxKind::IDENT);
                 }
-                let path = self.complete(m, SyntaxKind::PATH_EXPR);
-                if self.is_type_arg_list_before_call() {
-                    let call = self.precede(path);
-                    self.parse_type_args();
-                    self.parse_arg_list();
-                    Some(self.complete(call, SyntaxKind::CALL_EXPR))
-                } else {
-                    Some(path)
-                }
+                Some(self.complete(m, SyntaxKind::PATH_EXPR))
             }
             SyntaxKind::VARIANT_TAG => {
                 let m = self.start();
@@ -206,16 +174,9 @@ impl Parser<'_> {
             SyntaxKind::L_BRACKET => {
                 let m = self.start();
                 self.bump();
-                while !self.at(SyntaxKind::R_BRACKET) && !self.at_eof() {
-                    let before = self.pos;
-                    self.parse_nested_expr();
-                    if !self.eat(SyntaxKind::COMMA) {
-                        break;
-                    }
-                    if self.pos == before {
-                        self.bump();
-                    }
-                }
+                self.parse_delimited(SyntaxKind::R_BRACKET, SyntaxKind::COMMA, |p| {
+                    p.parse_nested_expr().is_some()
+                });
                 self.expect(SyntaxKind::R_BRACKET);
                 Some(self.complete(m, SyntaxKind::ARRAY_EXPR))
             }
@@ -228,17 +189,13 @@ impl Parser<'_> {
                 self.parse_nested_expr();
                 if self.eat(SyntaxKind::COMMA) {
                     let mut count = 1usize;
-                    while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
-                        let before = self.pos;
-                        self.parse_nested_expr();
-                        count += 1;
-                        if !self.eat(SyntaxKind::COMMA) {
-                            break;
+                    self.parse_delimited(SyntaxKind::R_PAREN, SyntaxKind::COMMA, |p| {
+                        let parsed = p.parse_nested_expr().is_some();
+                        if parsed {
+                            count += 1;
                         }
-                        if self.pos == before {
-                            self.bump();
-                        }
-                    }
+                        parsed
+                    });
                     if count == 1 {
                         self.error_at_current(
                             ErrorCode::E0104,
@@ -261,7 +218,7 @@ impl Parser<'_> {
             SyntaxKind::KW_PERFORM => {
                 let m = self.start();
                 self.bump();
-                if self.at(SyntaxKind::IDENT) && self.nth_text(0) == "Ask" {
+                if self.at_contextual_kw("Ask") {
                     self.bump();
                 } else {
                     self.error_at_current(ErrorCode::E0104, "expected `Ask` after `perform`");
@@ -292,7 +249,7 @@ impl Parser<'_> {
 
     fn parse_record_expr(&mut self) -> CompletedMarker {
         let m = self.start();
-        self.bump(); // `{`
+        self.bump();
         if self.at(SyntaxKind::DOT3) {
             let sp = self.start();
             self.bump();
@@ -300,21 +257,18 @@ impl Parser<'_> {
             self.complete(sp, SyntaxKind::RECORD_SPREAD);
             self.eat(SyntaxKind::COMMA);
         }
-        while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
-            let f = self.start();
-            if !self.expect(SyntaxKind::IDENT) {
-                self.abandon(f);
-                self.bump();
-                continue;
+        self.parse_delimited(SyntaxKind::R_BRACE, SyntaxKind::COMMA, |p| {
+            let f = p.start();
+            if !p.expect(SyntaxKind::IDENT) {
+                p.abandon(f);
+                return false;
             }
-            if self.eat(SyntaxKind::COLON) {
-                self.parse_nested_expr();
+            if p.eat(SyntaxKind::COLON) {
+                p.parse_nested_expr();
             }
-            self.complete(f, SyntaxKind::RECORD_FIELD);
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-        }
+            p.complete(f, SyntaxKind::RECORD_FIELD);
+            true
+        });
         self.expect(SyntaxKind::R_BRACE);
         self.complete(m, SyntaxKind::RECORD_EXPR)
     }
@@ -339,7 +293,7 @@ impl Parser<'_> {
 
     fn parse_match_expr(&mut self) -> CompletedMarker {
         let m = self.start();
-        self.bump(); // `match`
+        self.bump();
         self.parse_header_expr();
         self.expect(SyntaxKind::L_BRACE);
         while !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
@@ -356,7 +310,7 @@ impl Parser<'_> {
 
     fn parse_try_expr(&mut self) -> CompletedMarker {
         let m = self.start();
-        self.bump(); // `try`
+        self.bump();
         self.parse_block();
         self.expect(SyntaxKind::KW_CATCH);
         if self.at(SyntaxKind::IDENT) || self.at(SyntaxKind::UNDERSCORE) {
@@ -383,14 +337,11 @@ impl Parser<'_> {
             self.abandon(m);
             return;
         }
-        if self.eat(SyntaxKind::KW_IF) {
-            let prev_brace = self.allow_brace_closure;
-            let prev_fat = self.allow_fat_arrow_closure;
-            self.allow_brace_closure = true;
-            self.allow_fat_arrow_closure = false;
-            self.parse_expr();
-            self.allow_brace_closure = prev_brace;
-            self.allow_fat_arrow_closure = prev_fat;
+        if self.at(SyntaxKind::KW_IF) {
+            let g = self.start();
+            self.bump();
+            self.with_restrictions(ExprRestrictions::GUARD, Self::parse_expr);
+            self.complete(g, SyntaxKind::MATCH_GUARD);
         }
         self.expect(SyntaxKind::FAT_ARROW);
         let is_block = self.at(SyntaxKind::L_BRACE) && !self.is_record_literal_start();
@@ -409,21 +360,18 @@ impl Parser<'_> {
         let m = self.start();
         self.eat(SyntaxKind::KW_ASYNC);
         self.expect(SyntaxKind::L_PAREN);
-        while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
-            let p = self.start();
-            if !self.expect(SyntaxKind::IDENT) {
-                self.abandon(p);
-                self.bump();
-                continue;
+        self.parse_delimited(SyntaxKind::R_PAREN, SyntaxKind::COMMA, |p| {
+            let param = p.start();
+            if !p.expect(SyntaxKind::IDENT) {
+                p.abandon(param);
+                return false;
             }
-            if self.eat(SyntaxKind::COLON) {
-                self.parse_type();
+            if p.eat(SyntaxKind::COLON) {
+                p.parse_type();
             }
-            self.complete(p, SyntaxKind::CLOSURE_PARAM);
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-        }
+            p.complete(param, SyntaxKind::CLOSURE_PARAM);
+            true
+        });
         self.expect(SyntaxKind::R_PAREN);
         if self.eat(SyntaxKind::ARROW) {
             self.parse_type();
@@ -442,16 +390,9 @@ impl Parser<'_> {
     fn parse_arg_list(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::L_PAREN);
-        while !self.at(SyntaxKind::R_PAREN) && !self.at_eof() {
-            let before = self.pos;
-            self.parse_nested_expr();
-            if !self.eat(SyntaxKind::COMMA) {
-                break;
-            }
-            if self.pos == before {
-                self.bump();
-            }
-        }
+        self.parse_delimited(SyntaxKind::R_PAREN, SyntaxKind::COMMA, |p| {
+            p.parse_nested_expr().is_some()
+        });
         self.expect(SyntaxKind::R_PAREN);
         self.complete(m, SyntaxKind::ARG_LIST);
     }
