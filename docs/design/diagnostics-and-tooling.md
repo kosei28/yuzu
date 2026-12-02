@@ -75,42 +75,48 @@ pub struct Label {
 
 ---
 
-## 3. CLI インターフェース設計（`yuzu_cli`）
+## 3. CLI・ドライバ構成（`yuzu_driver` / `yuzu_cli`）
+
+### 3.1 `yuzu_driver` モジュール構成
+- `lib.rs`: 単一ファイル・プロジェクト全体のコンパイル統括 API（`compile_source*`, `compile_project_entry*`, `build_file*`）
+- `manifest.rs`: `yuzu.json` 探索・パース・未知フィールド検証（`E0002`）
+- `graph.rs`: `ModuleGraph` による推移的 `.yuzu` インポート探索（BFS）と統一パス正規化
+- `emit_fs.rs`: `_std/` 予約パス衝突検証（ソースファイルおよび相対 `extern` アセットの双方を `E0003` で検出）と `.mjs` / `extern` / `_std/*.mjs` ファイル書き出し
+
+### 3.2 `yuzu_cli` モジュール構成とコマンド
+- `main.rs`: `clap` ベースのサブコマンド解析、`yuzu run` 実行（Node.js 終了コード伝播・起動エラーコンテキスト付与）
+- `render.rs`: ゼロコピー `MultiFileCache<'src>` による `ariadne` マルチファイル診断描画と `--message-format json` 出力
 
 ```text
-yuzu build   [path] [--out-dir <dir>] [--no-source-map] [--comptime-limit <n>] [--strict-warnings] [--jobs <n>] [--message-format human|json]
-yuzu check   [path] [--comptime-limit <n>] [--strict-warnings] [--message-format human|json]
-yuzu run     <file.yuzu> [-- <args...>]               # 一時ディレクトリへビルドし Node.js で直接実行
-yuzu init    [dir]                                    # 最小の yuzu.json + src/main.yuzu 生成
-yuzu fmt     [path] [--check]                         # （M5）Lossless CST ベースのコード整形
-yuzu explain <E0xxx>                                  # エラーコードの詳細解説・修正例を表示
+yuzu check   <file.yuzu> [--comptime-limit <n>] [--message-format human|json]
+yuzu build   <file.yuzu> [--out-dir <dir>] [--comptime-limit <n>] [--message-format human|json]
+yuzu run     <file.yuzu> [--comptime-limit <n>]       # 一時ディレクトリへビルドし Node.js で直接実行
+yuzu explain <E0xxx|W0xxx>                            # エラーコードの概要を表示
 ```
 
 ### 終了コード規約
-- `0`: 成功（警告のみ含む、`--strict-warnings` 未指定時）
+- `0`: 成功（警告のみ含む）
 - `1`: コンパイルエラー（ソースコード側の問題）
-- `2`: CLI 引数エラー・`yuzu.json` 破損・I/O エラー
-- `101`: 内部コンパイラエラー（ICE — バグ報告テンプレート付きで表示）
+- `2`: CLI 引数エラー・不明なエラーコード・I/O エラー
+- `yuzu run` 実行時: Node.js プロセスが非 0 で終了した場合は、その終了コードをそのまま伝播する
 
 ---
 
-## 4. 組み込み標準ライブラリ設計（`yuzu_std`）
+## 4. 組み込み標準ライブラリ設計（`yuzu_std` / `yuzu_js::runtime_assets`）
 
-- `std/` 配下の `.yuzu` ソースおよび最小 JS ブリッジ（`std/runtime/*.mjs`）を `include_str!` でコンパイラバイナリへ埋め込む（外部ファイル配置ミスによる動作不良をゼロにする）。
-- コンパイラ起動時、`std:prelude`, `std:core`, `std:async`, `std:ffi`, `std:json`, `std:type` を仮想 `FileId` として登録し、通常のユーザーファイルと同じフロントエンド・型チェッカを通過させる（ドッグフーディングによる品質保証！）。
-  - ※ 起動高速化のため、ビルド時（または初回起動時）に標準ライブラリのパース済み結果・`ModuleInterface` をキャッシュする。
-- `std:json` 自体は Yuzu の `comptime T: type` と `std:type` を用いて Yuzu で実装し、生の JSON 文字列 ⇔ `Json::Value` 変換部分のみ極小 `extern`（`std/runtime/json_bridge.mjs`）に委譲する。
+- `yuzu_std` は標準モジュール（`std:prelude`, `std:async`, `std:ffi`, `std:json`, `std:type`）・組み込み型（`Unknown`, `Json::Value`）・組み込み関数メタデータ（`StdBuiltinFn` / `StdBuiltinMeta` / `BuiltinArity`）・ランタイムファイル依存関係（`StdRuntimeFile::deps()`）を提供する純粋メタデータクレートとして保つ。
+- 最小 JS ランタイム補助（`std/runtime/*.mjs`）のソース埋め込みは `yuzu_js::runtime_assets` が所有し、ランタイム変更時の再ビルド範囲を最小化する。
+- `std:json` の `Json::decode<T>` / `Json::encode<T>` は `yuzu_ty::json_spec` で型構造に応じた TIR へ特殊化し、生の JSON 文字列 ⇔ `Json::Value` 変換部分のみ `std/runtime/json_bridge.mjs` に委譲する。
 
 ---
 
 ## 5. 将来のツール拡張性（Formatter / Doc / LSP）
 
-初期アーキテクチャで以下を組み込んでいるため、言語コアを書き換えることなくエコシステムを拡張できます。
+クレート依存 DAG を単方向に固定しているため、言語コアを書き換えることなくエコシステムを拡張できます。
 
 1. **フォーマッタ（`yuzu_fmt`）**:
-   - `yuzu_syntax` の Lossless CST を直接読み、コメント（`//`, `/* */`, `///`）を 1 文字も失わずに Wadler-Lindig 系の Doc レイアウトアルゴリズムで整形する。
+   - `yuzu_syntax` の Lossless CST を直接読み、コメント（`//`, `/* */`, `///`）を 1 文字も失わずに整形できる。
 2. **ドキュメント生成（`yuzu_doc`）**:
-   - `yuzu_hir` に保持された `ItemDoc`（`///`）と `ModuleInterface` の公開シグネチャから HTML / Markdown API リファレンスを生成する。
+   - `yuzu_hir` に保持されたドキュメントコメントと公開宣言から API リファレンスを生成できる。
 3. **Language Server（`yuzu_lsp`）**:
-   - `yuzu_driver::CompilerDb` にインメモリファイルオーバーレイ（`vfs.set_file_text(file_id, text)`）を差し込むだけで、リアルタイム診断・ホバー型/エフェクト表示・定義ジャンプ・不透明型の公開関数補完を提供できる。
-   - クエリ粒度をさらに細かくする必要が生じた場合でも、フェーズ別クレート境界を保ったまま増分キャッシュ層を追加できる構成としている。
+   - フロントエンド〜型検査クレートが純粋なインメモリ入力（`&str` / `SourceFile`）で動作するため、リアルタイム診断・ホバー表示・定義ジャンプ・補完を `yuzu_driver` 上位層として追加できる。

@@ -40,6 +40,20 @@ function $toJsJson(v) {
   }
 }
 
+// Public `std:json` API helpers.
+
+export function $yuzu_Json_getStr(val, key) {
+  if (val && val.type === "Obj" && val.value instanceof Map) {
+    const entry = val.value.get(key);
+    if (entry && entry.type === "Str") {
+      return { type: "Some", value: entry.value };
+    }
+  }
+  return { type: "None" };
+}
+
+// Compiler-internal helpers used by specialized `Json::decode<T>` / `Json::encode<T>` codegen.
+
 export function $yuzu_Json_parseRaw(raw) {
   try {
     return $fromJsJson(JSON.parse(raw));
@@ -50,16 +64,6 @@ export function $yuzu_Json_parseRaw(raw) {
 
 export function $yuzu_Json_stringifyRaw(val) {
   return JSON.stringify($toJsJson(val));
-}
-
-export function $yuzu_Json_getStr(val, key) {
-  if (val && val.type === "Obj" && val.value instanceof Map) {
-    const entry = val.value.get(key);
-    if (entry && entry.type === "Str") {
-      return { type: "Some", value: entry.value };
-    }
-  }
-  return { type: "None" };
 }
 
 export function $yuzu_Json_isSafeInt(n) {

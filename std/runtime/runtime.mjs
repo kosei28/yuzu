@@ -18,6 +18,11 @@ export function $yuzuTask(promise) {
   return { [$YUZU_TASK]: true, p: promise };
 }
 
+export function $yuzuFromPromise(raw, onReject) {
+  const p = Promise.resolve(raw);
+  return $yuzuTask(onReject ? p.then($yuzuBox, onReject) : p.then($yuzuBox));
+}
+
 export function $yuzuPromise(x) {
   return x && x[$YUZU_TASK] === true ? x.p : x;
 }
@@ -54,15 +59,15 @@ export function $yuzuEq(a, b) {
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
     return a === b;
   }
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
       if (!$yuzuEq(a[i], b[i])) return false;
     }
     return true;
   }
-  if (a instanceof Map) {
-    if (!(b instanceof Map) || a.size !== b.size) return false;
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false;
     for (const [k, v] of a.entries()) {
       if (!b.has(k) || !$yuzuEq(v, b.get(k))) return false;
     }

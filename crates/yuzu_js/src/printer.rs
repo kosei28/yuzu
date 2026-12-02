@@ -25,19 +25,14 @@ pub fn print_module(module: &JsModule) -> String {
                         }
                     })
                     .collect();
-                let _ = writeln!(
-                    p.out,
-                    "import {{ {} }} from {};",
-                    parts.join(", "),
-                    escape_js_string(&imp.from)
-                );
+                let _ = write!(p.out, "import {{ {} }} from ", parts.join(", "));
+                write_escaped_js_string(&mut p.out, &imp.from);
+                p.out.push_str(";\n");
             }
             JsImportKind::Namespace(alias) => {
-                let _ = writeln!(
-                    p.out,
-                    "import * as {alias} from {};",
-                    escape_js_string(&imp.from)
-                );
+                let _ = write!(p.out, "import * as {alias} from ");
+                write_escaped_js_string(&mut p.out, &imp.from);
+                p.out.push_str(";\n");
             }
         }
     }
@@ -352,7 +347,7 @@ impl Printer {
                 self.out.push_str(raw);
                 self.out.push('n');
             }
-            JsExpr::String(s) => self.out.push_str(&escape_js_string(s)),
+            JsExpr::String(s) => write_escaped_js_string(&mut self.out, s),
             JsExpr::Ident(name) => self.out.push_str(name),
             JsExpr::Array(elems) => {
                 self.out.push('[');
@@ -438,8 +433,15 @@ impl Printer {
                 self.out.push(']');
             }
             JsExpr::Call { callee, args } => {
-                let needs_parens =
-                    matches!(callee.as_ref(), JsExpr::Arrow { .. } | JsExpr::Await(_));
+                let needs_parens = matches!(
+                    callee.as_ref(),
+                    JsExpr::Arrow { .. }
+                        | JsExpr::Await(_)
+                        | JsExpr::Binary { .. }
+                        | JsExpr::Unary { .. }
+                        | JsExpr::Object(_)
+                        | JsExpr::Number(_)
+                );
                 if needs_parens {
                     self.out.push('(');
                 }
@@ -544,8 +546,7 @@ fn expr_starts_with_brace(expr: &JsExpr) -> bool {
     }
 }
 
-fn escape_js_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn write_escaped_js_string(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -555,6 +556,8 @@ fn escape_js_string(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             '\0' => out.push_str("\\u0000"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -562,5 +565,45 @@ fn escape_js_string(s: &str) -> String {
         }
     }
     out.push('"');
-    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_line_separators_proto_keys_and_defensive_call_callees() {
+        let module = JsModule {
+            imports: Vec::new(),
+            stmts: vec![
+                JsStmt::VarDecl {
+                    is_export: true,
+                    is_const: true,
+                    pat: JsPat::Ident("s".to_owned()),
+                    init: Some(JsExpr::String("a\u{2028}b\u{2029}c\n\"\\".to_owned())),
+                },
+                JsStmt::VarDecl {
+                    is_export: true,
+                    is_const: true,
+                    pat: JsPat::Ident("obj".to_owned()),
+                    init: Some(JsExpr::Object(vec![JsObjProp::KeyValue(
+                        "__proto__".to_owned(),
+                        JsExpr::Number("1".to_owned()),
+                    )])),
+                },
+                JsStmt::Expr(JsExpr::Call {
+                    callee: Box::new(JsExpr::Binary {
+                        op: "||",
+                        lhs: Box::new(JsExpr::Ident("a".to_owned())),
+                        rhs: Box::new(JsExpr::Ident("b".to_owned())),
+                    }),
+                    args: vec![JsExpr::Number("42".to_owned())],
+                }),
+            ],
+        };
+        let printed = print_module(&module);
+        assert!(printed.contains(r#""a\u2028b\u2029c\n\"\\""#), "{printed}");
+        assert!(printed.contains(r#"{ ["__proto__"]: 1 }"#), "{printed}");
+        assert!(printed.contains("((a || b))(42);"), "{printed}");
+    }
 }

@@ -2,12 +2,14 @@
 
 export function $yuzu_Int_div(a, b) {
   if (b === 0) return { type: "None" };
-  return { type: "Some", value: Math.trunc(a / b) };
+  const q = Math.trunc(a / b);
+  return { type: "Some", value: q === 0 ? 0 : q };
 }
 
 export function $yuzu_Int_rem(a, b) {
   if (b === 0) return { type: "None" };
-  return { type: "Some", value: a % b };
+  const r = a % b;
+  return { type: "Some", value: r === 0 ? 0 : r };
 }
 
 export function $yuzu_String_len(s) {
