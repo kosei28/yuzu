@@ -193,13 +193,20 @@ impl ModuleLowerer<'_> {
 
     fn emit_single_mod_body(&mut self, m: &TirMod, out: &mut Vec<JsStmt>) {
         let mod_name = self.def_name(m.def_id);
+        let is_public_mod = self.public_mods.contains(&m.def_id);
 
         for sub in &m.items {
             match sub {
                 TirItem::Fn(f) if f.visibility == Visibility::Public => {
                     let pub_name = self.interner.resolve(f.name).to_owned();
                     let js_name = self.def_name(f.def_id);
-                    self.emit_mod_prop(&mod_name, pub_name, JsExpr::Ident(js_name), out);
+                    let val = self.lower_mod_value_prop(
+                        f.def_id,
+                        JsExpr::Ident(js_name),
+                        is_public_mod,
+                        out,
+                    );
+                    self.emit_mod_prop(&mod_name, pub_name, val, out);
                 }
                 TirItem::Const(c) if c.visibility == Visibility::Public => {
                     let pub_name = self.interner.resolve(c.name).to_owned();
@@ -216,7 +223,13 @@ impl ModuleLowerer<'_> {
                         if ef.visibility == Visibility::Public {
                             let pub_name = self.interner.resolve(ef.name).to_owned();
                             let js_name = self.def_name(ef.def_id);
-                            self.emit_mod_prop(&mod_name, pub_name, JsExpr::Ident(js_name), out);
+                            let val = self.lower_mod_value_prop(
+                                ef.def_id,
+                                JsExpr::Ident(js_name),
+                                is_public_mod,
+                                out,
+                            );
+                            self.emit_mod_prop(&mod_name, pub_name, val, out);
                         }
                     }
                 }
@@ -239,10 +252,34 @@ impl ModuleLowerer<'_> {
             {
                 JsExpr::Ident(self.imports.ensure_ns_import(&spec))
             } else {
-                self.lower_def_ref_expr(reexp.target)
+                let target_expr = self.lower_def_ref_expr(reexp.target);
+                self.lower_mod_value_prop(reexp.target, target_expr, is_public_mod, out)
             };
             self.emit_mod_prop(&mod_name, pub_name, val_expr, out);
         }
+    }
+
+    fn lower_mod_value_prop(
+        &mut self,
+        def_id: yuzu_ty::DefId,
+        target_expr: JsExpr,
+        is_public_mod: bool,
+        out: &mut Vec<JsStmt>,
+    ) -> JsExpr {
+        if !is_public_mod {
+            return target_expr;
+        }
+        let Some(&arity) = self.async_task_defs.get(&def_id) else {
+            return target_expr;
+        };
+        if self.local_defs.contains(&def_id) && self.exported_async_internals.insert(def_id) {
+            let local_name = self.def_name(def_id);
+            out.push(JsStmt::ExportAlias {
+                local: local_name,
+                exported: async_internal_export_name(def_id),
+            });
+        }
+        self.build_public_js_async_arrow(target_expr, arity)
     }
 
     fn emit_mod_prop(

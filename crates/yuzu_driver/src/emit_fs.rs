@@ -21,8 +21,8 @@ pub(crate) fn is_reserved_std_out_path(rel_path: &Path) -> bool {
 }
 
 /// Collect relative JS/MJS `extern` assets to copy alongside emitted modules, rejecting any
-/// specifier that escapes `outDir`, maps under the reserved `_std/` runtime directory, or collides
-/// with a compiled `.mjs` module output (`E0003`).
+/// specifier that escapes `outDir`, maps under the reserved `_std/` runtime directory, collides
+/// with a compiled `.mjs` module output (`E0003`), or points to a missing file (`E0001`).
 pub(crate) fn collect_relative_extern_assets(
     items: &[TirItem],
     src_dir: &Path,
@@ -94,7 +94,23 @@ pub(crate) fn collect_relative_extern_assets(
                     continue;
                 }
                 let src_asset = src_dir.join(&eb.from);
-                if src_asset.is_file() && seen.insert(rel_out.clone()) {
+                if !src_asset.is_file() {
+                    sink.push(
+                        Diagnostic::error(
+                            ErrorCode::E0001,
+                            format!(
+                                "extern module file `{}` not found at `{}`",
+                                eb.from,
+                                src_asset.display()
+                            ),
+                        )
+                        .with_note(
+                            "ensure the relative `.mjs`/`.js` extern file exists alongside the `.yuzu` source file",
+                        ),
+                    );
+                    continue;
+                }
+                if seen.insert(rel_out.clone()) {
                     out.push((src_asset, rel_out));
                 }
             }

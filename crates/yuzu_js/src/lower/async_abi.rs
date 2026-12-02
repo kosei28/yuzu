@@ -46,6 +46,22 @@ impl ModuleLowerer<'_> {
         }
     }
 
+    /// Build a standard JS `async` arrow wrapper around an internal `$yuzuTask`-returning callee
+    /// for public inline `mod` namespace properties.
+    pub(super) fn build_public_js_async_arrow(&mut self, callee: JsExpr, arity: usize) -> JsExpr {
+        let params: Vec<String> = (0..arity).map(|i| format!("$a{i}")).collect();
+        let forward_args: Vec<JsExpr> = params.iter().cloned().map(JsExpr::Ident).collect();
+        let awaited = self.emit_await_task(JsExpr::Call {
+            callee: Box::new(callee),
+            args: forward_args,
+        });
+        JsExpr::Arrow {
+            is_async: true,
+            params,
+            body: vec![JsStmt::Return(Some(awaited))],
+        }
+    }
+
     /// Emit a standard JS `export async function` wrapper around an internal `$yuzuTask`-returning
     /// callee so external JS callers receive a normal unboxed Promise.
     pub(super) fn emit_public_js_async_wrapper(

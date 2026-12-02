@@ -5,6 +5,7 @@
 # Yuzu build outputs
 /dist/
 /_std/
+.yuzu-run-*
 
 # Unreviewed insta snapshots
 *.snap.new

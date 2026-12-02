@@ -203,7 +203,7 @@ pub fn compile_project_entry_with_budget(
 
     let mut emitted = fx_index_map();
     let mut extern_assets: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if emit_js && !sink.has_errors() {
+    if !sink.has_errors() {
         let base_dir = graph.compute_common_base_dir(src_root.as_deref());
         let mut out_rel_paths: FxIndexMap<FileId, PathBuf> = fx_index_map();
         for (&fid, path) in &graph.id_to_path {
@@ -258,7 +258,7 @@ pub fn compile_project_entry_with_budget(
         if sink.has_errors() {
             extern_assets.clear();
             sink.sort_deterministic();
-        } else {
+        } else if emit_js {
             let link_plan = plan_project_links(&mut checked, &graph.interner, &out_rel_paths);
             for &fid in &order {
                 let Some(tir_mod) = checked.modules.get(&fid) else {
@@ -271,6 +271,8 @@ pub fn compile_project_entry_with_budget(
                     emitted.insert(fid, (cur_rel.clone(), out));
                 }
             }
+        } else {
+            extern_assets.clear();
         }
     }
 
@@ -426,6 +428,85 @@ pub fn main() -> Int {
                 .any(|d| d.code == ErrorCode::E0003),
             "expected E0003 for compiled .mjs collision, got {:?}",
             res_col.diagnostics
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_matches_build_for_output_path_boundaries_and_missing_relative_extern() {
+        let root = std::env::temp_dir().join(format!(
+            "yuzu_driver_check_build_parity_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/_std")).expect("mkdir");
+
+        // 1. Source file under `_std/` must emit E0003 in `check` (`emit_js = false`).
+        let std_src = root.join("src/_std/bad.yuzu");
+        fs::write(&std_src, "pub fn main() -> Int { 1 }\n").expect("write bad.yuzu");
+        let std_entry = root.join("src/use_std_src.yuzu");
+        fs::write(
+            &std_entry,
+            "from \"./_std/bad.yuzu\" use { main as bad };\npub fn main() -> Int { bad() }\n",
+        )
+        .expect("write use_std_src");
+        let check_std = compile_project_entry(&std_entry, false).expect("check _std src");
+        assert!(
+            check_std
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::E0003),
+            "expected E0003 in check for _std/ source collision, got: {:?}",
+            check_std.diagnostics
+        );
+        assert!(check_std.emitted.is_empty());
+        assert!(check_std.extern_assets.is_empty());
+
+        // 2. Relative extern escaping `outDir` must emit E0003 in `check`.
+        let esc_entry = root.join("src/esc.yuzu");
+        fs::write(
+            &esc_entry,
+            "from \"../outside.mjs\" extern { fn f() -> Int; }\npub fn main() -> Int { f() }\n",
+        )
+        .expect("write esc");
+        let check_esc = compile_project_entry(&esc_entry, false).expect("check esc");
+        assert!(
+            check_esc
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::E0003),
+            "expected E0003 in check for outDir escape, got: {:?}",
+            check_esc.diagnostics
+        );
+
+        // 3. Missing relative `.mjs` extern must emit E0001 in both `check` and `build`.
+        let missing_entry = root.join("src/missing_ext.yuzu");
+        fs::write(
+            &missing_entry,
+            "from \"./does_not_exist.mjs\" extern { fn f() -> Int; }\npub fn main() -> Int { f() }\n",
+        )
+        .expect("write missing_ext");
+        let check_missing =
+            compile_project_entry(&missing_entry, false).expect("check missing extern");
+        assert!(
+            check_missing
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::E0001),
+            "expected E0001 in check for missing relative extern, got: {:?}",
+            check_missing.diagnostics
+        );
+        let (build_missing, build_out) =
+            build_file(&missing_entry, &root.join("dist")).expect("build missing extern");
+        assert!(build_out.is_none());
+        assert!(
+            build_missing
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::E0001),
+            "expected E0001 in build for missing relative extern, got: {:?}",
+            build_missing.diagnostics
         );
 
         let _ = fs::remove_dir_all(&root);

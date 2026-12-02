@@ -570,13 +570,26 @@ impl Checker<'_> {
                     self.state.tys.bool,
                     span,
                 );
+                let normalized_int = TirExpr {
+                    ty: self.state.tys.int,
+                    span,
+                    kind: TirExprKind::Binary {
+                        op: ResolvedBinOp::IntAdd,
+                        lhs: Box::new(b.local(self.state.tys.int, n_lid)),
+                        rhs: Box::new(TirExpr {
+                            ty: self.state.tys.int,
+                            span,
+                            kind: TirExprKind::Literal(Literal::Int(0)),
+                        }),
+                    },
+                };
                 Some(self.match_single_json_tag(
                     JsonTagMatch {
                         scrutinee: v_expr,
                         tag,
                         binder: (n_lid, n_sym),
                         guard: Some(guard),
-                        ok_body: b.local(self.state.tys.int, n_lid),
+                        ok_body: normalized_int,
                         err_msg: "expected safe Int",
                     },
                     span,

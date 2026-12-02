@@ -45,6 +45,15 @@ pub(crate) enum JsCoercion {
     /// invokes the JS function with `#JsError` catching and `async` / `Task` boxing, and
     /// coerces the result (`JS -> Yuzu`).
     FnFromJs(Box<ExternFnBoundary>),
+    /// Structural record coercion: spreads the object and adapts only fields requiring coercion.
+    Record(Vec<(Symbol, JsCoercion)>),
+    /// Structural array coercion: maps elements through a non-identity element coercion.
+    Array(Box<JsCoercion>),
+    /// Structural tuple coercion: adapts tuple elements (at least one element is non-identity).
+    Tuple(Vec<JsCoercion>),
+    /// Structural variant (`Option` / tagged union) coercion: adapts payloads for tags requiring
+    /// coercion and passes other tags through untouched.
+    Variant(Vec<(Symbol, JsCoercion)>),
 }
 
 impl JsCoercion {
@@ -180,6 +189,55 @@ impl CoercionPlanner<'_> {
                     JsCoercion::Identity
                 }
             }
+            TyKind::Record(row) => {
+                let mut fields = Vec::new();
+                for (&name, &fty) in &row.fields {
+                    let c = self.plan_to_js(fty, tys, depth + 1);
+                    if !c.is_identity() {
+                        fields.push((name, c));
+                    }
+                }
+                if fields.is_empty() {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Record(fields)
+                }
+            }
+            TyKind::Array(elem) => {
+                let c = self.plan_to_js(elem, tys, depth + 1);
+                if c.is_identity() {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Array(Box::new(c))
+                }
+            }
+            TyKind::Tuple(elems) => {
+                let cs: Vec<JsCoercion> = elems
+                    .iter()
+                    .map(|&ety| self.plan_to_js(ety, tys, depth + 1))
+                    .collect();
+                if cs.iter().all(JsCoercion::is_identity) {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Tuple(cs)
+                }
+            }
+            TyKind::Variant(row) => {
+                let mut cases = Vec::new();
+                for (&tag, &payload) in &row.cases {
+                    if let Some(pty) = payload {
+                        let c = self.plan_to_js(pty, tys, depth + 1);
+                        if !c.is_identity() {
+                            cases.push((tag, c));
+                        }
+                    }
+                }
+                if cases.is_empty() {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Variant(cases)
+                }
+            }
             _ => JsCoercion::Identity,
         }
     }
@@ -211,6 +269,55 @@ impl CoercionPlanner<'_> {
                     JsCoercion::FnFromJs(Box::new(boundary))
                 } else {
                     JsCoercion::Identity
+                }
+            }
+            TyKind::Record(row) => {
+                let mut fields = Vec::new();
+                for (&name, &fty) in &row.fields {
+                    let c = self.plan_from_js(fty, tys, depth + 1);
+                    if !c.is_identity() {
+                        fields.push((name, c));
+                    }
+                }
+                if fields.is_empty() {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Record(fields)
+                }
+            }
+            TyKind::Array(elem) => {
+                let c = self.plan_from_js(elem, tys, depth + 1);
+                if c.is_identity() {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Array(Box::new(c))
+                }
+            }
+            TyKind::Tuple(elems) => {
+                let cs: Vec<JsCoercion> = elems
+                    .iter()
+                    .map(|&ety| self.plan_from_js(ety, tys, depth + 1))
+                    .collect();
+                if cs.iter().all(JsCoercion::is_identity) {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Tuple(cs)
+                }
+            }
+            TyKind::Variant(row) => {
+                let mut cases = Vec::new();
+                for (&tag, &payload) in &row.cases {
+                    if let Some(pty) = payload {
+                        let c = self.plan_from_js(pty, tys, depth + 1);
+                        if !c.is_identity() {
+                            cases.push((tag, c));
+                        }
+                    }
+                }
+                if cases.is_empty() {
+                    JsCoercion::Identity
+                } else {
+                    JsCoercion::Variant(cases)
                 }
             }
             _ => JsCoercion::Identity,
@@ -433,5 +540,104 @@ mod tests {
             plan_extern_fn(&make_pure_ef, &mut tys, &interner).ret_coercion,
             JsCoercion::Identity
         );
+    }
+
+    #[test]
+    fn plan_extern_fn_recurses_through_containers_and_collapses_pure_containers_to_identity() {
+        let mut interner = Interner::new();
+        let mut tys = TyInterner::new();
+
+        let id_sym = interner.intern("id");
+        let query_sym = interner.intern("query");
+        let some_sym = interner.intern("Some");
+        let none_sym = interner.intern("None");
+        let js_err = interner.intern("JsError");
+        let fn_name = interner.intern("containerApi");
+        let file_scope = ScopeOwner::File(FileId::new(0));
+
+        let mut js_err_cases = fx_index_map();
+        js_err_cases.insert(js_err, Some(tys.string));
+        let js_err_variant = tys.alloc(TyKind::Variant(VariantRow::closed(js_err_cases.clone())));
+        let task_ty = tys.alloc(TyKind::Task {
+            ok: tys.int,
+            err: js_err_variant,
+        });
+        let async_query_ty = tys.alloc(TyKind::Fn {
+            is_async: true,
+            params: vec![tys.string],
+            ret: tys.string,
+            effects: EffectRow::new(
+                None,
+                Some(VariantRow::closed(js_err_cases)),
+                EffectTail::Closed,
+            ),
+        });
+
+        // `{ id: Int, query: async (String) -> String ! { Throw<[#JsError(String)]> } }`
+        let mut rec_fields = fx_index_map();
+        rec_fields.insert(id_sym, tys.int);
+        rec_fields.insert(query_sym, async_query_ty);
+        let client_rec_ty = tys.alloc(TyKind::Record(yuzu_ty::RecordRow::closed(rec_fields)));
+
+        // `Array<Task<Int, [#JsError(String)]>>` (param: Yuzu -> JS)
+        let task_arr_ty = tys.alloc(TyKind::Array(task_ty));
+
+        // `(Int, Option<Task<Int, [#JsError(String)]>>)` (param: Yuzu -> JS)
+        let mut opt_task_cases = fx_index_map();
+        opt_task_cases.insert(some_sym, Some(task_ty));
+        opt_task_cases.insert(none_sym, None);
+        let opt_task_ty = tys.alloc(TyKind::Variant(VariantRow::closed(opt_task_cases)));
+        let tup_ty = tys.alloc(TyKind::Tuple(vec![tys.int, opt_task_ty]));
+
+        // Pure containers with no async/Task/WithCtx inside must collapse to `Identity`.
+        let mut pure_rec_fields = fx_index_map();
+        pure_rec_fields.insert(id_sym, tys.int);
+        let pure_rec_ty = tys.alloc(TyKind::Record(yuzu_ty::RecordRow::closed(pure_rec_fields)));
+        let pure_arr_ty = tys.alloc(TyKind::Array(pure_rec_ty));
+        let mut pure_opt_cases = fx_index_map();
+        pure_opt_cases.insert(some_sym, Some(pure_arr_ty));
+        pure_opt_cases.insert(none_sym, None);
+        let pure_opt_ty = tys.alloc(TyKind::Variant(VariantRow::closed(pure_opt_cases)));
+        let pure_tup_ty = tys.alloc(TyKind::Tuple(vec![tys.int, pure_opt_ty]));
+
+        let ef = TirExternFn {
+            def_id: DefId(20),
+            name: fn_name,
+            visibility: Visibility::Public,
+            is_async: false,
+            abi: EffectAbi::Pure,
+            params: vec![task_arr_ty, tup_ty, pure_tup_ty],
+            ret_ty: client_rec_ty,
+            effects: EffectRow::pure(),
+            transparent_scopes: vec![file_scope],
+        };
+        let plan = plan_extern_fn(&ef, &mut tys, &interner);
+
+        assert_eq!(
+            plan.param_coercions[0],
+            JsCoercion::Array(Box::new(JsCoercion::TaskToJsPromise {
+                ok: Box::new(JsCoercion::Identity),
+            }))
+        );
+        assert_eq!(
+            plan.param_coercions[1],
+            JsCoercion::Tuple(vec![
+                JsCoercion::Identity,
+                JsCoercion::Variant(vec![(
+                    some_sym,
+                    JsCoercion::TaskToJsPromise {
+                        ok: Box::new(JsCoercion::Identity),
+                    },
+                )]),
+            ])
+        );
+        assert_eq!(plan.param_coercions[2], JsCoercion::Identity);
+        assert!(matches!(
+            plan.ret_coercion,
+            JsCoercion::Record(ref fields)
+                if fields.len() == 1
+                    && fields[0].0 == query_sym
+                    && matches!(fields[0].1, JsCoercion::FnFromJs(_))
+        ));
     }
 }
