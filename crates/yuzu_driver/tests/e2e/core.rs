@@ -478,7 +478,8 @@ fn e2e_pragmatic_main_throw_task_discard_and_int_div() -> Result<(), Box<dyn std
     // 1. Gleam-style `Int / Int` (truncating toward zero, division by 0 yields 0) in CTFE & runtime.
     // 2. Plain identifier usability for `detach`.
     // 3. Unawaited `Task<T, E>` compiles and runs without unhandled rejection crashes.
-    // 4. `pub (async) fn main` allows unhandled `Throw` (while helper fns still require E0402).
+    // 4. `pub async fn main` declares its `Throw` effect explicitly (unhandled `Throw` is only
+    //    permitted in file-root top-level statements).
     // 5. `Option<Option<Int>>`, `Option<Json::Value>`, and `Option<Float>` with NaN JSON round-trips.
     let src = r#"
 from "std:json" use Json;
@@ -522,12 +523,12 @@ pub async fn main() -> {
   optFloatNanIsNone: Bool,
   mainUnhandledDecode: Int,
 } ! { Throw<[#InvalidJson | #TypeMismatch(String)]> } {
-  // Unawaited tasks (including throwing background tasks) do not trigger E0430 or crash Node.js
+  // Unawaited tasks (including throwing background tasks) compile and do not crash Node.js
   bgWork(1);
   let _ = bgWork(-1);
   let _unawaited = bgWork(2);
 
-  // `detach` is now an ordinary identifier
+  // `detach` is an ordinary identifier
   let detach = 123;
 
   // `Option<Option<Int>>` and `Option<Json::Value>` JSON encode/decode work without null-collision error

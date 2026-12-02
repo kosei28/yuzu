@@ -7,20 +7,27 @@
 
 ## 1. 透過エフェクト行（`Ask` と `Throw`）の型検査
 
-Yuzu の関数本体を型検査する際、現在のスコープは **Ambient Effect State** を持ちます：
+Yuzu の関数・クロージャ・`provide`・`try`・トップレベル文のスコープを型検査する際、現在のスコープは **Ambient Effect State** を持ちます：
 
 ```rust
-pub struct AmbientEffects {
-    /// 現在のスコープ内で蓄積されている Ask 要求フィールド行
-    /// （初期状態は `{ ..?ask_tail }`）
-    pub ask_row: RecordRow,
-    /// 現在のスコープ内で蓄積されている Throw 送出バリアント行
-    /// （初期状態は `[ ..?throw_tail ]`）
-    pub throw_row: VariantRow,
-    /// エフェクト行変数 `..E` 経由で伝播される抽象エフェクト（高階関数内）
-    pub poly_tail: EffectTail,
-    /// `await` が許可されるコンテキストか（async fn / async closure 内）
-    pub is_async_ctx: bool,
+pub(super) struct AmbientEffects {
+    /// 現在のスコープ内で蓄積されている Ask 要求フィールドと既知の Ask フィールド型
+    ask_fields: FxIndexMap<Symbol, (TyId, Span)>,
+    known_ask_fields: FxIndexMap<Symbol, TyId>,
+    ask_open_tails: Vec<(RowTail, Span)>,
+    ask_capture_vars: Vec<AskCapture>,
+    performed_ask_span: Option<Span>,
+    /// 現在のスコープ内で蓄積されている Throw 送出バリアントタグ・開行・汎用エラー型パラメータ
+    throw_cases: FxIndexMap<Symbol, (Option<TyId>, Span)>,
+    throw_open_tails: Vec<(RowTail, Span)>,
+    throw_capture_vars: Vec<(RowVarId, Span)>,
+    throw_ty_params: Vec<(TypeParamId, Span)>,
+    /// エフェクト行変数 `..E` / `..?e` 経由で伝播される抽象エフェクト
+    poly_tails: Vec<(EffectTail, Span)>,
+    /// `await` が許可されるコンテキストか（async fn / async クロージャ / ファイル直下トップレベル文）
+    is_async_ctx: bool,
+    /// 実行時に `$ctx` が束縛されているか
+    has_runtime_ctx: bool,
 }
 ```
 
@@ -49,11 +56,12 @@ pub struct AmbientEffects {
    - `body` が送出し得るバリアント行を `V_body` とする。
    - `catch` の各 `arm` パターンを解析し、**ガードなしで確実に捕捉されるタグ集合 `V_caught`** と、**捕捉されず残るタグ集合 `V_rem = V_body \ V_caught`** を計算する（Row Narrowing、後述 §2）。
    - `V_rem` が空でなければ、`V_rem` を外側の `outer_ambient.throw_row` へ伝播する（**エラーの部分捕捉**）。
-   - すべて捕捉された場合（`V_rem` が空 / `Never`）、`Throw` エフェクトはこの `try ... catch` 境界で完全に消去される！
+   - すべて捕捉された場合（`V_rem` が空 / `Never`）、`Throw` エフェクトはこの `try ... catch` 境界で完全に消去される。
    - `body` の結果型と各 `catch` 腕の結果型を単一化する。
-6. **関数境界での照合（Signature Check）**:
-   - 関数本体検査終了後、蓄積された `ambient.ask_row` のすべての要求フィールドが宣言シグネチャの `Ask<R_decl>` に含まれ型が一致することを検証する（欠落があれば「未宣言の `Ask` コンテキストフィールド `db` が必要です」エラー `E0401`）。
-   - 同様に、蓄積された `ambient.throw_row` のすべての送出タグが宣言シグネチャの `Throw<V_decl>` に含まれペイロード型が一致することを検証する（欠落があれば「未宣言のエラー `#DbDown` が送出される可能性があります」エラー `E0402`）。
+6. **関数・クロージャ境界での照合（Signature Check）**:
+   - 関数本体検査終了後、蓄積された `ambient.ask_fields` / `ask_open_tails` の要求が宣言シグネチャの `Ask<R_decl>` に含まれ型が一致することを検証する（欠落があれば「未宣言の `Ask` コンテキストフィールド `db` が必要です」エラー `E0401`）。
+   - 同様に、蓄積された `ambient.throw_cases` / `throw_open_tails` の送出タグが宣言シグネチャの `Throw<V_decl>` に含まれペイロード型が一致することを検証する（欠落があれば「未宣言のエラー `#DbDown` が送出される可能性があります」エラー `E0402`）。
+   - クロージャに明示的エフェクト節 `! { ... }` が指定された場合（空の `! {}` による純粋性強制を含む）、通常の関数と同様に本体エフェクトを宣言節と照合する。
 
 ---
 
@@ -82,13 +90,13 @@ pub struct AmbientEffects {
    - **Row Narrowing の計算**:
      - アームを上から順に走査する。
      - **ガードなし**のトップレベルタグパターン `#Idle` や `#Ready(_)`（内部パターンが反駁不能な場合）にマッチしたタグを `handled_tags` へ記録する。
-     - 変数束縛アーム `other => ...` に到達したとき、`other` の型を元の型から `handled_tags` を差し引いた **`[..Rest]`**（残余タグのみを含む行）に絞り込む！
+     - 変数束縛アーム `other => ...` に到達したとき、`other` の型を元の型から `handled_tags` を差し引いた **`[..Rest]`**（残余タグのみを含む行）に絞り込む。
      - ガード付きアーム（`#Ready(x) if x > 0 => ...`）は実行時に失敗し得るため、`handled_tags` には加えない（健全性の維持）。
 3. **冗長（到達不能）アームの検出**:
    - あるアーム `p_i` が先行アーム群 `P_{0..i-1}` に対して `useful(P, p_i) == false` の場合、到達不能アーム警告（`W0410`）を発行する。
 4. **`try ... catch` への適用**:
    - `match` では未カバーケースはエラー `E0410` だが、`try ... catch` では未カバーのバリアントタグがそのまま `V_rem` として外側スコープの `Throw` へ再送出（伝播）される。
-   - ただし、存在しないタグ（`V_body` に含まれないタグ）を `catch` しようとした場合はエラー（または厳格検査として `E0411`）とする。
+   - 存在しないタグ（`V_body` に含まれないタグ）を `catch` しようとした場合は型検査で `E0411` を発行し、`Throw` しない本体（`Never`）に対するワイルドカード／非バリアント `catch` 腕は解析フェーズで `W0410` 警告を発行する。
 
 ---
 

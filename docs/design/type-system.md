@@ -27,6 +27,7 @@ pub enum TyKind {
     Float,
     BigInt,
     String,
+    Unknown,
     Tuple(Vec<TyId>),               // 要素数 >= 2
     Array(TyId),
     Dict(TyId, TyId),
@@ -45,19 +46,19 @@ pub enum TyKind {
     },
 
     // 名目的・抽象型
-    /// 不透明型: 定義モジュール内部のみ `expand_opaque` で基底型へ透過展開される
+    /// 不透明型: 定義モジュール内部のみ `HeadExpander` で基底型へ透過展開される
     Opaque {
-        def_id: OpaqueTypeId,
+        def_id: DefId,
         args: Vec<GenericArg>,
     },
     /// 外部 FFI 型（完全な名目型）
     Extern {
-        def_id: ExternTypeId,
+        def_id: DefId,
         args: Vec<GenericArg>,
     },
     /// 遅延展開される型エイリアス（Json::Value 等の再帰型をサポート）
     Alias {
-        def_id: TypeAliasId,
+        def_id: DefId,
         args: Vec<GenericArg>,
     },
 
@@ -98,6 +99,7 @@ pub struct EffectRow {
     pub ask: Option<RecordRow>,     // None = Ask なし
     pub throw: Option<VariantRow>,  // None = Throw なし（Never 相当）
     pub tail: EffectTail,
+    pub pinned_with_ctx: bool,      // 呼び出し規約を WithCtx に固定するフラグ
 }
 
 pub enum EffectTail {
@@ -122,13 +124,13 @@ JavaScript のプレーンオブジェクトは重複キーを保持できず必
 
 `UnifyTable` はサブモジュール（`vars`, `row`, `effect`, `coinductive`）に分割して管理します：
 
-- **`vars::VarStore`**: 推論変数の状態をカプセル化し、スナップショット／ロールバック（`VarSnapshot`）とリンク鎖を辿るフラグ検査・伝播を提供する。
+- **`vars::VarStore`**: 推論変数の状態をカプセル化し、クロス種別（Record / Variant）リンク禁止不変条件・スナップショット／ロールバック（`VarSnapshot`）・リンク鎖を辿るフラグ検査・伝播を提供する。
   - `TyVarState`: `Unbound` / `Linked(TyId)`
   - `RowVarState`: `Unbound { kind: RowKind, lacks: FxIndexSet<Symbol> }` / `LinkedRecord(RecordRow)` / `LinkedVariant(VariantRow)`
   - `EffVarState`: `Unbound { pinned_with_ctx, no_throw }` / `Linked { row, pinned_with_ctx, no_throw }`
-- **`row::RowSpec`**: レコード行・バリアント行・`Ask`・`Throw` で共通する Rémy 行単一化・Lacks 制約検証・エフェクト部分行照合・行マージを単一のジェネリック実装へ統一する。
-- **`effect`**: エフェクト行の正規化・検証・`merge_effect_rows`・`unify_effect_rows` および 2 層 Effect ABI（`Pure` / `WithCtx`）判定を担う。
-- **`coinductive`**: 余帰納仮定集合 `active_pairs: FxIndexSet<(CanonTy, CanonTy)>` および `container_depth` / `fn_depth` / `unfold_depth` をスコープ付きガードで管理する。
+- **`row::RowSpec`**: レコード行・バリアント行・`Ask`・`Throw` で共通する Rémy 行単一化・Lacks 制約検証・エフェクト部分行照合・行マージを単一のジェネリック実装へ統一する。行パラメータは宣言の出現位置から単調不動点で `Record` / `Variant` / `Effect` 種別へ分離し、`GenericArg` は `Type`, `RecordRow`, `VariantRow`, `EffectRow`, `VariantAndEffect` を保持する。
+- **`effect`**: エフェクト行の正規化・検証・`merge_effect_rows`・`unify_effect_rows`・呼び出し引数間の上限エフェクト結合フレーム（`CallEffectJoinFrame`）、および 2 層 Effect ABI（`Pure` / `WithCtx`）判定を担う。
+- **`coinductive`**: 余帰納仮定集合 `active_pairs: FxIndexSet<ActivePairKey>`（`ActivePairKey = (CanonTy, CanonTy, bool, u8)`：`in_container` と `fn_depth.min(2)` を含めて厳格 ABI 検査をバイパスしない）および `container_depth` / `fn_depth` / `unfold_depth` をスコープ付きガードで管理する。
 
 ### 3.2 レコード行の単一化（`unify_record_rows(r1, r2)`）
 
@@ -144,7 +146,7 @@ JavaScript のプレーンオブジェクトは重複キーを保持できず必
    - **一方が `Infer(v)`、他方が `Closed`（または `Param(p)`）**:
      - `v` の `lacks` 制約と相手側の余剰フィールドが衝突しないか検査（重複ラベル防止）。
      - 相手側に `only` が残っているのに `Closed` であれば不足フィールドエラー。
-     - OK なら `v` を `{ only_other, ..tail_other }` に束縛（Occurs Check + レベル伝播を実施）。
+     - OK なら `v` を `{ only_other, ..tail_other }` に束縛（Occurs Check と Lacks 制約検証を実施）。
    - **両方 `Infer(v1)`, `Infer(v2)`**:
      - 同一変数 `v1 == v2` の場合：`only1` と `only2` が両方空でなければ無限行エラー（Occurs Check）。
      - 異なる変数の場合：
@@ -176,17 +178,10 @@ JavaScript のプレーンオブジェクトは重複キーを保持できず必
 
 ## 4. 不透明型（`opaque type`）の透過性規則
 
-不透明型はゼロコスト抽象の要であり、型チェッカ内の単一箇所 `OpaqueScope` で一貫して制御します。
-
-```rust
-pub struct OpaqueContext {
-    /// 現在型検査中のモジュールおよびその祖先モジュール集合
-    pub transparent_modules: FxIndexSet<ModuleId>,
-}
-```
+不透明型はゼロコスト抽象の要であり、型チェッカ内の透過スコープ集合 `FxIndexSet<ScopeOwner>`（`BodyCtx::transparent_scopes` / `UnifyCtx::transparent_scopes` / `HeadExpander::transparent`）で一貫して制御します。
 
 - `unify(Ty::Opaque { def_id, args }, other)` の動作：
-  1. `def_id` の定義元 `owner_mod` が `transparent_modules` に含まれる場合：
+  1. `def_id` の定義元 `owner` が `transparent_scopes` に含まれる場合：
      - `Opaque` を基底型 `underlying[args]` へ透過展開して単一化する。
   2. 含まれない場合（モジュール外）：
      - 相手も同一 `def_id` の `Ty::Opaque` である場合のみ、型引数同士を単一化する。
@@ -205,12 +200,12 @@ pub type Value = [ #Null | #Bool(Bool) | #Num(Float) | #Str(String) | #Arr(Array
 ```
 
 ### 5.1 収縮性検査（Guarded Recursion Check）
-型宣言の解決後、各 `type` / `opaque type` の依存グラフを検査します：
-- **合法（Guarded）**: 自己または相互再帰の経路上に、1 回以上の**構成子ガード**（`Variant`, `Record`, `Tuple`, `Array`, `Dict`, `Task`, `Fn`）を経由している（`opaque type` 単体は構成子ガードとみなさない）。
+型宣言の解決後、各 `type` / `opaque type` の型パラメータ別非ガード性（`type_unguarded_params`）を単調不動点で解いたうえで依存グラフを検査します：
+- **合法（Guarded）**: 自己または相互再帰の経路上に、1 回以上の**構成子ガード**（`Variant`, `Record`, `Tuple`, `Array`, `Dict`, `Task`, `Fn`）を経由している（構成子で包むジェネリックラッパ `type Box<T> = { value: T };` 経由の `type Node = Box<Node>;` は合法、素通しの `opaque type` や `type Id<T> = T;` 単体は構成子ガードとみなさない）。
 - **違法（Unguarded Cycle）**: `type A = A;` や `type A = B; type B = A;`、`opaque type O<T> = T; type Bad<X> = O<Bad<X>>;` のようにガードなしで循環している → コンパイルエラー `E0330`。
 
 ### 5.2 単一化時の余帰納的仮定（Coinductive Unification）
-`TyKind::Alias` は HIR→TIR 変換時に一括展開せず、単一化時に必要になった時点でのみ 1 段展開します。その際、`active_pairs: FxIndexSet<(CanonTy, CanonTy)>` に現在単一化中の有向ペア（`actual <: expected`）を記録し、同一ペアに再到達したら即座に成功とみなす（Equi-recursive coinductive unification）ことで、無限ループを防ぎつつ `Value` 同士・ジェネリック再帰エイリアス・展開後バリアント型の単一化を高速かつ完全に終了させます。
+`TyKind::Alias` は HIR→TIR 変換時に一括展開せず、単一化時に必要になった時点でのみ 1 段展開します。その際、`active_pairs: FxIndexSet<ActivePairKey>` に現在単一化中の有向ペアとコンテキスト深度を記録し、同一キーに再到達したら即座に成功とみなす（Equi-recursive coinductive unification）ことで、無限ループを防ぎつつ `Value` 同士・ジェネリック再帰エイリアス・展開後バリアント型の単一化を高速かつ完全に終了させます。
 
 ---
 
@@ -239,16 +234,14 @@ Yuzu はユーザー定義型クラスを持たない一方、標準演算子（
 関数シグネチャが明示されているため、双方向型推論が非常に綺麗に機能します。
 
 - **Check モード（期待型 `expected: TyId` を上から流す）**:
-  - クロージャ `(x) => x * 2` の引数型推論（`mapArray` の第 2 引数の期待型 `(Int) -> ?U ! { ..?E }` から `x: Int` を即確定！）
+  - クロージャ `(x) => x * 2` の引数型推論（`mapArray` の第 2 引数の期待型 `(Int) -> ?U ! { ..?E }` から `x: Int` を即確定）
   - 空配列 `[]` の要素型確定
   - `if` / `match` / `try` の各分岐結果型の一致検査（不一致時に「どの分岐が期待型と異なるか」を正確に指せる）
   - 関数本体の戻り値型・エフェクト行の照合
 - **Synth モード（下から型を合成する）**:
   - 変数参照、リテラル、関数呼び出し、フィールドアクセス `expr.field`（`expr` を `{ field: ?T, ..?R }` と単一化）
-
-### Let 多相（ローカルジェネリクス）と Value Restriction
-- ローカルの `let f = (x) => x;` は一般化レベル（`level + 1`）により一般化可能とする。
-- ただし、エフェクト（`Ask` / `Throw`）や `let mut` を伴う式では **Value Restriction** を適用し（純粋な値・クロージャのみ一般化）、健全性を厳守する。
+- **単相 `let` 束縛と多相関数宣言**:
+  - ローカルの `let` 束縛は単相型 `TyId` として推論し、ジェネリック多相はモジュール／トップレベルの `fn<...>` 宣言（`FnScheme`）で明示的に提供する。
 
 ---
 
@@ -256,8 +249,8 @@ Yuzu はユーザー定義型クラスを持たない一方、標準演算子（
 
 `yuzu_ty` が出力する `TirModule` は以下を不変条件として保証します：
 
-1. すべての `TirExpr` に確定した `ty: TyId` と `effects: EffectRow` が付与されている（未解決の `Ty::Infer` が 0 個）。
+1. すべての `TirExpr` に確定した `ty: TyId` が付与されている（未解決の `Ty::Infer` が 0 個）。
 2. すべての `comptime fn` 呼び出しが定数リテラルへ置換され、すべての `comptime T: type` 呼び出しが特殊化済み関数 `TirFn` へ解決済みである。
-3. すべての演算子が具体的な `ResolvedOp` に解決済みである。
+3. すべての演算子が具体的な `ResolvedUnaryOp` / `ResolvedBinOp` に解決済みである。
 4. 関数値の受け渡し箇所に、必要なエフェクト ABI アダプタ（Pure → Effect-Polymorphic）が明示ノード `TirExprKind::EffectAdapt` として挿入済みである。
-5. `TirExternFn` は正規化済みの意味的シグネチャ（`params`, `ret_ty`, `effects`, `transparent_scopes`）のみを保持し、JS FFI ラッパー計画（コールバック適合・`#JsError` ラッピング・`Task` ボクシング）は `yuzu_js::extern_abi` が算出する。
+5. `TirExternFn` は正規化済みの意味的シグネチャ（`params`, `ret_ty`, `effects`, `transparent_scopes`）のみを保持し、JS FFI ラッパー計画（対称的 `JsCoercion` / `ExternFnBoundary`）は `yuzu_js::extern_abi` が算出する。

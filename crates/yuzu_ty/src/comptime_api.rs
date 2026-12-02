@@ -190,7 +190,7 @@ pub(crate) struct SpecializedFnInfo {
     pub(crate) ret: TyId,
     pub(crate) effects: EffectRow,
     pub(crate) abi: EffectAbi,
-    /// `true` while the body is still being specialized (Tie-the-knot cycle guard).
+    /// `true` until specialization and enclosing SCC effect/ABI finalization complete (Tie-the-knot and barrier guard).
     pub(crate) in_progress: bool,
     /// `true` if the template declared an explicit `! { ... }` effect clause (stub effects are exact).
     pub(crate) has_explicit_effects: bool,

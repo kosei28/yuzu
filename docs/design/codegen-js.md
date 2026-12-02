@@ -9,7 +9,7 @@
 - `hygiene.rs`: JS 予約語・制限識別子・非書き込みグローバルのエスケープとローカル変数シャドーイング衛生化
 - `naming.rs`: `$yuzu_async_<id>` / `$yuzu_priv_<id>` / デュアルエクスポート判定 / モジュール識別子割当の単一情報源（`ModuleNames`）
 - `imports.rs`: `yuzu_std::StdRuntimeFile::deps()` を用いた `_std/*.mjs` 推移依存閉包計算と ESM インポート管理（`ImportTable`）
-- `extern_abi.rs`: `TirExternFn` シグネチャからのコールバック適合・`#JsError`・`Task` 計画（`plan_extern_fn`, `extern_returns_task`）
+- `extern_abi.rs`: 対称的・型駆動の FFI 境界計画（`JsCoercion`, `ExternFnBoundary`, `ExternThrowPassThrough`, `plan_extern_fn`, `fn_returns_task`, `extern_returns_task`）
 - `link.rs`: マルチファイル ESM リンク計画（`plan_project_links` — `TirProject` 非破壊での公開エクスポート表・クロスファイル特殊化用 `$yuzu_priv_<id>` 導出・相対 POSIX パス生成）
 - `runtime_assets.rs`: `std/runtime/*.mjs` の埋め込みアセット（`runtime_source`）
 - `lower/{mod,item,async_abi,extern_abi,expr,stmt,pattern}.rs`: モジュール状態（`ModuleLowerer`）と関数/定数/クロージャ単位状態（`FnLowerer`）を分離した Destination-Driven ローワリング
@@ -38,12 +38,12 @@
 | タプル `(a, b)` | `[a, b]` | 固定長配列 |
 | 配列 `[1, 2, 3]` | `[1, 2, 3]` | イミュータブル規約のため `++` は `[...a, ...b]`（破壊的 `push` は行わない） |
 | レコード `{ a: 1, b: "x" }` | `{ a: 1, b: "x" }` | スプレッド `{ ...rec, k: v }` はそのまま `{ ...rec, k: v }` |
-| `Dict<K, V>` | `new Map(...)`（または `std:core` ラッパ） | 任意キー対応・プロトタイプ汚染回避（`__proto__` キー安全！） |
+| `Dict<K, V>` | `new Map(...)` | プリミティブキー限定・プロトタイプ汚染回避（`__proto__` キー安全）。`$yuzuEq` は IEEE 754 に従い `NaN` キーを不一致（`false`）とする |
 | 引数なしバリアント `#Idle` | `{ type: "Idle" }` | `value` プロパティを持たない |
 | 引数付きバリアント `#Loaded(u)` | `{ type: "Loaded", value: u }` | 内部レコードに `type`/`value` があっても衝突しない |
 | 不透明型 `Email::T` | 基底型の値そのまま（`"a@b.com"`） | ラッパ完全消去 |
 | 構造的等値 `a == b` | ・プリミティブ：`a === b`<br>・複合型：`$yuzuEq(a, b)` | 型情報に基づきプリミティブ時はランタイム呼出ゼロ |
-| 連結 `a ++ b` | ・`String`：`a + b`<br>・`Array<T>`：`[...a, ...b]` | TIR で解決済みの `ResolvedOp` に従い分岐 |
+| 連結 `a ++ b` | ・`String`：`a + b`<br>・`Array<T>`：`[...a, ...b]` | TIR で解決済みの `ResolvedBinOp` に従い分岐 |
 
 > **`Dict` にプレーンオブジェクトではなく `Map`（または `Object.create(null)`）を使う理由**:  
 > `std:json` の `#Obj(Dict<String, Value>)` で外部入力 JSON に `"__proto__"` や `"constructor"` キーが含まれていた場合、プレーン JS オブジェクト `{}` を使うとプロトタイプ汚染や予期せぬメソッド衝突が起きます。`Map` ベース（不変操作 API）にすることでセキュリティと健全性を両立します。
@@ -52,21 +52,21 @@
 
 ## 3. エフェクト呼び出し規約（Effect ABI）と変換規則
 
-各関数の JS シグネチャ（呼び出し規約）を明確に 3 分類します。
+各関数の JS 呼び出し規約（`EffectAbi`）は **`Pure`** と **`WithCtx`** の 2 層に分類し、以下のように出力します（なお内部 `async fn` は §4.1 の通り同期 `function` として `$yuzuTask(...)` を返します）。
 
-> **設計根拠（3 区分 ABI と極小 `_std/` ランタイム）**: 全関数に `$ctx` を渡す統一 ABI は純粋関数の JS 可読性と相互運用性を損ない、逆に全高階関数をモジュール横断で完全モノモーフィゼーションすると 1 ファイル 1 モジュールの分割コンパイル原則に反します。3 区分 ABI＋最小アダプタ（`EffectAdapt`）と、オンデマンド出力の極小 `_std/` ランタイムにより、自然な JS 出力・分割コンパイル・`Task` 非同化安全性を両立します。
+> **設計根拠（2 層 Effect ABI と極小 `_std/` ランタイム）**: 全関数に `$ctx` を渡す統一 ABI は純粋関数の JS 可読性と相互運用性を損ない、逆に全高階関数をモジュール横断で完全モノモーフィゼーションすると 1 ファイル 1 モジュールの分割コンパイル原則に反します。2 層 ABI（`Pure` / `WithCtx`）＋最小アダプタ（`EffectAdapt`）と、オンデマンド出力の極小 `_std/` ランタイムにより、自然な JS 出力・分割コンパイル・`Task` 非同化安全性を両立します。
 
-| 関数のエフェクト種別 | JS シグネチャ | 例 |
-| :--- | :--- | :--- |
-| **Pure / `Throw` のみ（`Ask` なし・`..E` なし）** | `function f(a, b)` / `async function f(a, b)` | `function add(a, b)` |
-| **`Ask<R>` を持つ関数** | `function f($ctx, a, b)` / `async function f($ctx, a, b)` | `async function fetchUser($ctx, id)` |
-| **エフェクト多相関数（`..E` を持つ高階関数等）** | `function mapArray($ctx, xs, f)` | `$ctx` を透過伝播（純粋呼び出し時は `undefined`） |
+| 関数のエフェクト種別 | ABI | 内部 JS シグネチャ | 例 |
+| :--- | :--- | :--- | :--- |
+| **Pure / `Throw` のみ（`Ask` なし・`..E` なし）** | `Pure` | `function f(a, b)` | `function add(a, b)` |
+| **`Ask<R>` を持つ関数** | `WithCtx` | `function f($ctx, a, b)` | `function fetchUser($ctx, id)` |
+| **エフェクト多相関数（`..E` を持つ高階関数等）** | `WithCtx` | `function mapArray($ctx, xs, f)` | `$ctx` を透過伝播（純粋呼び出し時は `{}`） |
 
-### 3.1 関数値の ABI 適合（`TirExpr::EffectAdapt`）
+### 3.1 関数値の ABI 適合（`TirExprKind::EffectAdapt`）
 エフェクト多相な高階関数 `mapArray($ctx, xs, f)` は内部でコールバックを `f($ctx, item)` として呼び出します。
 
-- **インラインクロージャ** `(x) => x * 2` が直接渡された場合：パラメータに未使用 `$ctx` を足した `(_$ctx, x) => x * 2` を直接出力（ラッパ追加なし）。
-- **既存の純粋関数値** `double`（ABI が `(x) => ...`）が渡された場合：`(_$ctx, x) => double(x)` という軽量アダプタを自動挿入。
+- **インラインクロージャ** `(x) => x * 2` が直接渡された場合：パラメータに `$ctx` を足した `($ctx, x) => x * 2` を直接出力（ラッパ追加なし）。
+- **既存の純粋関数値** `double`（ABI が `(x) => ...`）が渡された場合：`($ctx, $a0) => double($a0)` という軽量アダプタを自動挿入。
 - **既存の `Ask` 付き関数値**（ABI が `($ctx, x) => ...`）が渡された場合：アダプタ不要でそのまま渡す。
 
 ### 3.2 `perform Ask()` と `provide` の変換
@@ -80,12 +80,13 @@
 ### 3.3 `throw` / `try ... catch` の変換
 - `throw #BadReq(msg);`:
   ```js
-  throw { $yuzuThrow: true, type: "BadReq", value: msg };
+  throw $yuzuThrow({ type: "BadReq", value: msg });
   ```
 - `throw #NotFound;`:
   ```js
-  throw { $yuzuThrow: true, type: "NotFound" };
+  throw $yuzuThrow({ type: "NotFound" });
   ```
+  ※ `$yuzuThrow`（`std/runtime/runtime.mjs`）は `Object.defineProperty` で非列挙プロパティ `$yuzuThrow: true` を付与する。
 - `try { body } catch err { arms... }`:
   ```js
   let $res;
@@ -97,12 +98,12 @@
     if ($err.type === "NotFound") {
       $res = /* arm 1 */;
     } else {
-      // 未捕捉の残余タグがある場合はそのまま再送出（部分捕捉）
+      // 未一致の $yuzuThrow ペイロードは常に再送出する
       throw $err;
     }
   }
   ```
-  ※ すべてのタグが捕捉済みの場合でも、`$err.$yuzuThrow !== true` チェックにより、外部の不測のランタイム例外（`RangeError` 等）を Yuzu バリアントとして誤捕捉することを防ぐ。
+  ※ 静的に全タグを網羅している場合でも、`$err.$yuzuThrow !== true` チェックと未一致時の `throw $err;`（`on_fail_rethrow`）を常に出力し、外部の不測のランタイム例外や想定外の FFI `$yuzuThrow` 値が `undefined` として握り潰されることを防ぐ。
 
 ---
 
@@ -145,25 +146,29 @@ export function $yuzuUnbox(res) {
   - `extern` FFI 境界では型構造に応じた対称的な変換（`JsCoercion`）を適用します。`extern async fn` は `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡し、`Task<T, E>` の受渡しは `_std/runtime.mjs` の `$yuzuFromPromise(raw, onReject, onResolve)` / `$yuzuToPromise(x, mapOk)` 経由で変換します（ユーザーコード側で `const Promise = ...` とシャドーイングされてもグローバル `Promise` を安全に参照できます）。高階関数（`WithCtx` / `async` / `Task` 返却コールバック引数、および `extern fn` が返す JS 関数値）にも自動で `$ctx` 転送・Promise 変換・`#JsError` 捕捉アダプタを挿入します。
 
 ### 4.2 `extern` FFI 境界の変換
-仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換ラッパへ落とす：
+仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換・`$yuzuTask` ラッパへ落とす：
 
 ```js
-import { createPool as $ext_createPool, query as $ext_query } from "pg";
+import { createPool as $imp_0_createPool, query as $imp_1_query } from "pg";
 
-function createPool(connStr) {
+function createPool($a0) {
   try {
-    return $ext_createPool(connStr);
+    return $imp_0_createPool($a0);
   } catch ($e) {
-    throw { $yuzuThrow: true, type: "JsError", value: $e };
+    if ($e && $e.$yuzuThrow === true && $e.type === "JsError") throw $e;
+    throw $yuzuThrow({ type: "JsError", value: $e });
   }
 }
 
-async function query(pool, sql, params) {
-  try {
-    return await $ext_query(pool, sql, params);
-  } catch ($e) {
-    throw { $yuzuThrow: true, type: "JsError", value: $e };
-  }
+function query($a0, $a1, $a2) {
+  return $yuzuTask((async () => {
+    try {
+      return $yuzuBox(await $imp_1_query($a0, $a1, $a2));
+    } catch ($e) {
+      if ($e && $e.$yuzuThrow === true && $e.type === "JsError") throw $e;
+      throw $yuzuThrow({ type: "JsError", value: $e });
+    }
+  })());
 }
 ```
 - `npm:pg` プレフィックスは出力 JS で `"pg"` へ正規化する（Node.js / 各種 ESM ランタイム標準解決と完全一致）。
@@ -173,20 +178,18 @@ async function query(pool, sql, params) {
 ## 5. 式指向構文とパターン決定木の人間可読なローワリング
 
 ### 5.1 文コンテキスト認識ローワリング（Destination-Driven Lowering）
-Yuzu の `if`, `match`, `try`, ブロック `{ ... }` はすべて式ですが、安易にすべてを IIFE `(() => { ... })()` で包むと可読性が著しく落ち、さらに内部の `await` / `return` / `break` / `continue` が壊れます！
+Yuzu の `if`, `match`, `try`, ブロック `{ ... }` はすべて式ですが、安易にすべてを IIFE `(() => { ... })()` で包むと可読性が落ち、さらに内部の `await` / `return` / `break` / `continue` が壊れます。
 
-そこで **`EmitTarget`** を引き回す Destination-Driven Lowering を採用します：
+そこで **`EmitTarget`** を引き回す Destination-Driven Lowering（文位置）と `lower_expr_to_value`（値位置での一時変数巻き上げ）を組み合わせています：
 
 ```rust
-pub enum EmitTarget {
+pub(super) enum EmitTarget {
     /// 関数末尾位置: 各分岐の末尾を直接 `return <expr>;` にする
     Return,
     /// `let x = if ...`: 外側で `let x;` を宣言し各分岐で `x = <expr>;` にする
-    Assign(JsIdent),
+    Assign(String),
     /// 値が不要な文位置: そのまま文として出力
     Discard,
-    /// 純粋式位置（関数引数内など）: 必要に応じて直前に `let $tmp;` を巻き上げ（Hoisting）
-    Expr,
 }
 ```
 
@@ -210,17 +213,18 @@ pub enum EmitTarget {
 function Email__parse(s) { ... }
 function Email__toStr(e) { ... }
 
-export const Email = {
-  parse: Email__parse,
-  toStr: Email__toStr,
-};
+// 前方・循環 `pub use` による TDZ ReferenceError を防ぐため、空シェル宣言＋代入の 2 パスで構築
+export const Email = {};
+Email.parse = Email__parse;
+Email.toStr = Email__toStr;
 ```
+- `"__proto__"` プロパティの代入には `$yuzuDefine`（`Object.defineProperty`）を使用してプロトタイプ汚染を防ぐ。
 - 非公開 `mod internalId` は `export` せず、さらに `pub use internalId::{parseV2 as parseUserId};` は `export { internalId__parseV2 as parseUserId };` としてクリーンに再公開できる。
-- 別ファイルインポート `from "./email.yuzu" use Email;`（ファイル全体のモジュール束縛）は `import * as Email from "./email.mjs";`、個別要素 `from "./ids.yuzu" use { UserId, OrderId as Oid };` は `import { OrderId as Oid } from "./ids.mjs";`（型のみの要素 `UserId` は完全消去！）。
+- 別ファイルインポート `from "./email.yuzu" use Email;`（ファイル全体のモジュール束縛）は `import * as Email from "./email.mjs";`、個別要素 `from "./ids.yuzu" use { UserId, OrderId as Oid };` は `import { OrderId as Oid } from "./ids.mjs";`（型のみの要素 `UserId` は完全消去）。
 
 ### 6.2 識別子衛生化（`yuzu_js::hygiene`）
 Yuzu の予約語（31 語）に含まれないが **JavaScript では予約語・厳格モード禁止語**である識別子（例：`class`, `default`, `delete`, `do`, `enum`, `export`, `extends`, `finally`, `function`, `import`, `instanceof`, `new`, `null`, `package`, `private`, `protected`, `public`, `static`, `super`, `switch`, `this`, `typeof`, `var`, `void`, `with`, `yield`, `eval`, `arguments`）が Yuzu コードで使われた場合：
-- ローカル変数・非公開関数は自動的に `$class`, `$default` 等へ無衝突リネームする（オブジェクトプロパティ名・`export { $default as default }` は JS 文法上合法なので公開名・フィールド名は不変に保つ！）。
+- ローカル変数・非公開関数は自動的に `$class`, `$default` 等へ無衝突リネームする（オブジェクトプロパティ名・`export { $default as default }` は JS 文法上合法なので公開名・フィールド名は不変に保つ）。
 - ローカル変数の同一スコープ内シャドーイング（`let x = 1; let x = x + 1;`）も JS の `const x` 再宣言エラーを防ぐため、`const x = 1; const x$1 = x + 1;` へ決定的に連番リネームする。
 
 ---
@@ -229,4 +233,4 @@ Yuzu の予約語（31 語）に含まれないが **JavaScript では予約語�
 
 - **最小ランタイム出力**: ビルド先ディレクトリ `<outDir>/_std/` に、実際に使用された標準補助モジュール（`runtime.mjs`, `core.mjs`, `async.mjs`, `json_bridge.mjs`）と、`yuzu_std::StdRuntimeFile::deps()` で計算される推移依存モジュールのみを出力する（ゼロ npm 依存）。
 - **埋め込みアセット境界**: `std/runtime/*.mjs` は `yuzu_js::runtime_assets` に埋め込まれ、`yuzu_std` は純粋なメタデータクレートとして保つ。
-- **予約パス保護**: ユーザーソースファイルまたは相対 `extern` アセットの出力先が `_std/` 配下と衝突する場合は `E0003` エラーとして出力を中止する。
+- **出力パス境界保護**: ユーザーソースファイルの `_std/` 衝突、および相対 `extern` 指定子の `outDir` 脱出・`_std/` 衝突・コンパイル済み `.mjs` 衝突はすべて `E0003` エラーとして出力を中止する。

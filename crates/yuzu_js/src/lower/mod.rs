@@ -202,8 +202,8 @@ pub(super) struct LoopTarget {
     pub(super) used: bool,
 }
 
-/// Isolated per-function / per-const / per-closure lowering state so nested bodies never
-/// require manual save/restore of `active_ctx`, `loop_stack`, `in_while_cond`, or `in_async_fn`.
+/// Isolated per-function / per-const / per-closure / top-level lowering state so nested bodies
+/// never require manual save/restore of `active_ctx`, `loop_stack`, `in_while_cond`, or `in_async_fn`.
 pub(super) struct FnLowerer<'m, 'h, 'a> {
     pub(super) m: &'m mut ModuleLowerer<'a>,
     pub(super) hygiene: &'h mut HygieneScope,

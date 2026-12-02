@@ -185,8 +185,9 @@ pub struct ResolvedFile {
     pub reexports: Vec<Reexport>,
     pub expr_res: FxIndexMap<ExprId, Res>,
     pub type_res: FxIndexMap<TypeExprId, Res>,
-    /// Local variable in scope with the same name as a resolved module/std type in type position.
-    /// `yuzu_ty` prefers the local when it holds a compile-time `TypeVal` and falls back to `type_res`.
+    /// Local variable in scope with the same name as a resolved type (type parameter, module/std
+    /// type, or primitive) in type position. `yuzu_ty` prefers the local when it holds a
+    /// compile-time `TypeVal` and falls back to `type_res`.
     pub type_local_candidates: FxIndexMap<TypeExprId, LocalId>,
     /// Unified resolution map for every `..R` row variable occurrence across types, calls, and effects.
     pub row_uses: FxIndexMap<RowUseId, TypeParamId>,

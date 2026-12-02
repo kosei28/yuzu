@@ -47,8 +47,8 @@ pub(crate) fn compute_public_defs(
     public_defs
 }
 
-/// Enforce Private-in-Public (`E0208`): a publicly reachable `fn`, `const`, or `type` signature
-/// must not expose a non-publicly-reachable type definition.
+/// Enforce Private-in-Public (`E0208`): a publicly reachable `fn`, `extern fn`, `const`, or `type`
+/// signature must not expose a non-publicly-reachable type definition.
 pub(crate) fn check_private_in_public(
     hirs: &FxIndexMap<FileId, &ModuleHir>,
     order: &[FileId],

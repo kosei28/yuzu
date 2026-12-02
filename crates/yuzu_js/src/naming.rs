@@ -11,7 +11,8 @@ use crate::hygiene::sanitize_ident;
 /// Reserved output subdirectory holding emitted `_std/*.mjs` runtime helpers.
 pub const STD_OUT_DIR_NAME: &str = "_std";
 
-/// Internal ESM export name for a root `pub async fn` or `pub extern` async/Task function.
+/// Internal ESM export name for a root `pub async fn`, `Task`-returning `pub fn`, `pub extern`
+/// async/`Task` function, or file-root re-export of a same-file async/`Task` function.
 /// Cross-file Yuzu callers import this symbol directly to preserve `$yuzuTask` / `$yuzuBox` ABI.
 #[must_use]
 pub fn async_internal_export_name(def_id: DefId) -> String {

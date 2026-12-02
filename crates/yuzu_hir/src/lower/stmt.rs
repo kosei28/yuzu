@@ -1,4 +1,4 @@
-//! Lowering of statements inside block expressions.
+//! Lowering of statements in block expressions and file-root top-level scope.
 
 use yuzu_syntax::ast::{self, AstNode};
 

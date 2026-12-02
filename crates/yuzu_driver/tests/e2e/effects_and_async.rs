@@ -105,7 +105,7 @@ pub fn main() -> {
   }
 }
 "#;
-    // Verify 3-tier Effect ABI: pure `double` takes no `$ctx`, while `mapArray` takes `$ctx`
+    // Verify 2-tier Effect ABI: pure `double` takes no `$ctx`, while `mapArray` takes `$ctx`
     let compiled = yuzu_driver::compile_source("effects_abi.yuzu", src, true);
     assert!(
         !compiled.has_errors(),
