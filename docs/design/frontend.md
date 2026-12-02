@@ -114,7 +114,7 @@ pub struct ModuleHir {
 pub enum ExprOrigin {
     Direct(TextRange),
     /// `lhs |> f(args)` から脱糖された呼び出し（診断時に元のパイプ位置を指せる）
-    DesugaredPipe { pipe_span: TextRange, callee_span: TextRange },
+    DesugaredPipe { pipe_range: TextRange, callee_range: TextRange },
     /// `{ x, }` から脱糖されたフィールド値
     RecordShorthand(TextRange),
     /// 省略された `-> Unit`
@@ -125,7 +125,7 @@ pub enum ExprOrigin {
 - 宣言名や引数名などの識別子は `Option<Symbol>` として保持し、構文エラー回復時にダミー文字列センチネル（`"_error"` 等）を生成しない。
 - `FnDecl` と `ExternFnDecl` のシグネチャ部（ジェネリクス・引数・戻り値型・エフェクト行）は `FnSig` として共有する。
 - `UseDecl` の参照元モジュール指定子は `Option<ImportSource>`（指定子文字列とテキスト範囲の組）として保持する。
-- 行変数参照（`..R`）は `row_uses: Arena<RowUse>` の `RowUseId` として一意な ID を付与し、名前解決・型検査が一貫したキーで参照できるようにする。
+- 行変数参照（`..R`）は `row_uses: Arena<RowUse>` に各出現の `Symbol` と `TextRange` を格納して `RowUseId` を付与し、`yuzu_hir` と `yuzu_resolve` が出現位置の正確なスパンを保持する。
 - ローワリング実装は `yuzu_hir::lower` の責務別サブモジュール（`item`, `ty`, `expr`, `stmt`, `pat`, `literal`）へ分割し、`yuzu_syntax::ast` の型付きアクセサ経由で変換する。
 
 ### HIR ローワリングで行う脱糖（構文糖衣のみ）

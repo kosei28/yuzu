@@ -462,6 +462,16 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
             "{:?}",
             p_semi.diagnostics()
         );
+
+        let p_header_closures = parse(
+            FileId::new(0),
+            "fn f(x: Int) -> Int { let a = match async () { 1 } { g => g }; let b = match (y: Int) -> Int { y } { g => g(x) }; match x { y if (y) => 1, _ => b } }",
+        );
+        assert!(
+            p_header_closures.diagnostics().is_empty(),
+            "{:?}",
+            p_header_closures.diagnostics()
+        );
     }
 
     proptest! {

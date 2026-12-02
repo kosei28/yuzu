@@ -72,16 +72,13 @@ impl Parser<'_> {
 
     /// True if current position begins a closure `[async] (params) [-> T [! { ... }]] (=> | {)`.
     pub(super) fn is_closure_start(&self) -> bool {
-        let mut i = if self.at(SyntaxKind::KW_ASYNC) {
-            if self.nth(1) != SyntaxKind::L_PAREN {
-                return false;
-            }
-            2usize
-        } else if self.at(SyntaxKind::L_PAREN) {
-            1usize
-        } else {
+        if self.at(SyntaxKind::KW_ASYNC) && self.nth(1) == SyntaxKind::L_PAREN {
+            return true;
+        }
+        if !self.at(SyntaxKind::L_PAREN) {
             return false;
-        };
+        }
+        let mut i = 1usize;
 
         let mut depth = 1u32;
         let mut valid_params = true;
@@ -170,67 +167,9 @@ impl Parser<'_> {
         match self.nth(i) {
             SyntaxKind::FAT_ARROW => self.restrictions.allow_fat_arrow_closure,
             SyntaxKind::L_BRACE => self.restrictions.allow_brace_closure,
-            SyntaxKind::ARROW => {
-                // `(...) -> T` is unambiguously closure syntax, except when both closure forms
-                // are forbidden (never currently true); scan past return type & optional effects
-                // to verify the body delimiter respects current restrictions.
-                let Some(after_ret) = self.scan_closure_return_header(i + 1) else {
-                    return true;
-                };
-                match self.nth(after_ret) {
-                    SyntaxKind::FAT_ARROW => self.restrictions.allow_fat_arrow_closure,
-                    SyntaxKind::L_BRACE => self.restrictions.allow_brace_closure,
-                    _ => true,
-                }
-            }
+            // `(...) -> T` cannot be a parenthesized/tuple expression, so it always starts a closure.
+            SyntaxKind::ARROW => true,
             _ => false,
-        }
-    }
-
-    fn scan_closure_return_header(&self, mut i: usize) -> Option<usize> {
-        let mut p_depth = 0u32;
-        let mut b_depth = 0u32;
-        let mut k_depth = 0u32;
-        let mut a_depth = 0u32;
-        loop {
-            let is_top = p_depth == 0 && b_depth == 0 && k_depth == 0 && a_depth == 0;
-            match self.nth(i) {
-                SyntaxKind::EOF | SyntaxKind::SEMI => return None,
-                SyntaxKind::FAT_ARROW if is_top => return Some(i),
-                SyntaxKind::BANG if is_top && self.nth(i + 1) == SyntaxKind::L_BRACE => {
-                    // Skip `! { ... }` effect clause attached to the return type.
-                    i += 2;
-                    let mut eff_brace = 1u32;
-                    while eff_brace > 0 {
-                        match self.nth(i) {
-                            SyntaxKind::EOF => return None,
-                            SyntaxKind::L_BRACE => eff_brace += 1,
-                            SyntaxKind::R_BRACE => eff_brace -= 1,
-                            _ => {}
-                        }
-                        i += 1;
-                    }
-                    return Some(i);
-                }
-                SyntaxKind::L_BRACE if is_top => {
-                    // `{` after a type is the closure body unless it starts a record return type
-                    // (which is immediately after `->`).
-                    if self.nth(i.saturating_sub(1)) != SyntaxKind::ARROW {
-                        return Some(i);
-                    }
-                    b_depth += 1;
-                }
-                SyntaxKind::L_PAREN => p_depth += 1,
-                SyntaxKind::R_PAREN => p_depth = p_depth.checked_sub(1)?,
-                SyntaxKind::L_BRACE => b_depth += 1,
-                SyntaxKind::R_BRACE => b_depth = b_depth.checked_sub(1)?,
-                SyntaxKind::L_BRACKET => k_depth += 1,
-                SyntaxKind::R_BRACKET => k_depth = k_depth.checked_sub(1)?,
-                SyntaxKind::LT => a_depth += 1,
-                SyntaxKind::GT => a_depth = a_depth.checked_sub(1)?,
-                _ => {}
-            }
-            i += 1;
         }
     }
 
