@@ -1,11 +1,12 @@
-//! JS wrapper emission for `extern` blocks: callback adaptation, `#JsError` catching, and
-//! `$yuzuFromPromise` Task boxing (immune to user-space `Promise` shadowing).
+//! JS wrapper emission for `extern` blocks: symmetric `Task` <-> JS `Promise` coercion,
+//! higher-order callback / returned-function adapters, and `#JsError` catching.
 
 use yuzu_hir::Visibility;
 use yuzu_ty::{EffectAbi, TirExternBlock};
 
-use crate::ast::{JsExpr, JsObjProp, JsStmt};
-use crate::extern_abi::{ExternThrowPassThrough, plan_extern_fn};
+use crate::ast::{JsExpr, JsObjProp, JsPat, JsStmt};
+use crate::extern_abi::{ExternFnBoundary, ExternThrowPassThrough, JsCoercion, plan_extern_fn};
+use crate::naming::is_dual_exported_extern;
 
 use super::ModuleLowerer;
 
@@ -75,6 +76,246 @@ impl ModuleLowerer<'_> {
         catch_body
     }
 
+    fn build_extern_fn_wrapper(
+        &mut self,
+        boundary: &ExternFnBoundary,
+        callee: JsExpr,
+        depth: usize,
+    ) -> (Vec<String>, Vec<JsStmt>) {
+        let has_ctx = boundary.abi == EffectAbi::WithCtx;
+        let mut params = Vec::with_capacity(boundary.param_coercions.len() + usize::from(has_ctx));
+        if has_ctx {
+            params.push("$ctx".to_owned());
+        }
+        let mut call_args = Vec::with_capacity(boundary.param_coercions.len());
+        for (i, coercion) in boundary.param_coercions.iter().enumerate() {
+            let p = if depth == 0 {
+                format!("$a{i}")
+            } else {
+                format!("$a{depth}_{i}")
+            };
+            params.push(p.clone());
+            let arg_expr = self.emit_coerce_expr(JsExpr::Ident(p), coercion, has_ctx, depth + 1);
+            call_args.push(arg_expr);
+        }
+        let raw_call = JsExpr::Call {
+            callee: Box::new(callee),
+            args: call_args,
+        };
+
+        let body = if boundary.is_async {
+            self.imports.use_runtime("$yuzuBox");
+            let awaited = JsExpr::Await(Box::new(raw_call));
+            let coerced =
+                self.emit_coerce_expr(awaited, &boundary.ret_coercion, has_ctx, depth + 1);
+            let boxed = JsExpr::Call {
+                callee: Box::new(JsExpr::Ident("$yuzuBox".to_owned())),
+                args: vec![coerced],
+            };
+            let inner_body = if boundary.wraps_js_error {
+                let catch_body = self.build_js_error_catch_body(&boundary.throw_pass_through);
+                vec![JsStmt::TryCatch {
+                    try_body: vec![JsStmt::Return(Some(boxed))],
+                    catch_param: "$e".to_owned(),
+                    catch_body,
+                }]
+            } else {
+                vec![JsStmt::Return(Some(boxed))]
+            };
+            self.wrap_async_task_body(inner_body)
+        } else {
+            let ret_stmts = if let JsCoercion::FnFromJs(inner) = &boundary.ret_coercion {
+                // Evaluate `raw_call` once into a temporary before returning the adapted closure.
+                let fn_tmp = format!("$r{depth}");
+                let (inner_params, inner_body) =
+                    self.build_extern_fn_wrapper(inner, JsExpr::Ident(fn_tmp.clone()), depth + 1);
+                vec![
+                    JsStmt::VarDecl {
+                        is_export: false,
+                        is_const: true,
+                        pat: JsPat::Ident(fn_tmp),
+                        init: Some(raw_call),
+                    },
+                    JsStmt::Return(Some(JsExpr::Arrow {
+                        is_async: false,
+                        params: inner_params,
+                        body: inner_body,
+                    })),
+                ]
+            } else {
+                let ret_expr =
+                    self.emit_coerce_expr(raw_call, &boundary.ret_coercion, has_ctx, depth + 1);
+                vec![JsStmt::Return(Some(ret_expr))]
+            };
+            if boundary.wraps_js_error {
+                let catch_body = self.build_js_error_catch_body(&boundary.throw_pass_through);
+                vec![JsStmt::TryCatch {
+                    try_body: ret_stmts,
+                    catch_param: "$e".to_owned(),
+                    catch_body,
+                }]
+            } else {
+                ret_stmts
+            }
+        };
+
+        (params, body)
+    }
+
+    fn emit_coerce_expr(
+        &mut self,
+        val: JsExpr,
+        coercion: &JsCoercion,
+        has_ctx: bool,
+        depth: usize,
+    ) -> JsExpr {
+        match coercion {
+            JsCoercion::Identity => val,
+            JsCoercion::TaskToJsPromise { ok } => {
+                // Delegate Promise.resolve + $yuzuUnbox to `_std/runtime.mjs` so user
+                // declarations like `const Promise = 1` cannot shadow the global Promise.
+                self.imports.use_runtime("$yuzuToPromise");
+                let mut args = vec![val];
+                if !ok.is_identity() {
+                    let v = format!("$v{depth}");
+                    let mapped =
+                        self.emit_coerce_expr(JsExpr::Ident(v.clone()), ok, has_ctx, depth + 1);
+                    args.push(JsExpr::Arrow {
+                        is_async: false,
+                        params: vec![v],
+                        body: vec![JsStmt::Return(Some(mapped))],
+                    });
+                }
+                JsExpr::Call {
+                    callee: Box::new(JsExpr::Ident("$yuzuToPromise".to_owned())),
+                    args,
+                }
+            }
+            JsCoercion::JsPromiseToTask {
+                ok,
+                wraps_js_error,
+                throw_pass_through,
+            } => {
+                self.imports.use_runtime("$yuzuFromPromise");
+                let mut args = vec![val];
+                if *wraps_js_error {
+                    let reject_body = self.build_js_error_catch_body(throw_pass_through);
+                    args.push(JsExpr::Arrow {
+                        is_async: false,
+                        params: vec!["$e".to_owned()],
+                        body: reject_body,
+                    });
+                } else if !ok.is_identity() {
+                    args.push(JsExpr::Undefined);
+                }
+                if !ok.is_identity() {
+                    let v = format!("$v{depth}");
+                    let mapped =
+                        self.emit_coerce_expr(JsExpr::Ident(v.clone()), ok, has_ctx, depth + 1);
+                    args.push(JsExpr::Arrow {
+                        is_async: false,
+                        params: vec![v],
+                        body: vec![JsStmt::Return(Some(mapped))],
+                    });
+                }
+                JsExpr::Call {
+                    callee: Box::new(JsExpr::Ident("$yuzuFromPromise".to_owned())),
+                    args,
+                }
+            }
+            JsCoercion::FnToJs {
+                is_async,
+                abi,
+                params,
+                ret,
+            } => {
+                let build_arrow = |this: &mut Self, callee_expr: JsExpr| {
+                    let mut cb_params = Vec::with_capacity(params.len());
+                    let mut cb_fwd =
+                        Vec::with_capacity(params.len() + usize::from(*abi == EffectAbi::WithCtx));
+                    if *abi == EffectAbi::WithCtx {
+                        cb_fwd.push(if has_ctx {
+                            JsExpr::Ident("$ctx".to_owned())
+                        } else {
+                            JsExpr::Object(Vec::new())
+                        });
+                    }
+                    for (j, p_coercion) in params.iter().enumerate() {
+                        let bp = format!("$b{depth}_{j}");
+                        cb_params.push(bp.clone());
+                        let fwd = this.emit_coerce_expr(
+                            JsExpr::Ident(bp),
+                            p_coercion,
+                            has_ctx,
+                            depth + 1,
+                        );
+                        cb_fwd.push(fwd);
+                    }
+                    let cb_call = JsExpr::Call {
+                        callee: Box::new(callee_expr),
+                        args: cb_fwd,
+                    };
+                    let cb_val = if *is_async {
+                        this.emit_await_task(cb_call)
+                    } else {
+                        cb_call
+                    };
+                    let cb_ret = this.emit_coerce_expr(cb_val, ret, has_ctx, depth + 1);
+                    JsExpr::Arrow {
+                        is_async: *is_async,
+                        params: cb_params,
+                        body: vec![JsStmt::Return(Some(cb_ret))],
+                    }
+                };
+                if matches!(val, JsExpr::Ident(_)) {
+                    build_arrow(self, val)
+                } else {
+                    let fn_tmp = format!("$f{depth}");
+                    let arrow = build_arrow(self, JsExpr::Ident(fn_tmp.clone()));
+                    JsExpr::Call {
+                        callee: Box::new(JsExpr::Arrow {
+                            is_async: false,
+                            params: vec![fn_tmp],
+                            body: vec![JsStmt::Return(Some(arrow))],
+                        }),
+                        args: vec![val],
+                    }
+                }
+            }
+            JsCoercion::FnFromJs(inner) => {
+                if matches!(val, JsExpr::Ident(_)) {
+                    let (inner_params, inner_body) =
+                        self.build_extern_fn_wrapper(inner, val, depth + 1);
+                    JsExpr::Arrow {
+                        is_async: false,
+                        params: inner_params,
+                        body: inner_body,
+                    }
+                } else {
+                    let fn_tmp = format!("$f{depth}");
+                    let (inner_params, inner_body) = self.build_extern_fn_wrapper(
+                        inner,
+                        JsExpr::Ident(fn_tmp.clone()),
+                        depth + 1,
+                    );
+                    let arrow = JsExpr::Arrow {
+                        is_async: false,
+                        params: inner_params,
+                        body: inner_body,
+                    };
+                    JsExpr::Call {
+                        callee: Box::new(JsExpr::Arrow {
+                            is_async: false,
+                            params: vec![fn_tmp],
+                            body: vec![JsStmt::Return(Some(arrow))],
+                        }),
+                        args: vec![val],
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn emit_extern_block(
         &mut self,
         eb: &TirExternBlock,
@@ -88,112 +329,9 @@ impl ModuleLowerer<'_> {
             let fn_name = self.def_name(ef.def_id);
 
             let plan = plan_extern_fn(ef, self.tys, self.interner);
-            let mut params = Vec::new();
-            if ef.abi == EffectAbi::WithCtx {
-                params.push("$ctx".to_owned());
-            }
-            let mut call_args = Vec::with_capacity(ef.params.len());
-            for i in 0..ef.params.len() {
-                let p = format!("$a{i}");
-                params.push(p.clone());
-                let arg_expr = if let Some(cb) = plan.param_callbacks.get(i).and_then(|c| *c) {
-                    let mut cb_params = Vec::with_capacity(cb.param_count);
-                    let mut cb_fwd = Vec::with_capacity(
-                        cb.param_count + usize::from(cb.abi == EffectAbi::WithCtx),
-                    );
-                    if cb.abi == EffectAbi::WithCtx {
-                        cb_fwd.push(if ef.abi == EffectAbi::WithCtx {
-                            JsExpr::Ident("$ctx".to_owned())
-                        } else {
-                            JsExpr::Object(Vec::new())
-                        });
-                    }
-                    for j in 0..cb.param_count {
-                        let bp = format!("$b{j}");
-                        cb_params.push(bp.clone());
-                        cb_fwd.push(JsExpr::Ident(bp));
-                    }
-                    let cb_call = JsExpr::Call {
-                        callee: Box::new(JsExpr::Ident(p)),
-                        args: cb_fwd,
-                    };
-                    let cb_ret = if cb.is_async {
-                        self.emit_await_task(cb_call)
-                    } else {
-                        cb_call
-                    };
-                    JsExpr::Arrow {
-                        is_async: cb.is_async,
-                        params: cb_params,
-                        body: vec![JsStmt::Return(Some(cb_ret))],
-                    }
-                } else {
-                    JsExpr::Ident(p)
-                };
-                call_args.push(arg_expr);
-            }
-            let raw_call = JsExpr::Call {
-                callee: Box::new(JsExpr::Ident(imported)),
-                args: call_args,
-            };
+            let (params, body) = self.build_extern_fn_wrapper(&plan, JsExpr::Ident(imported), 0);
 
-            let body = if ef.is_async {
-                self.imports.use_runtime("$yuzuBox");
-                let boxed_await = JsExpr::Call {
-                    callee: Box::new(JsExpr::Ident("$yuzuBox".to_owned())),
-                    args: vec![JsExpr::Await(Box::new(raw_call))],
-                };
-                let inner_body = if plan.wraps_js_error {
-                    let catch_body = self.build_js_error_catch_body(&plan.throw_pass_through);
-                    vec![JsStmt::TryCatch {
-                        try_body: vec![JsStmt::Return(Some(boxed_await))],
-                        catch_param: "$e".to_owned(),
-                        catch_body,
-                    }]
-                } else {
-                    vec![JsStmt::Return(Some(boxed_await))]
-                };
-                self.wrap_async_task_body(inner_body)
-            } else if plan.returns_task {
-                // Delegate Promise.resolve + $yuzuBox + $yuzuTask to `_std/runtime.mjs` so
-                // user declarations like `const Promise = 1` cannot shadow the global Promise.
-                self.imports.use_runtime("$yuzuFromPromise");
-                let mut from_args = vec![raw_call];
-                if plan.task_wraps_js_error {
-                    let reject_body = self.build_js_error_catch_body(&plan.task_throw_pass_through);
-                    from_args.push(JsExpr::Arrow {
-                        is_async: false,
-                        params: vec!["$e".to_owned()],
-                        body: reject_body,
-                    });
-                }
-                let task_ret = JsExpr::Call {
-                    callee: Box::new(JsExpr::Ident("$yuzuFromPromise".to_owned())),
-                    args: from_args,
-                };
-                if plan.wraps_js_error {
-                    let catch_body = self.build_js_error_catch_body(&plan.throw_pass_through);
-                    vec![JsStmt::TryCatch {
-                        try_body: vec![JsStmt::Return(Some(task_ret))],
-                        catch_param: "$e".to_owned(),
-                        catch_body,
-                    }]
-                } else {
-                    vec![JsStmt::Return(Some(task_ret))]
-                }
-            } else if plan.wraps_js_error {
-                let catch_body = self.build_js_error_catch_body(&plan.throw_pass_through);
-                vec![JsStmt::TryCatch {
-                    try_body: vec![JsStmt::Return(Some(raw_call))],
-                    catch_param: "$e".to_owned(),
-                    catch_body,
-                }]
-            } else {
-                vec![JsStmt::Return(Some(raw_call))]
-            };
-
-            if is_root && ef.visibility == Visibility::Public && (ef.is_async || plan.returns_task)
-            {
+            if is_root && is_dual_exported_extern(ef, self.tys) {
                 self.exported_async_internals.insert(ef.def_id);
                 out.push(JsStmt::FnDecl {
                     is_export: true,

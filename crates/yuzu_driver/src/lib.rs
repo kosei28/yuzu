@@ -231,6 +231,8 @@ pub fn compile_project_entry_with_budget(
         }
 
         if !sink.has_errors() {
+            let compiled_out_paths: yuzu_base::FxIndexSet<PathBuf> =
+                out_rel_paths.values().cloned().collect();
             let mut seen_assets = fx_index_set();
             for &fid in &order {
                 let Some(tir_mod) = checked.modules.get(&fid) else {
@@ -244,6 +246,7 @@ pub fn compile_project_entry_with_budget(
                         &tir_mod.items,
                         src_dir,
                         cur_rel.parent().unwrap_or_else(|| Path::new("")),
+                        &compiled_out_paths,
                         &mut seen_assets,
                         &mut extern_assets,
                         &mut sink,
@@ -352,6 +355,79 @@ pub fn main() -> Int {
             !root.join("dist/_std/runtime.mjs").exists(),
             "must not write colliding extern asset into dist/_std/"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_extern_escape_missing_std_target_and_compiled_mjs_collision() {
+        let root = std::env::temp_dir().join(format!(
+            "yuzu_driver_extern_boundary_checks_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).expect("mkdir");
+
+        // 1. Escaping `outDir` via `../outside.mjs` (even when file does not exist).
+        let esc_entry = root.join("src/esc.yuzu");
+        fs::write(
+            &esc_entry,
+            "from \"../outside.mjs\" extern { fn f() -> Int; }\npub fn main() -> Int { f() }\n",
+        )
+        .expect("write esc");
+        let (res_esc, out_esc) = build_file(&esc_entry, &root.join("dist_esc")).expect("build esc");
+        assert!(out_esc.is_none());
+        assert!(
+            res_esc
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::E0003),
+            "expected E0003 for outDir escape, got {:?}",
+            res_esc.diagnostics
+        );
+
+        // 2. Targeting `_std/` even when the source asset does not exist on disk.
+        let std_entry = root.join("src/std_missing.yuzu");
+        fs::write(
+            &std_entry,
+            "from \"./_std/missing.mjs\" extern { fn f() -> Int; }\npub fn main() -> Int { f() }\n",
+        )
+        .expect("write std_missing");
+        let (res_std, out_std) = build_file(&std_entry, &root.join("dist_std")).expect("build std");
+        assert!(out_std.is_none());
+        assert!(
+            res_std
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::E0003),
+            "expected E0003 for missing _std/ extern target, got {:?}",
+            res_std.diagnostics
+        );
+
+        // 3. Relative extern colliding with a compiled `.yuzu` module output (`helper.mjs`).
+        fs::write(root.join("src/helper.yuzu"), "pub fn ok() -> Int { 1 }\n")
+            .expect("write helper");
+        fs::write(
+            root.join("src/helper.mjs"),
+            "export function hijack() { return 9; }\n",
+        )
+        .expect("write helper.mjs");
+        let col_entry = root.join("src/col.yuzu");
+        fs::write(
+            &col_entry,
+            "from \"./helper.yuzu\" use { ok };\nfrom \"./helper.mjs\" extern { fn hijack() -> Int; }\npub fn main() -> Int { ok() + hijack() }\n",
+        )
+        .expect("write col");
+        let (res_col, out_col) = build_file(&col_entry, &root.join("dist_col")).expect("build col");
+        assert!(out_col.is_none());
+        assert!(
+            res_col
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::E0003),
+            "expected E0003 for compiled .mjs collision, got {:?}",
+            res_col.diagnostics
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 }

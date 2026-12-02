@@ -497,3 +497,311 @@ pub async fn main() -> {
 
     Ok(())
 }
+
+#[test]
+fn e2e_extern_higher_order_task_dual_export_try_rethrow_and_dict_nan_eq()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TestTempDir::new("extern_abi_and_runtime_soundness")?;
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "abi_sound", "version": "0.1.0" }"#,
+    )?;
+
+    fs::write(
+        tmp.join("src/host.mjs"),
+        r#"
+export async function doublePromise(p) {
+  if (!(p instanceof Promise)) {
+    throw new Error("expected standard JS Promise");
+  }
+  const v = await p;
+  if (typeof v !== "number") {
+    throw new Error("expected unboxed number, got " + typeof v);
+  }
+  return v * 2;
+}
+
+export async function runTaskCb(cb) {
+  const p = cb(19);
+  if (!(p instanceof Promise)) {
+    throw new Error("expected callback returning standard JS Promise");
+  }
+  return await p;
+}
+
+export async function runCtxTaskCb(cb) {
+  const p = cb(10);
+  if (!(p instanceof Promise)) {
+    throw new Error("expected ctx callback returning standard JS Promise");
+  }
+  return await p;
+}
+
+export function makeAsyncAdder() {
+  return async (n) => {
+    if (n < 0) throw new Error("async-neg");
+    return n + 5;
+  };
+}
+
+export function makeTaskAdder() {
+  return (n) => {
+    if (n < 0) return Promise.reject(new Error("task-neg"));
+    return Promise.resolve(n + 7);
+  };
+}
+
+export function makeCtxSyncedFn() {
+  return (n) => {
+    if (typeof n !== "number") {
+      throw new Error("unexpected ctx leaked into arg 0");
+    }
+    if (n < 0) throw new Error("sync-neg");
+    return n * 3;
+  };
+}
+
+export function throwUnexpectedYuzuTag() {
+  throw Object.defineProperty({ type: "Unexpected" }, "$yuzuThrow", {
+    value: true,
+    enumerable: false,
+  });
+}
+"#,
+    )?;
+
+    fs::write(
+        tmp.join("src/task_mod.yuzu"),
+        r#"
+pub type MyTask = Task<Int, Never>;
+
+async fn inner42() -> Int { 42 }
+async fn inner43() -> Int { 43 }
+async fn inner44() -> Int { 44 }
+async fn nestedInner() -> Task<Int, Never> { inner44() }
+
+pub fn getDirectTask() -> Task<Int, Never> {
+  inner42()
+}
+
+pub fn getAliasedTask() -> MyTask {
+  inner43()
+}
+
+pub fn getNestedTask() -> Task<Task<Int, Never>, Never> {
+  nestedInner()
+}
+"#,
+    )?;
+
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "std:ffi" use Unknown;
+from "./task_mod.yuzu" use { getDirectTask, getAliasedTask, getNestedTask };
+
+type AsyncAdder = async (Int) -> Int ! { Throw<[#JsError(Unknown)]> };
+type TaskAdder = (Int) -> Task<Int, [#JsError(Unknown)]>;
+type CtxSyncedFn = (Int) -> Int ! { Ask<{ tag: Int }>, Throw<[#JsError(Unknown)]> };
+
+from "./host.mjs" extern {
+  fn doublePromise(p: Task<Int, Never>) -> Task<Int, Never>;
+  fn runTaskCb(cb: (Int) -> Task<Int, Never>) -> Task<Int, Never>;
+  fn runCtxTaskCb(
+    cb: (Int) -> Task<Int, Never> ! { Ask<{ bonus: Int }> }
+  ) -> Task<Int, Never> ! { Ask<{ bonus: Int }> };
+  fn makeAsyncAdder() -> AsyncAdder;
+  fn makeTaskAdder() -> TaskAdder;
+  fn makeCtxSyncedFn() -> CtxSyncedFn;
+  fn throwUnexpectedYuzuTag() -> Int ! { Throw<[#Expected]> };
+}
+
+async fn make21() -> Int { 21 }
+async fn addOneAsync(n: Int) -> Int { n + 1 }
+async fn addWithBonus(n: Int) -> Int ! { Ask<{ bonus: Int }> } {
+  let env = perform Ask();
+  n + env.bonus
+}
+
+fn makeTaskSync(n: Int) -> Task<Int, Never> {
+  addOneAsync(n)
+}
+
+fn makeCtxTaskSync(n: Int) -> Task<Int, Never> ! { Ask<{ bonus: Int }> } {
+  addWithBonus(n)
+}
+
+pub fn triggerUnexpectedCatch() -> Int {
+  try {
+    throwUnexpectedYuzuTag()
+  } catch _ {
+    #Expected => 1,
+  }
+}
+
+pub async fn main() -> {
+  doubled: Int,
+  taskCbVal: Int,
+  ctxTaskCbVal: Int,
+  asyncFnOk: Int,
+  asyncFnErr: Bool,
+  taskFnOk: Int,
+  taskFnErr: Bool,
+  ctxFnOk: Int,
+  ctxFnErr: Bool,
+  crossDirect: Int,
+  crossAliased: Int,
+  crossNested: Int,
+  dictNanEq: Bool,
+  dictNanNeq: Bool,
+  dictNegZeroEq: Bool,
+  dictNormalEq: Bool,
+} {
+  let doubled = await doublePromise(make21());
+  let taskCbVal = await runTaskCb(makeTaskSync);
+  let ctxTaskCbVal = provide { bonus: 25 } {
+    await runCtxTaskCb(makeCtxTaskSync)
+  };
+
+  let asyncAdder = makeAsyncAdder();
+  let asyncFnOk = try {
+    await asyncAdder(10)
+  } catch _ {
+    #JsError(_) => -1,
+  };
+  let asyncFnErr = try {
+    let _ = await asyncAdder(-1);
+    false
+  } catch _ {
+    #JsError(_) => true,
+  };
+
+  let taskAdder = makeTaskAdder();
+  let taskFnOk = try {
+    await taskAdder(10)
+  } catch _ {
+    #JsError(_) => -1,
+  };
+  let taskFnErr = try {
+    let _ = await taskAdder(-1);
+    false
+  } catch _ {
+    #JsError(_) => true,
+  };
+
+  let ctxFn = makeCtxSyncedFn();
+  let (ctxFnOk, ctxFnErr) = provide { tag: 99 } {
+    let ok = try {
+      ctxFn(6)
+    } catch _ {
+      #JsError(_) => -1,
+    };
+    let err = try {
+      let _ = ctxFn(-2);
+      false
+    } catch _ {
+      #JsError(_) => true,
+    };
+    (ok, err)
+  };
+
+  let crossDirect = await getDirectTask();
+  let crossAliased = await getAliasedTask();
+  let nestedInner = await getNestedTask();
+  let crossNested = await nestedInner;
+
+  let nan = 0.0 / 0.0;
+  let dNan1 = Dict::set(Dict::empty(), nan, 1);
+  let dNan2 = Dict::set(Dict::empty(), nan, 1);
+  let dNeg0 = Dict::set(Dict::empty(), -0.0, 7);
+  let dPos0 = Dict::set(Dict::empty(), 0.0, 7);
+  let dNorm1 = Dict::set(Dict::empty(), 1.5, 10);
+  let dNorm2 = Dict::set(Dict::empty(), 1.5, 10);
+
+  {
+    doubled,
+    taskCbVal,
+    ctxTaskCbVal,
+    asyncFnOk,
+    asyncFnErr,
+    taskFnOk,
+    taskFnErr,
+    ctxFnOk,
+    ctxFnErr,
+    crossDirect,
+    crossAliased,
+    crossNested,
+    dictNanEq: dNan1 == dNan2,
+    dictNanNeq: dNan1 != dNan2,
+    dictNegZeroEq: dNeg0 == dPos0,
+    dictNormalEq: dNorm1 == dNorm2,
+  }
+}
+"#,
+    )?;
+
+    let out_dir = tmp.join("dist");
+    let (res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !res.has_errors(),
+        "unexpected compile errors: {:?}",
+        res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing main.mjs")?;
+    let val = run_mjs_main(&mjs_path)?;
+    assert_eq!(val["doubled"], 42);
+    assert_eq!(val["taskCbVal"], 20);
+    assert_eq!(val["ctxTaskCbVal"], 35);
+    assert_eq!(val["asyncFnOk"], 15);
+    assert_eq!(val["asyncFnErr"], true);
+    assert_eq!(val["taskFnOk"], 17);
+    assert_eq!(val["taskFnErr"], true);
+    assert_eq!(val["ctxFnOk"], 18);
+    assert_eq!(val["ctxFnErr"], true);
+    assert_eq!(val["crossDirect"], 42);
+    assert_eq!(val["crossAliased"], 43);
+    assert_eq!(val["crossNested"], 44);
+    assert_eq!(val["dictNanEq"], false);
+    assert_eq!(val["dictNanNeq"], true);
+    assert_eq!(val["dictNegZeroEq"], true);
+    assert_eq!(val["dictNormalEq"], true);
+
+    // Verify external JS callers receive standard JS Promises from `pub fn ... -> Task`
+    // and that exhaustive `try/catch` rethrows unexpected `$yuzuThrow` tags instead of returning undefined.
+    let task_mod_mjs = out_dir.join("task_mod.mjs");
+    let js_probe = run_node_esm(&format!(
+        r#"
+import {{ pathToFileURL }} from 'node:url';
+const tm = await import(pathToFileURL({task_mod}).href);
+const mainMod = await import(pathToFileURL({main_mod}).href);
+const p1 = tm.getDirectTask();
+const p2 = tm.getAliasedTask();
+if (!(p1 instanceof Promise) || !(p2 instanceof Promise)) {{
+  throw new Error('pub fn -> Task must export a standard JS Promise wrapper');
+}}
+const v1 = await p1;
+const v2 = await p2;
+let rethrownTag = null;
+try {{
+  mainMod.triggerUnexpectedCatch();
+}} catch (e) {{
+  rethrownTag = e && e.type;
+}}
+console.log(JSON.stringify({{ v1, v2, rethrownTag }}));
+"#,
+        task_mod = serde_json::to_string(&task_mod_mjs.to_string_lossy())?,
+        main_mod = serde_json::to_string(&mjs_path.to_string_lossy())?,
+    ))?;
+    assert!(
+        js_probe.status.success(),
+        "js_probe failed: {}",
+        String::from_utf8_lossy(&js_probe.stderr)
+    );
+    let probe_val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&js_probe.stdout).trim())?;
+    assert_eq!(probe_val["v1"], 42);
+    assert_eq!(probe_val["v2"], 43);
+    assert_eq!(probe_val["rethrownTag"], "Unexpected");
+    Ok(())
+}

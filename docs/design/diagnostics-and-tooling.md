@@ -81,10 +81,10 @@ pub struct Label {
 - `lib.rs`: 単一ファイル・プロジェクト全体のコンパイル統括 API（`compile_source*`, `compile_project_entry*`, `build_file*`）
 - `manifest.rs`: `yuzu.json` 探索・パース・未知フィールド検証（`E0002`）
 - `graph.rs`: `ModuleGraph` による推移的 `.yuzu` インポート探索（BFS）と統一パス正規化
-- `emit_fs.rs`: `_std/` 予約パス衝突検証（ソースファイルおよび相対 `extern` アセットの双方を `E0003` で検出）と `.mjs` / `extern` / `_std/*.mjs` ファイル書き出し
+- `emit_fs.rs`: 出力パス境界検証（`outDir` 脱出・`_std/` 予約パス衝突・コンパイル済み `.mjs` 衝突のすべてを `E0003` で検出）と `.mjs` / `extern` / `_std/*.mjs` ファイル書き出し
 
 ### 3.2 `yuzu_cli` モジュール構成とコマンド
-- `main.rs`: `clap` ベースのサブコマンド解析、`yuzu run` 実行（Node.js 終了コード伝播・起動エラーコンテキスト付与）
+- `main.rs`: `clap` ベースのサブコマンド解析、`yuzu run` 実行（プロジェクトルート／エントリディレクトリ配下の自動回収一時ディレクトリへビルドして `node_modules` を解決、Node.js 終了コード伝播・起動エラーコンテキスト付与）
 - `render.rs`: ゼロコピー `MultiFileCache<'src>` による `ariadne` マルチファイル診断描画と `--message-format json` 出力
 
 ```text

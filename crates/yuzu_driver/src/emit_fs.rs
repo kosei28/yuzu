@@ -20,12 +20,14 @@ pub(crate) fn is_reserved_std_out_path(rel_path: &Path) -> bool {
     )
 }
 
-/// Collect relative JS/MJS `extern` assets to copy alongside emitted modules, rejecting any asset
-/// that maps under the reserved `_std/` runtime directory (`E0003`).
+/// Collect relative JS/MJS `extern` assets to copy alongside emitted modules, rejecting any
+/// specifier that escapes `outDir`, maps under the reserved `_std/` runtime directory, or collides
+/// with a compiled `.mjs` module output (`E0003`).
 pub(crate) fn collect_relative_extern_assets(
     items: &[TirItem],
     src_dir: &Path,
     out_rel_dir: &Path,
+    compiled_out_paths: &FxIndexSet<PathBuf>,
     seen: &mut FxIndexSet<PathBuf>,
     out: &mut Vec<(PathBuf, PathBuf)>,
     sink: &mut DiagnosticSink,
@@ -33,32 +35,67 @@ pub(crate) fn collect_relative_extern_assets(
     for item in items {
         match item {
             TirItem::Mod(m) => {
-                collect_relative_extern_assets(&m.items, src_dir, out_rel_dir, seen, out, sink);
+                collect_relative_extern_assets(
+                    &m.items,
+                    src_dir,
+                    out_rel_dir,
+                    compiled_out_paths,
+                    seen,
+                    out,
+                    sink,
+                );
             }
             TirItem::ExternBlock(eb) if eb.from.starts_with("./") || eb.from.starts_with("../") => {
-                let src_asset = src_dir.join(&eb.from);
-                if src_asset.is_file()
-                    && let Some(rel_out) = normalize_rel_under_root(&out_rel_dir.join(&eb.from))
-                {
-                    if is_reserved_std_out_path(&rel_out) {
-                        sink.push(
-                            Diagnostic::error(
-                                ErrorCode::E0003,
-                                format!(
-                                    "extern asset `{}` maps to reserved runtime output path `{}`",
-                                    src_asset.display(),
-                                    rel_out.display()
-                                ),
-                            )
-                            .with_note(
-                                "rename or move this extern asset outside the reserved `_std/` output directory",
+                let Some(rel_out) = normalize_rel_under_root(&out_rel_dir.join(&eb.from)) else {
+                    sink.push(
+                        Diagnostic::error(
+                            ErrorCode::E0003,
+                            format!(
+                                "extern specifier `{}` resolves outside the output directory",
+                                eb.from
                             ),
-                        );
-                        continue;
-                    }
-                    if seen.insert(rel_out.clone()) {
-                        out.push((src_asset, rel_out));
-                    }
+                        )
+                        .with_note(
+                            "keep relative extern assets inside the project source tree so output paths stay within `outDir`",
+                        ),
+                    );
+                    continue;
+                };
+                if is_reserved_std_out_path(&rel_out) {
+                    sink.push(
+                        Diagnostic::error(
+                            ErrorCode::E0003,
+                            format!(
+                                "extern asset `{}` maps to reserved runtime output path `{}`",
+                                eb.from,
+                                rel_out.display()
+                            ),
+                        )
+                        .with_note(
+                            "rename or move this extern asset outside the reserved `_std/` output directory",
+                        ),
+                    );
+                    continue;
+                }
+                if compiled_out_paths.contains(&rel_out) {
+                    sink.push(
+                        Diagnostic::error(
+                            ErrorCode::E0003,
+                            format!(
+                                "extern asset `{}` collides with compiled module output `{}`",
+                                eb.from,
+                                rel_out.display()
+                            ),
+                        )
+                        .with_note(
+                            "rename either the `.yuzu` source file or the extern `.mjs`/`.js` file to avoid output path collision",
+                        ),
+                    );
+                    continue;
+                }
+                let src_asset = src_dir.join(&eb.from);
+                if src_asset.is_file() && seen.insert(rel_out.clone()) {
+                    out.push((src_asset, rel_out));
                 }
             }
             _ => {}

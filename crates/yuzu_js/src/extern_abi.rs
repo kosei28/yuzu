@@ -1,10 +1,14 @@
-//! JS FFI ABI planning for `extern` declarations (callback adapters, `#JsError` wrapping,
-//! and non-`async` `Task<T, E>` Promise boxing).
+//! Symmetric type-driven JS FFI ABI planning for `extern` declarations:
+//! bidirectional `Task` <-> JS `Promise` adaptation, higher-order function / callback adapters,
+//! `#JsError` catching, and `Task`-returning function detection.
 
 use yuzu_base::{FxIndexSet, Interner, Symbol};
 use yuzu_ty::{
-    EffectAbi, EffectTail, HeadExpander, RowTail, ScopeOwner, TirExternFn, TyInterner, TyKind,
+    EffectAbi, EffectRow, EffectTail, HeadExpander, RowTail, ScopeOwner, TirExternFn, TirFn, TyId,
+    TyInterner, TyKind,
 };
+
+const MAX_COERCION_DEPTH: usize = 16;
 
 /// Controls which `$yuzuThrow` payloads an `extern fn` wrapper may rethrow unwrapped
 /// when `wraps_js_error` is `true` (all other throws are wrapped into `#JsError(e)`).
@@ -16,115 +20,235 @@ pub(crate) enum ExternThrowPassThrough {
     DeclaredTags(Vec<Symbol>),
 }
 
-/// Callback parameter metadata for an `extern fn` so JS codegen adapts `WithCtx` and `async` callbacks.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ExternCallbackParam {
-    pub(crate) is_async: bool,
-    pub(crate) abi: EffectAbi,
-    pub(crate) param_count: usize,
+/// Type-driven coercion across the Yuzu <-> JS FFI boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JsCoercion {
+    /// No runtime adaptation needed.
+    Identity,
+    /// `Yuzu -> JS`: unwrap a Yuzu `$yuzuTask` into a standard JS `Promise` via `$yuzuToPromise`.
+    TaskToJsPromise { ok: Box<JsCoercion> },
+    /// `JS -> Yuzu`: wrap a JS `Promise`/thenable into a Yuzu `$yuzuTask` via `$yuzuFromPromise`.
+    JsPromiseToTask {
+        ok: Box<JsCoercion>,
+        wraps_js_error: bool,
+        throw_pass_through: ExternThrowPassThrough,
+    },
+    /// `Yuzu -> JS` callback adapter: adapts JS args (`JS -> Yuzu`), forwards `$ctx` when
+    /// `abi == WithCtx`, invokes the Yuzu closure, and coerces the result (`Yuzu -> JS`).
+    FnToJs {
+        is_async: bool,
+        abi: EffectAbi,
+        params: Vec<JsCoercion>,
+        ret: Box<JsCoercion>,
+    },
+    /// `JS -> Yuzu` function adapter: adapts Yuzu args (`Yuzu -> JS`) and optional `$ctx`,
+    /// invokes the JS function with `#JsError` catching and `async` / `Task` boxing, and
+    /// coerces the result (`JS -> Yuzu`).
+    FnFromJs(Box<ExternFnBoundary>),
 }
 
-/// Complete JS wrapper plan derived from a [`TirExternFn`]'s semantic type signature.
-#[derive(Clone, Debug)]
-pub(crate) struct ExternAbiPlan {
-    pub(crate) param_callbacks: Vec<Option<ExternCallbackParam>>,
+impl JsCoercion {
+    #[must_use]
+    pub(crate) const fn is_identity(&self) -> bool {
+        matches!(self, Self::Identity)
+    }
+}
+
+/// Complete JS boundary plan shared by `extern fn` declarations and JS functions returned from
+/// `extern fn`s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExternFnBoundary {
+    pub(crate) is_async: bool,
+    pub(crate) abi: EffectAbi,
+    pub(crate) param_coercions: Vec<JsCoercion>,
+    pub(crate) ret_coercion: JsCoercion,
     pub(crate) wraps_js_error: bool,
     pub(crate) throw_pass_through: ExternThrowPassThrough,
-    pub(crate) returns_task: bool,
-    pub(crate) task_wraps_js_error: bool,
-    pub(crate) task_throw_pass_through: ExternThrowPassThrough,
+}
+
+impl ExternFnBoundary {
+    #[must_use]
+    pub(crate) fn needs_fn_wrapper(&self) -> bool {
+        self.is_async
+            || self.abi == EffectAbi::WithCtx
+            || self.wraps_js_error
+            || !self.ret_coercion.is_identity()
+            || self.param_coercions.iter().any(|c| !c.is_identity())
+    }
+}
+
+fn ty_is_task(ret_ty: TyId, transparent_scopes: &[ScopeOwner], tys: &mut TyInterner) -> bool {
+    let scopes: FxIndexSet<ScopeOwner> = transparent_scopes.iter().copied().collect();
+    let ret_head = HeadExpander::transparent(&scopes).expand_static(tys, ret_ty);
+    matches!(tys.get(ret_head), TyKind::Task { .. })
+}
+
+/// Return `true` when a non-`async` `TirFn` returns `Task<T, E>` after alias and
+/// transparent-opaque head expansion.
+#[must_use]
+pub fn fn_returns_task(f: &TirFn, tys: &mut TyInterner) -> bool {
+    !f.is_async && ty_is_task(f.ret_ty, &f.transparent_scopes, tys)
 }
 
 /// Return `true` when a non-`async` `extern fn` returns `Task<T, E>` after alias and
 /// transparent-opaque head expansion.
 #[must_use]
 pub fn extern_returns_task(ef: &TirExternFn, tys: &mut TyInterner) -> bool {
-    if ef.is_async {
-        return false;
-    }
-    let scopes: FxIndexSet<ScopeOwner> = ef.transparent_scopes.iter().copied().collect();
-    let ret_head = HeadExpander::transparent(&scopes).expand_static(tys, ef.ret_ty);
-    matches!(tys.get(ret_head), TyKind::Task { .. })
+    !ef.is_async && ty_is_task(ef.ret_ty, &ef.transparent_scopes, tys)
 }
 
-/// Derive callback adapters, `#JsError` catching, and `Task` boxing plan for an `extern fn`.
+/// Derive the symmetric boundary coercion plan for an `extern fn`.
 #[must_use]
 pub(crate) fn plan_extern_fn(
     ef: &TirExternFn,
     tys: &mut TyInterner,
     interner: &Interner,
-) -> ExternAbiPlan {
+) -> ExternFnBoundary {
     let scopes: FxIndexSet<ScopeOwner> = ef.transparent_scopes.iter().copied().collect();
-    let expander = HeadExpander::transparent(&scopes);
-    let js_err_sym = interner.lookup("JsError");
+    let planner = CoercionPlanner {
+        expander: HeadExpander::transparent(&scopes),
+        js_err_sym: interner.lookup("JsError"),
+    };
+    planner.plan_fn_from_js(ef.is_async, &ef.params, ef.ret_ty, &ef.effects, tys, 0)
+}
 
-    let mut param_callbacks = vec![None; ef.params.len()];
-    for (p_idx, &pty) in ef.params.iter().enumerate() {
-        let p_head = expander.expand_static(tys, pty);
-        if let TyKind::Fn {
-            is_async: cb_async,
-            params: cb_params,
-            effects: cb_eff,
-            ..
-        } = tys.get(p_head).clone()
-        {
-            let cb_abi = cb_eff.abi();
-            if cb_async || cb_abi == EffectAbi::WithCtx {
-                param_callbacks[p_idx] = Some(ExternCallbackParam {
-                    is_async: cb_async,
-                    abi: cb_abi,
-                    param_count: cb_params.len(),
-                });
-            }
+struct CoercionPlanner<'a> {
+    expander: HeadExpander<'a>,
+    js_err_sym: Option<Symbol>,
+}
+
+impl CoercionPlanner<'_> {
+    fn plan_fn_from_js(
+        &self,
+        is_async: bool,
+        params: &[TyId],
+        ret_ty: TyId,
+        effects: &EffectRow,
+        tys: &mut TyInterner,
+        depth: usize,
+    ) -> ExternFnBoundary {
+        let param_coercions = params
+            .iter()
+            .map(|&pty| self.plan_to_js(pty, tys, depth + 1))
+            .collect();
+        let ret_coercion = self.plan_from_js(ret_ty, tys, depth + 1);
+        let (wraps_js_error, throw_pass_through) = self.effect_throw_plan(effects);
+        ExternFnBoundary {
+            is_async,
+            abi: effects.abi(),
+            param_coercions,
+            ret_coercion,
+            wraps_js_error,
+            throw_pass_through,
         }
     }
 
-    let eff_open = matches!(ef.effects.tail, EffectTail::Param(_));
-    let mut wraps_js_error = false;
-    let mut throw_pass_through = ExternThrowPassThrough::DeclaredTags(Vec::new());
-    if let Some(v) = &ef.effects.throw {
-        wraps_js_error = js_err_sym.is_some_and(|s| v.cases.contains_key(&s));
-        throw_pass_through = if eff_open || v.tail != RowTail::Closed {
-            ExternThrowPassThrough::AnyYuzuThrow
+    fn plan_to_js(&self, ty: TyId, tys: &mut TyInterner, depth: usize) -> JsCoercion {
+        if depth > MAX_COERCION_DEPTH {
+            return JsCoercion::Identity;
+        }
+        let head = self.expander.expand_static(tys, ty);
+        match tys.get(head).clone() {
+            TyKind::Task { ok, .. } => {
+                let ok_c = self.plan_to_js(ok, tys, depth + 1);
+                JsCoercion::TaskToJsPromise { ok: Box::new(ok_c) }
+            }
+            TyKind::Fn {
+                is_async,
+                params,
+                ret,
+                effects,
+            } => {
+                let abi = effects.abi();
+                let param_coercions: Vec<JsCoercion> = params
+                    .iter()
+                    .map(|&pty| self.plan_from_js(pty, tys, depth + 1))
+                    .collect();
+                let ret_coercion = self.plan_to_js(ret, tys, depth + 1);
+                if is_async
+                    || abi == EffectAbi::WithCtx
+                    || !ret_coercion.is_identity()
+                    || param_coercions.iter().any(|c| !c.is_identity())
+                {
+                    JsCoercion::FnToJs {
+                        is_async,
+                        abi,
+                        params: param_coercions,
+                        ret: Box::new(ret_coercion),
+                    }
+                } else {
+                    JsCoercion::Identity
+                }
+            }
+            _ => JsCoercion::Identity,
+        }
+    }
+
+    fn plan_from_js(&self, ty: TyId, tys: &mut TyInterner, depth: usize) -> JsCoercion {
+        if depth > MAX_COERCION_DEPTH {
+            return JsCoercion::Identity;
+        }
+        let head = self.expander.expand_static(tys, ty);
+        match tys.get(head).clone() {
+            TyKind::Task { ok, err } => {
+                let ok_c = self.plan_from_js(ok, tys, depth + 1);
+                let (wraps_js_error, throw_pass_through) = self.task_err_plan(err, tys);
+                JsCoercion::JsPromiseToTask {
+                    ok: Box::new(ok_c),
+                    wraps_js_error,
+                    throw_pass_through,
+                }
+            }
+            TyKind::Fn {
+                is_async,
+                params,
+                ret,
+                effects,
+            } => {
+                let boundary =
+                    self.plan_fn_from_js(is_async, &params, ret, &effects, tys, depth + 1);
+                if boundary.needs_fn_wrapper() {
+                    JsCoercion::FnFromJs(Box::new(boundary))
+                } else {
+                    JsCoercion::Identity
+                }
+            }
+            _ => JsCoercion::Identity,
+        }
+    }
+
+    fn effect_throw_plan(&self, effects: &EffectRow) -> (bool, ExternThrowPassThrough) {
+        let eff_open = matches!(effects.tail, EffectTail::Param(_));
+        if let Some(v) = &effects.throw {
+            let wraps = self.js_err_sym.is_some_and(|s| v.cases.contains_key(&s));
+            let pass_through = if eff_open || v.tail != RowTail::Closed {
+                ExternThrowPassThrough::AnyYuzuThrow
+            } else {
+                ExternThrowPassThrough::DeclaredTags(v.cases.keys().copied().collect())
+            };
+            (wraps, pass_through)
+        } else if eff_open {
+            (false, ExternThrowPassThrough::AnyYuzuThrow)
         } else {
-            ExternThrowPassThrough::DeclaredTags(v.cases.keys().copied().collect())
-        };
-    } else if eff_open {
-        throw_pass_through = ExternThrowPassThrough::AnyYuzuThrow;
-    }
-
-    let mut returns_task = false;
-    let mut task_wraps_js_error = false;
-    let mut task_throw_pass_through = ExternThrowPassThrough::DeclaredTags(Vec::new());
-    if !ef.is_async {
-        let ret_head = expander.expand_static(tys, ef.ret_ty);
-        if let TyKind::Task { err, .. } = tys.get(ret_head).clone() {
-            returns_task = true;
-            let err_head = expander.expand_static(tys, err);
-            match tys.get(err_head).clone() {
-                TyKind::Variant(v) => {
-                    task_wraps_js_error = js_err_sym.is_some_and(|s| v.cases.contains_key(&s));
-                    task_throw_pass_through = if v.tail != RowTail::Closed {
-                        ExternThrowPassThrough::AnyYuzuThrow
-                    } else {
-                        ExternThrowPassThrough::DeclaredTags(v.cases.keys().copied().collect())
-                    };
-                }
-                TyKind::Param(_) => {
-                    task_throw_pass_through = ExternThrowPassThrough::AnyYuzuThrow;
-                }
-                _ => {}
-            }
+            (false, ExternThrowPassThrough::DeclaredTags(Vec::new()))
         }
     }
 
-    ExternAbiPlan {
-        param_callbacks,
-        wraps_js_error,
-        throw_pass_through,
-        returns_task,
-        task_wraps_js_error,
-        task_throw_pass_through,
+    fn task_err_plan(&self, err: TyId, tys: &mut TyInterner) -> (bool, ExternThrowPassThrough) {
+        let err_head = self.expander.expand_static(tys, err);
+        match tys.get(err_head).clone() {
+            TyKind::Variant(v) => {
+                let wraps = self.js_err_sym.is_some_and(|s| v.cases.contains_key(&s));
+                let pass_through = if v.tail != RowTail::Closed {
+                    ExternThrowPassThrough::AnyYuzuThrow
+                } else {
+                    ExternThrowPassThrough::DeclaredTags(v.cases.keys().copied().collect())
+                };
+                (wraps, pass_through)
+            }
+            TyKind::Param(_) => (false, ExternThrowPassThrough::AnyYuzuThrow),
+            _ => (false, ExternThrowPassThrough::DeclaredTags(Vec::new())),
+        }
     }
 }
 
@@ -137,7 +261,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_extern_fn_computes_callbacks_js_error_and_aliased_task() {
+    fn plan_extern_fn_computes_symmetric_coercions_for_tasks_callbacks_and_returned_fns() {
         let mut interner = Interner::new();
         let mut tys = TyInterner::new();
 
@@ -190,11 +314,11 @@ mod tests {
             args: Vec::new(),
         });
 
-        // Callback parameter `async (Int) -> Int`
+        // Callback parameter `(Int) -> FetchTask` (non-async Task-returning callback)
         let cb_ty = tys.alloc(TyKind::Fn {
-            is_async: true,
+            is_async: false,
             params: vec![tys.int],
-            ret: tys.int,
+            ret: alias_task,
             effects: EffectRow::pure(),
         });
 
@@ -207,7 +331,7 @@ mod tests {
             visibility: Visibility::Public,
             is_async: false,
             abi: EffectAbi::Pure,
-            params: vec![tys.string, cb_ty],
+            params: vec![alias_task, cb_ty],
             ret_ty: alias_task,
             effects: EffectRow::new(
                 None,
@@ -219,26 +343,95 @@ mod tests {
 
         assert!(extern_returns_task(&ef, &mut tys));
         let plan = plan_extern_fn(&ef, &mut tys, &interner);
-        assert_eq!(plan.param_callbacks.len(), 2);
-        assert!(plan.param_callbacks[0].is_none());
+        assert_eq!(plan.param_coercions.len(), 2);
         assert_eq!(
-            plan.param_callbacks[1],
-            Some(ExternCallbackParam {
-                is_async: true,
+            plan.param_coercions[0],
+            JsCoercion::TaskToJsPromise {
+                ok: Box::new(JsCoercion::Identity),
+            }
+        );
+        assert_eq!(
+            plan.param_coercions[1],
+            JsCoercion::FnToJs {
+                is_async: false,
                 abi: EffectAbi::Pure,
-                param_count: 1,
-            })
+                params: vec![JsCoercion::Identity],
+                ret: Box::new(JsCoercion::TaskToJsPromise {
+                    ok: Box::new(JsCoercion::Identity),
+                }),
+            }
         );
         assert!(plan.wraps_js_error);
         assert_eq!(
             plan.throw_pass_through,
             ExternThrowPassThrough::DeclaredTags(vec![js_err])
         );
-        assert!(plan.returns_task);
-        assert!(plan.task_wraps_js_error);
         assert_eq!(
-            plan.task_throw_pass_through,
-            ExternThrowPassThrough::DeclaredTags(vec![js_err, io_err])
+            plan.ret_coercion,
+            JsCoercion::JsPromiseToTask {
+                ok: Box::new(JsCoercion::Identity),
+                wraps_js_error: true,
+                throw_pass_through: ExternThrowPassThrough::DeclaredTags(vec![js_err, io_err]),
+            }
+        );
+
+        // Returned async function with `#JsError` produces `FnFromJs`; pure sync function collapses to `Identity`.
+        let mut ret_fn_throw = fx_index_map();
+        ret_fn_throw.insert(js_err, Some(tys.string));
+        let returned_async_fn_ty = tys.alloc(TyKind::Fn {
+            is_async: true,
+            params: vec![tys.int],
+            ret: tys.int,
+            effects: EffectRow::new(
+                None,
+                Some(VariantRow::closed(ret_fn_throw)),
+                EffectTail::Closed,
+            ),
+        });
+        let make_async_ef = TirExternFn {
+            def_id: DefId(2),
+            name: fn_name,
+            visibility: Visibility::Public,
+            is_async: false,
+            abi: EffectAbi::Pure,
+            params: Vec::new(),
+            ret_ty: returned_async_fn_ty,
+            effects: EffectRow::pure(),
+            transparent_scopes: vec![file_scope],
+        };
+        let make_async_plan = plan_extern_fn(&make_async_ef, &mut tys, &interner);
+        assert_eq!(
+            make_async_plan.ret_coercion,
+            JsCoercion::FnFromJs(Box::new(ExternFnBoundary {
+                is_async: true,
+                abi: EffectAbi::Pure,
+                param_coercions: vec![JsCoercion::Identity],
+                ret_coercion: JsCoercion::Identity,
+                wraps_js_error: true,
+                throw_pass_through: ExternThrowPassThrough::DeclaredTags(vec![js_err]),
+            }))
+        );
+
+        let pure_fn_ty = tys.alloc(TyKind::Fn {
+            is_async: false,
+            params: vec![tys.int],
+            ret: tys.int,
+            effects: EffectRow::pure(),
+        });
+        let make_pure_ef = TirExternFn {
+            def_id: DefId(3),
+            name: fn_name,
+            visibility: Visibility::Public,
+            is_async: false,
+            abi: EffectAbi::Pure,
+            params: Vec::new(),
+            ret_ty: pure_fn_ty,
+            effects: EffectRow::pure(),
+            transparent_scopes: vec![file_scope],
+        };
+        assert_eq!(
+            plan_extern_fn(&make_pure_ef, &mut tys, &interner).ret_coercion,
+            JsCoercion::Identity
         );
     }
 }

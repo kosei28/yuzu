@@ -22,7 +22,7 @@ pub mod printer;
 pub mod runtime_assets;
 
 pub use ast::{JsExpr, JsImport, JsImportKind, JsModule, JsStmt};
-pub use extern_abi::extern_returns_task;
+pub use extern_abi::{extern_returns_task, fn_returns_task};
 pub use hygiene::{HygieneScope, is_js_reserved, sanitize_ident};
 pub use link::{ProjectLinkPlan, plan_project_links, relative_posix_path};
 pub use lower::{

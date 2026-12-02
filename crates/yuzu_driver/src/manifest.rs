@@ -89,6 +89,15 @@ pub fn load_manifest(path: &Path) -> Result<LoadedManifest, Diagnostic> {
             ),
         ));
     }
+    if manifest.src_dir.trim().is_empty() || manifest.out_dir.trim().is_empty() {
+        return Err(Diagnostic::error(
+            ErrorCode::E0002,
+            format!(
+                "invalid `yuzu.json` at `{}`: `srcDir` and `outDir` must be non-empty strings",
+                path.display()
+            ),
+        ));
+    }
     let root_dir = path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -120,6 +129,17 @@ mod tests {
         let ok = load_manifest(&path).expect("minimal manifest must succeed");
         assert_eq!(ok.manifest.src_dir, "src");
         assert_eq!(ok.manifest.out_dir, "dist");
+
+        for bad in [
+            r#"{ "name": "demo", "version": "0.1.0", "srcDir": "" }"#,
+            r#"{ "name": "demo", "version": "0.1.0", "srcDir": "   " }"#,
+            r#"{ "name": "demo", "version": "0.1.0", "outDir": "" }"#,
+            r#"{ "name": "demo", "version": "0.1.0", "outDir": "\t " }"#,
+        ] {
+            let _ = fs::write(&path, bad);
+            let err = load_manifest(&path).expect_err("empty/blank srcDir/outDir must fail");
+            assert_eq!(err.code, ErrorCode::E0002);
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

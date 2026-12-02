@@ -5,7 +5,7 @@ use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index
 use yuzu_hir::Visibility;
 use yuzu_ty::{DefId, ScopeOwner, TirExternFn, TirFn, TirItem, TirReexport, TyInterner};
 
-use crate::extern_abi::extern_returns_task;
+use crate::extern_abi::{extern_returns_task, fn_returns_task};
 use crate::hygiene::sanitize_ident;
 
 /// Reserved output subdirectory holding emitted `_std/*.mjs` runtime helpers.
@@ -28,8 +28,8 @@ pub fn private_export_name(def_id: DefId) -> String {
 /// Return `true` when a root-level `TirFn` emits both an internal `$yuzu_async_<id>` binding
 /// (for Yuzu callers) and a public JS `export async function` Promise wrapper.
 #[must_use]
-pub fn is_dual_exported_fn(f: &TirFn) -> bool {
-    f.visibility == Visibility::Public && f.is_async
+pub fn is_dual_exported_fn(f: &TirFn, tys: &mut TyInterner) -> bool {
+    f.visibility == Visibility::Public && (f.is_async || fn_returns_task(f, tys))
 }
 
 /// Return `true` when a root-level `TirExternFn` emits both an internal `$yuzu_async_<id>` binding
@@ -79,7 +79,7 @@ impl ModuleNames {
                 }
                 TirItem::Fn(f) => {
                     let seg = sanitize_ident(interner.resolve(f.name));
-                    if is_dual_exported_fn(f) {
+                    if is_dual_exported_fn(f, tys) {
                         names.used.insert(seg);
                         let internal = names.alloc_unique(async_internal_export_name(f.def_id));
                         names.def_names.insert(f.def_id, internal);
