@@ -12,18 +12,17 @@
 
 mod abi;
 pub mod comptime_api;
-pub mod const_order;
 pub mod infer;
 mod json_spec;
+pub mod reflect;
 pub mod tir;
 pub mod ty;
 pub mod unify;
 
 pub use comptime_api::{
     ComptimeEngine, ComptimeEnv, ComptimeHost, ComptimeValue, FuelBudget, NoopComptimeEngine,
-    SpecializeKey, SpecializeReserve, SpecializedFnInfo,
+    canonicalize_bigint_str,
 };
-pub use const_order::{ModuleConstOrder, analyze_module_consts};
 pub use infer::{
     CheckOutput, check_module, check_module_with_comptime, check_project,
     check_project_with_comptime,

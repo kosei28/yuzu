@@ -6,6 +6,7 @@ use yuzu_hir::*;
 use yuzu_resolve::{DefId, LocalId, Res, StdBuiltinFn};
 
 use crate::comptime_api::{ComptimeHost, ComptimeValue};
+use crate::reflect::{eval_type_fields, eval_type_inner, eval_type_variants};
 use crate::tir::*;
 use crate::ty::{EffectRow, RecordRow, RowTail, TyId, TyKind, VariantRow};
 
@@ -24,40 +25,36 @@ impl Checker<'_> {
             )
     }
 
-    pub(super) fn eval_comptime_expr(
+    pub(super) fn eval_comptime_tir(
         &mut self,
-        expr_id: ExprId,
+        expr: &TirExpr,
         call_span: Span,
     ) -> Option<ComptimeValue> {
-        self.ensure_ctfe_deps_checked_for_expr(expr_id);
-        let file = self.hir.file;
+        self.ensure_tir_deps_checked(expr);
         let env = self.body.comptime_env.clone();
-        self.with_comptime(|comptime, host| {
-            comptime.eval_expr(host, file, expr_id, &env, call_span)
-        })
+        self.with_comptime(|comptime, host| comptime.eval_tir(host, expr, &env, call_span))
     }
 
-    pub(super) fn try_eval_comptime_expr_silent(
+    pub(super) fn try_eval_comptime_tir_silent(
         &mut self,
-        expr_id: ExprId,
+        expr: &TirExpr,
         call_span: Span,
     ) -> Option<ComptimeValue> {
-        self.ensure_ctfe_deps_checked_for_expr(expr_id);
+        self.ensure_tir_deps_checked(expr);
         let mut scratch_diags = Vec::new();
         let mut host = ComptimeHost {
-            hirs: self.hirs,
+            tir_fns: &self.state.ctfe_fns,
+            tir_consts: &self.state.ctfe_consts,
+            def_tys: &self.state.def_tys,
             resolved: self.resolved,
             tys: &mut self.state.tys,
             interner: self.interner,
             transparent_scopes: &self.body.transparent_scopes,
-            shorthand_record_exprs: &self.state.shorthand_record_exprs,
-            checking_defs: &self.decls.checking_defs,
             diagnostics: &mut scratch_diags,
         };
-        let val = self.comptime.eval_expr_speculative(
+        let val = self.comptime.eval_tir_speculative(
             &mut host,
-            self.hir.file,
-            expr_id,
+            expr,
             &self.body.comptime_env,
             call_span,
         )?;
@@ -108,13 +105,19 @@ impl Checker<'_> {
                     }
                     let span = self.hir.source_map.expr_span(expr_id);
                     let arg0 = args[0];
-                    if !self.validate_comptime_type_arg(arg0, span) {
+                    let Some(inner_target) = self.eval_comptime_type_arg(arg0, span) else {
                         return Some(self.state.tys.error);
-                    }
-                    match self.eval_comptime_expr(expr_id, span) {
-                        Some(ComptimeValue::TypeVal(ty)) => Some(ty),
-                        _ => Some(self.state.tys.error),
-                    }
+                    };
+                    Some(
+                        eval_type_inner(
+                            &mut self.state.tys,
+                            self.interner,
+                            inner_target,
+                            span,
+                            &mut self.state.diagnostics,
+                        )
+                        .unwrap_or(self.state.tys.error),
+                    )
                 } else {
                     None
                 }
@@ -158,10 +161,6 @@ impl Checker<'_> {
                     .tys
                     .alloc(TyKind::Variant(VariantRow::closed(cases)))
             }
-            ComptimeValue::Opaque { def_id, .. } => self.state.tys.alloc(TyKind::Opaque {
-                def_id: *def_id,
-                args: Vec::new(),
-            }),
             ComptimeValue::TypeVal(_)
             | ComptimeValue::FieldMeta { .. }
             | ComptimeValue::VariantMeta { .. } => self.state.tys.error,
@@ -323,43 +322,6 @@ impl Checker<'_> {
                 },
                 _ => self.ctfe_value_mismatch_tir(ty, "String", span),
             },
-            ComptimeValue::Opaque { def_id, inner } => {
-                // Verify outer nominal opaque DefId matches, then unwrap ONE opaque layer
-                // and validate `inner` against that layer's underlying type.
-                let mut cur = ty;
-                for _ in 0..64 {
-                    cur = self.unify.resolve(&self.state.tys, cur);
-                    if let TyKind::Alias { def_id: aid, args } = self.state.tys.get(cur).clone()
-                        && let Some(info) = self.state.tys.alias_defs.get(&aid).cloned()
-                    {
-                        cur = self
-                            .state
-                            .tys
-                            .substitute(info.target, &info.type_params, &args);
-                    } else {
-                        break;
-                    }
-                }
-                if let TyKind::Opaque {
-                    def_id: exp_id,
-                    args,
-                } = self.state.tys.get(cur).clone()
-                    && exp_id == def_id
-                    && let Some(info) = self.state.tys.opaque_defs.get(&def_id).cloned()
-                {
-                    let inner_ty =
-                        self.state
-                            .tys
-                            .substitute(info.underlying, &info.type_params, &args);
-                    let mut inner_tir = self.comptime_value_to_tir(*inner, inner_ty, span);
-                    if !matches!(inner_tir.kind, TirExprKind::Error) {
-                        inner_tir.ty = ty;
-                    }
-                    inner_tir
-                } else {
-                    self.ctfe_value_mismatch_tir(ty, "Opaque", span)
-                }
-            }
             ComptimeValue::Tuple(xs) => match repr_kind {
                 TyKind::Tuple(ts) if ts.len() == xs.len() => {
                     let elems = xs
@@ -466,14 +428,46 @@ impl Checker<'_> {
         }
     }
 
-    /// Validate that `expr_id` is a statically safe compile-time `type` expression so untyped
-    /// runtime conditionals or arbitrary expressions cannot smuggle opaque-boundary violations
-    /// into CTFE through `Type::*` reflection builtins.
-    pub(super) fn validate_comptime_type_arg(&mut self, expr_id: ExprId, call_span: Span) -> bool {
+    /// Validate and evaluate a compile-time `type` expression (type parameter, type local,
+    /// `f.ty` / `v.payloadTy`, `Type::inner(...)`, or `comptime if`) directly to a concrete [`TyId`].
+    pub(super) fn eval_comptime_type_arg(
+        &mut self,
+        expr_id: ExprId,
+        call_span: Span,
+    ) -> Option<TyId> {
         let expr_span = self.hir.source_map.expr_span(expr_id);
         match &self.hir.exprs[expr_id] {
             Expr::Path(_) => match self.rf.expr_res.get(&expr_id).copied() {
-                Some(Res::TypeParam(_) | Res::Local(_)) => true,
+                Some(Res::TypeParam(tp_id)) => {
+                    if let Some(&ty) = self.body.comptime_env.type_params.get(&tp_id) {
+                        Some(ty)
+                    } else {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0503,
+                                "unresolved `comptime` type parameter",
+                            )
+                            .with_primary_label(
+                                expr_span,
+                                "type parameter has no concrete type here",
+                            ),
+                        );
+                        None
+                    }
+                }
+                Some(Res::Local(lid)) => match self.body.comptime_env.locals.get(&lid) {
+                    Some(ComptimeValue::TypeVal(ty)) => Some(*ty),
+                    _ => {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0510,
+                                "expected compile-time `type` value",
+                            )
+                            .with_primary_label(expr_span, "expected compile-time `type`"),
+                        );
+                        None
+                    }
+                },
                 _ => {
                     self.state.diagnostics.push(
                         Diagnostic::error(
@@ -482,14 +476,52 @@ impl Checker<'_> {
                         )
                         .with_primary_label(expr_span, "expected compile-time `type`"),
                     );
-                    false
+                    None
                 }
             },
-            Expr::Field { base, .. } => {
+            Expr::Field { base, field } => {
                 if matches!(self.hir.exprs[*base], Expr::Path(_))
-                    && matches!(self.rf.expr_res.get(base), Some(Res::Local(_)))
+                    && let Some(&Res::Local(lid)) = self.rf.expr_res.get(base)
                 {
-                    true
+                    let fname = self.interner.resolve(*field);
+                    match (self.body.comptime_env.locals.get(&lid), fname) {
+                        (Some(ComptimeValue::FieldMeta { ty, .. }), "ty") => Some(*ty),
+                        (
+                            Some(ComptimeValue::VariantMeta {
+                                payload_ty: Some(ty),
+                                ..
+                            }),
+                            "payloadTy",
+                        ) => Some(*ty),
+                        (
+                            Some(ComptimeValue::VariantMeta {
+                                tag,
+                                payload_ty: None,
+                                ..
+                            }),
+                            "payloadTy",
+                        ) => {
+                            let tag = tag.clone();
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0510,
+                                    format!("variant `#{tag}` has no payload type"),
+                                )
+                                .with_primary_label(expr_span, "no payload on variant"),
+                            );
+                            None
+                        }
+                        _ => {
+                            self.state.diagnostics.push(
+                                Diagnostic::error(
+                                    ErrorCode::E0510,
+                                    "expected compile-time `type` metadata field (`f.ty` or `v.payloadTy`)",
+                                )
+                                .with_primary_label(expr_span, "expected compile-time `type`"),
+                            );
+                            None
+                        }
+                    }
                 } else {
                     self.state.diagnostics.push(
                         Diagnostic::error(
@@ -498,7 +530,7 @@ impl Checker<'_> {
                         )
                         .with_primary_label(expr_span, "expected compile-time `type`"),
                     );
-                    false
+                    None
                 }
             }
             Expr::Call { callee, args, .. } => {
@@ -516,10 +548,17 @@ impl Checker<'_> {
                             )
                             .with_primary_label(expr_span, "argument count mismatch"),
                         );
-                        return false;
+                        return None;
                     }
                     let inner_arg = args[0];
-                    self.validate_comptime_type_arg(inner_arg, call_span)
+                    let target = self.eval_comptime_type_arg(inner_arg, call_span)?;
+                    eval_type_inner(
+                        &mut self.state.tys,
+                        self.interner,
+                        target,
+                        expr_span,
+                        &mut self.state.diagnostics,
+                    )
                 } else {
                     self.state.diagnostics.push(
                         Diagnostic::error(
@@ -528,7 +567,7 @@ impl Checker<'_> {
                         )
                         .with_primary_label(expr_span, "expected compile-time `type`"),
                     );
-                    false
+                    None
                 }
             }
             Expr::Block {
@@ -536,7 +575,7 @@ impl Checker<'_> {
                 tail: Some(t),
             } if stmts.is_empty() => {
                 let t = *t;
-                self.validate_comptime_type_arg(t, call_span)
+                self.eval_comptime_type_arg(t, call_span)
             }
             Expr::If {
                 is_comptime: true,
@@ -547,13 +586,11 @@ impl Checker<'_> {
                 let cond_id = *cond;
                 let then_id = *then_branch;
                 let else_id = *else_branch;
-                let Some(take_then) = self.eval_typed_comptime_bool(cond_id, call_span) else {
-                    return false;
-                };
+                let take_then = self.eval_typed_comptime_bool(cond_id, call_span)?;
                 if take_then {
-                    self.validate_comptime_type_arg(then_id, call_span)
+                    self.eval_comptime_type_arg(then_id, call_span)
                 } else if let Some(eb) = else_id {
-                    self.validate_comptime_type_arg(eb, call_span)
+                    self.eval_comptime_type_arg(eb, call_span)
                 } else {
                     self.state.diagnostics.push(
                         Diagnostic::error(
@@ -562,7 +599,7 @@ impl Checker<'_> {
                         )
                         .with_primary_label(expr_span, "missing `else` branch"),
                     );
-                    false
+                    None
                 }
             }
             _ => {
@@ -573,7 +610,7 @@ impl Checker<'_> {
                     )
                     .with_primary_label(expr_span, "expected compile-time `type`"),
                 );
-                false
+                None
             }
         }
     }
@@ -670,7 +707,7 @@ impl Checker<'_> {
                 if let TirExprKind::Literal(Literal::Bool(b)) = tir_cond.kind {
                     return Some(b);
                 }
-                let val = self.eval_comptime_expr(expr_id, call_span)?;
+                let val = self.eval_comptime_tir(&tir_cond, call_span)?;
                 match val {
                     ComptimeValue::Bool(b) => Some(b),
                     _ => {
@@ -706,21 +743,15 @@ impl Checker<'_> {
 
         // Branch pruning: ONLY check and emit the taken branch!
         if take_then {
-            let prev_sb = self.body.structural_body_expr.replace(then_branch);
-            let res = match expected {
-                Some(exp) => self.check_expr(then_branch, exp),
-                None => self.synth_expr(then_branch),
-            };
-            self.body.structural_body_expr = prev_sb;
-            res
+            self.with_structural_body(Some(then_branch), |this| match expected {
+                Some(exp) => this.check_expr(then_branch, exp),
+                None => this.synth_expr(then_branch),
+            })
         } else if let Some(else_id) = else_branch {
-            let prev_sb = self.body.structural_body_expr.replace(else_id);
-            let res = match expected {
-                Some(exp) => self.check_expr(else_id, exp),
-                None => self.synth_expr(else_id),
-            };
-            self.body.structural_body_expr = prev_sb;
-            res
+            self.with_structural_body(Some(else_id), |this| match expected {
+                Some(exp) => this.check_expr(else_id, exp),
+                None => this.synth_expr(else_id),
+            })
         } else {
             if let Some(exp) = expected {
                 self.unify(exp, self.state.tys.unit, span);
@@ -760,6 +791,10 @@ impl Checker<'_> {
                         ))
                     ) =>
             {
+                let builtin = match self.rf.expr_res.get(callee) {
+                    Some(Res::StdFn(b)) => *b,
+                    _ => return Some(None),
+                };
                 let expr_span = self.hir.source_map.expr_span(expr_id);
                 if args.len() != 1 {
                     self.state.diagnostics.push(
@@ -772,23 +807,27 @@ impl Checker<'_> {
                     return Some(None);
                 }
                 let arg0 = args[0];
-                if !self.validate_comptime_type_arg(arg0, call_span) {
+                let Some(target_ty) = self.eval_comptime_type_arg(arg0, call_span) else {
                     return Some(None);
-                }
-                match self.eval_comptime_expr(expr_id, call_span) {
-                    Some(ComptimeValue::Array(elems)) => Some(Some(elems)),
-                    Some(_) => {
-                        self.state.diagnostics.push(
-                            Diagnostic::error(
-                                ErrorCode::E0503,
-                                "`comptime for` iterable must evaluate to a compile-time `Array`",
-                            )
-                            .with_primary_label(expr_span, "expected compile-time `Array`"),
-                        );
-                        Some(None)
-                    }
-                    None => Some(None),
-                }
+                };
+                let elems = match builtin {
+                    StdBuiltinFn::TypeFields => eval_type_fields(
+                        &mut self.state.tys,
+                        self.interner,
+                        target_ty,
+                        expr_span,
+                        &mut self.state.diagnostics,
+                    ),
+                    StdBuiltinFn::TypeVariants => eval_type_variants(
+                        &mut self.state.tys,
+                        self.interner,
+                        target_ty,
+                        expr_span,
+                        &mut self.state.diagnostics,
+                    ),
+                    _ => None,
+                };
+                Some(elems)
             }
             _ => None,
         }
@@ -817,19 +856,18 @@ impl Checker<'_> {
                 // (e.g. `Secret::T`) are strictly enforced and preserved across loop unrolling.
                 let elem_var = self.unify.fresh_var(&mut self.state.tys);
                 let expected_arr = self.state.tys.alloc(TyKind::Array(elem_var));
-                if self
-                    .check_pure_comptime_expr(iter, expected_arr, "`comptime for` iterable")
-                    .is_none()
-                {
+                let Some(tir_iter) =
+                    self.check_pure_comptime_expr(iter, expected_arr, "`comptime for` iterable")
+                else {
                     return TirStmt::Expr(TirExpr {
                         ty: self.state.tys.unit,
                         span,
                         kind: TirExprKind::Error,
                     });
-                }
+                };
                 let static_elem_ty = self.unify.normalize(&mut self.state.tys, elem_var);
 
-                let Some(val) = self.eval_comptime_expr(iter, span) else {
+                let Some(val) = self.eval_comptime_tir(&tir_iter, span) else {
                     return TirStmt::Expr(TirExpr {
                         ty: self.state.tys.unit,
                         span,
@@ -983,7 +1021,7 @@ impl Checker<'_> {
                 all_ok = false;
                 continue;
             };
-            if let Some(v) = self.eval_comptime_expr(arg_id, arg_expr.span) {
+            if let Some(v) = self.eval_comptime_tir(&arg_expr, arg_expr.span) {
                 arg_vals.push(v);
             } else {
                 all_ok = false;
@@ -997,7 +1035,7 @@ impl Checker<'_> {
             };
         }
 
-        self.ensure_ctfe_deps_checked_for_def(def_id);
+        self.ensure_def_tir_checked(def_id);
 
         let eval_res = self.with_comptime(|comptime, host| {
             comptime.eval_comptime_fn(host, def_id, &arg_vals, span)

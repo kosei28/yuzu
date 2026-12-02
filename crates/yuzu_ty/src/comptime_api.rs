@@ -1,15 +1,36 @@
 //! Dependency-Inversion (DIP) contract between `yuzu_ty` and `yuzu_comptime`.
 //!
-//! `yuzu_ty` defines [`ComptimeEngine`], [`ComptimeValue`], [`FuelBudget`], and specialization
-//! cache keys here without depending on `yuzu_comptime`. `yuzu_comptime` implements
-//! [`ComptimeEngine`], and `yuzu_driver` injects it at compilation time.
+//! `yuzu_ty` defines [`ComptimeEngine`], [`ComptimeValue`], [`ComptimeHost`], and [`FuelBudget`]
+//! here without depending on `yuzu_comptime`. `yuzu_comptime` implements [`ComptimeEngine`] by
+//! directly evaluating already type-checked TIR nodes, and `yuzu_driver` injects it.
 
 use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, Span, Symbol, fx_index_map};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
-use yuzu_hir::{ExprId, ModuleHir};
 use yuzu_resolve::{DefId, LocalId, ResolvedProject, ScopeOwner, TypeParamId};
 
+use crate::tir::{TirConst, TirExpr, TirFn};
 use crate::ty::{CanonTy, EffectAbi, EffectRow, TyId, TyInterner};
+
+/// Canonicalize a base-10 integer string (`"-0"` / `"+000"` -> `"0"`, `"-0042"` -> `"-42"`).
+#[must_use]
+pub fn canonicalize_bigint_str(raw: &str) -> String {
+    let s = raw.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let digits = rest.trim_start_matches('0');
+    if digits.is_empty() {
+        "0".to_owned()
+    } else if neg {
+        format!("-{digits}")
+    } else {
+        digits.to_owned()
+    }
+}
 
 /// Deterministic fuel and recursion limits preventing non-termination during `comptime`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -50,8 +71,8 @@ impl FuelBudget {
     }
 }
 
-/// Compile-time value produced by CTFE and `std:type` reflection (`docs/design/comptime.md §2.1`).
-#[derive(Clone, Debug, PartialEq)]
+/// Compile-time value produced by CTFE and `std:type` reflection.
+#[derive(Clone, Debug)]
 pub enum ComptimeValue {
     Unit,
     Bool(bool),
@@ -67,11 +88,6 @@ pub enum ComptimeValue {
         tag: Symbol,
         payload: Option<Box<ComptimeValue>>,
     },
-    /// Constant value wrapped in an `opaque type` (erased to `inner` in JS).
-    Opaque {
-        def_id: DefId,
-        inner: Box<ComptimeValue>,
-    },
     /// First-class compile-time type value (`comptime T: type`, erased in JS).
     TypeVal(TyId),
     /// Metadata returned by `Type::fields(T)`.
@@ -85,6 +101,52 @@ pub enum ComptimeValue {
         has_payload: bool,
         payload_ty: Option<TyId>,
     },
+}
+
+impl PartialEq for ComptimeValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unit, Self::Unit) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a == b,
+            (Self::BigInt(a), Self::BigInt(b)) => {
+                canonicalize_bigint_str(a) == canonicalize_bigint_str(b)
+            }
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Tuple(a), Self::Tuple(b)) | (Self::Array(a), Self::Array(b)) => a == b,
+            (Self::Record(a), Self::Record(b)) => {
+                a.len() == b.len() && a.iter().all(|(k, v)| b.get(k) == Some(v))
+            }
+            (
+                Self::Variant {
+                    tag: t1,
+                    payload: p1,
+                },
+                Self::Variant {
+                    tag: t2,
+                    payload: p2,
+                },
+            ) => t1 == t2 && p1 == p2,
+            (Self::TypeVal(a), Self::TypeVal(b)) => a == b,
+            (Self::FieldMeta { name: n1, ty: t1 }, Self::FieldMeta { name: n2, ty: t2 }) => {
+                n1 == n2 && t1 == t2
+            }
+            (
+                Self::VariantMeta {
+                    tag: t1,
+                    has_payload: h1,
+                    payload_ty: p1,
+                },
+                Self::VariantMeta {
+                    tag: t2,
+                    has_payload: h2,
+                    payload_ty: p2,
+                },
+            ) => t1 == t2 && h1 == h2 && p1 == p2,
+            _ => false,
+        }
+    }
 }
 
 /// Compile-time variable and type-parameter environment active during specialization.
@@ -104,9 +166,9 @@ impl ComptimeEnv {
     }
 }
 
-/// Canonical cache key for on-demand specializations (`docs/design/comptime.md §3`).
+/// Canonical cache key for on-demand specializations managed by `yuzu_ty`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SpecializeKey {
+pub(crate) enum SpecializeKey {
     /// User-defined `fn<comptime T: type>(...)` specialized on concrete canonical type args per file.
     UserFn(FileId, DefId, Vec<CanonTy>),
     /// `Json::decode<T>(raw: String)` top-level entry wrapper per file and active visibility scope.
@@ -121,30 +183,93 @@ pub enum SpecializeKey {
 
 /// Cached signature and generated `DefId` of a specialized function (supports Tie-the-knot recursion).
 #[derive(Clone, Debug)]
-pub struct SpecializedFnInfo {
-    pub spec_def_id: DefId,
-    pub name: Symbol,
-    pub params: Vec<TyId>,
-    pub ret: TyId,
-    pub effects: EffectRow,
-    pub abi: EffectAbi,
+pub(crate) struct SpecializedFnInfo {
+    pub(crate) spec_def_id: DefId,
+    pub(crate) name: Symbol,
+    pub(crate) params: Vec<TyId>,
+    pub(crate) ret: TyId,
+    pub(crate) effects: EffectRow,
+    pub(crate) abi: EffectAbi,
     /// `true` while the body is still being specialized (Tie-the-knot cycle guard).
-    pub in_progress: bool,
+    pub(crate) in_progress: bool,
     /// `true` if the template declared an explicit `! { ... }` effect clause (stub effects are exact).
-    pub has_explicit_effects: bool,
+    pub(crate) has_explicit_effects: bool,
+}
+
+/// Outcome of reserving a specialization slot in [`SpecializationCache`].
+#[derive(Clone, Debug)]
+pub(crate) enum SpecializeReserve {
+    /// Already specialized (or currently in-progress for Tie-the-knot recursion).
+    Hit(SpecializedFnInfo),
+    /// Newly reserved slot within `max_specializations`; caller should specialize & call `record`.
+    Reserved,
+    /// Exceeded `max_specializations` (`E0504` diagnostic already emitted).
+    LimitExceeded,
+}
+
+/// Bounded specialization memoization cache owned by `yuzu_ty::ProjectTypeState`.
+#[derive(Clone, Debug)]
+pub(crate) struct SpecializationCache {
+    entries: FxIndexMap<SpecializeKey, SpecializedFnInfo>,
+    max_specializations: u32,
+}
+
+impl SpecializationCache {
+    pub(crate) fn new(max_specializations: u32) -> Self {
+        Self {
+            entries: fx_index_map(),
+            max_specializations,
+        }
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        key: &SpecializeKey,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> SpecializeReserve {
+        if let Some(existing) = self.entries.get(key) {
+            return SpecializeReserve::Hit(existing.clone());
+        }
+        let count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        if count >= self.max_specializations {
+            diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0504,
+                    format!(
+                        "comptime specialization limit ({}) exceeded (possible infinite generic expansion)",
+                        self.max_specializations
+                    ),
+                )
+                .with_primary_label(span, "specialization limit exceeded here"),
+            );
+            return SpecializeReserve::LimitExceeded;
+        }
+        SpecializeReserve::Reserved
+    }
+
+    pub(crate) fn record(&mut self, key: SpecializeKey, info: SpecializedFnInfo) {
+        self.entries.insert(key, info);
+    }
+
+    pub(crate) fn remove(&mut self, key: &SpecializeKey) {
+        self.entries.shift_remove(key);
+    }
+
+    pub(crate) fn get(&self, key: &SpecializeKey) -> Option<SpecializedFnInfo> {
+        self.entries.get(key).cloned()
+    }
 }
 
 /// Host compiler context passed from `yuzu_ty::Checker` into [`ComptimeEngine`] methods.
 pub struct ComptimeHost<'a> {
-    pub hirs: &'a FxIndexMap<FileId, &'a ModuleHir>,
+    pub tir_fns: &'a FxIndexMap<DefId, TirFn>,
+    pub tir_consts: &'a FxIndexMap<DefId, TirConst>,
+    pub def_tys: &'a FxIndexMap<DefId, TyId>,
     pub resolved: &'a ResolvedProject,
     pub tys: &'a mut TyInterner,
     pub interner: &'a mut Interner,
     pub transparent_scopes: &'a FxIndexSet<ScopeOwner>,
-    /// 1-field shorthand record expressions (`{ ident }`) disambiguated by type checking.
-    pub shorthand_record_exprs: &'a FxIndexMap<(FileId, ExprId), Symbol>,
-    /// Same-file `DefId`s currently being type-checked (prevents dead-branch `const_cache` poisoning).
-    pub checking_defs: &'a FxIndexSet<DefId>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
 }
 
@@ -154,20 +279,9 @@ impl std::fmt::Debug for ComptimeHost<'_> {
     }
 }
 
-/// Outcome of reserving a specialization slot in [`ComptimeEngine::reserve_specialization`].
-#[derive(Clone, Debug)]
-pub enum SpecializeReserve {
-    /// Already specialized (or currently in-progress for Tie-the-knot recursion).
-    Hit(SpecializedFnInfo),
-    /// Newly reserved slot within `max_specializations`; caller should specialize & call `record_specialization`.
-    Reserved,
-    /// Exceeded `max_specializations` (`E0504` diagnostic already emitted).
-    LimitExceeded,
-}
-
 /// Inversion-of-control trait implemented by `yuzu_comptime` and invoked on demand by `yuzu_ty`.
 pub trait ComptimeEngine {
-    /// Evaluate a `comptime fn` invocation `def_id(args...)` deterministically under fuel limits.
+    /// Evaluate a `comptime fn` (or pure `fn`) invocation `def_id(args...)` under fuel limits.
     fn eval_comptime_fn(
         &mut self,
         host: &mut ComptimeHost<'_>,
@@ -176,65 +290,39 @@ pub trait ComptimeEngine {
         call_span: Span,
     ) -> Option<ComptimeValue>;
 
-    /// Evaluate a compile-time expression (e.g. `comptime if` cond, `comptime for` iter, `comptime fn` arg).
-    fn eval_expr(
+    /// Evaluate a type-checked [`TirExpr`] deterministically under fuel limits.
+    fn eval_tir(
         &mut self,
         host: &mut ComptimeHost<'_>,
-        file: FileId,
-        expr_id: ExprId,
+        expr: &TirExpr,
         env: &ComptimeEnv,
         call_span: Span,
     ) -> Option<ComptimeValue>;
 
-    /// Speculatively evaluate an expression (e.g. local `Stmt::Const`) without emitting diagnostics
-    /// or permanently draining global fuel/node budgets if evaluation fails.
-    fn eval_expr_speculative(
+    /// Speculatively evaluate a [`TirExpr`] (e.g. local `const`) without emitting diagnostics or
+    /// permanently draining global fuel/node budgets if evaluation fails.
+    fn eval_tir_speculative(
         &mut self,
         host: &mut ComptimeHost<'_>,
-        file: FileId,
-        expr_id: ExprId,
+        expr: &TirExpr,
         env: &ComptimeEnv,
         call_span: Span,
     ) -> Option<ComptimeValue> {
-        self.eval_expr(host, file, expr_id, env, call_span)
+        self.eval_tir(host, expr, env, call_span)
     }
-
-    /// Check specialization cache & reserve a slot (enforcing `max_specializations` -> `E0504`).
-    fn reserve_specialization(
-        &mut self,
-        host: &mut ComptimeHost<'_>,
-        key: SpecializeKey,
-        span: Span,
-    ) -> SpecializeReserve;
-
-    /// Insert or update a specialization entry in cache (used for Tie-the-knot & effect fixpoint).
-    fn record_specialization(&mut self, key: SpecializeKey, info: SpecializedFnInfo);
-
-    /// Remove a failed/aborted specialization stub from cache so subsequent call sites don't get a poisoned hit.
-    fn remove_specialization(&mut self, key: &SpecializeKey);
-
-    /// Query a cached specialization without consuming specialization budget.
-    fn get_specialization(&self, key: &SpecializeKey) -> Option<SpecializedFnInfo>;
 
     /// Charge one fuel step (e.g. for `comptime for` unrolling); returns `false` and emits `E0501` if exhausted.
     fn consume_fuel_step(&mut self, host: &mut ComptimeHost<'_>, span: Span) -> bool;
 
-    /// Resolve `Type::callDecl(T, decl_name, ...)` against `T`'s defining module (`pub` check -> `E0511`).
-    fn resolve_type_decl(
-        &mut self,
-        host: &mut ComptimeHost<'_>,
-        target_ty: TyId,
-        decl_name: &str,
-        span: Span,
-        emit_error: bool,
-    ) -> Option<DefId>;
+    /// Maximum specialization entries allowed before `E0504` is emitted.
+    fn max_specializations(&self) -> u32 {
+        FuelBudget::default().max_specializations
+    }
 }
 
 /// Fallback no-op engine used by standalone `yuzu_ty` unit tests without `yuzu_comptime`.
 #[derive(Clone, Debug, Default)]
-pub struct NoopComptimeEngine {
-    cache: FxIndexMap<SpecializeKey, SpecializedFnInfo>,
-}
+pub struct NoopComptimeEngine;
 
 impl ComptimeEngine for NoopComptimeEngine {
     fn eval_comptime_fn(
@@ -254,11 +342,10 @@ impl ComptimeEngine for NoopComptimeEngine {
         None
     }
 
-    fn eval_expr(
+    fn eval_tir(
         &mut self,
         host: &mut ComptimeHost<'_>,
-        _file: FileId,
-        _expr_id: ExprId,
+        _expr: &TirExpr,
         _env: &ComptimeEnv,
         call_span: Span,
     ) -> Option<ComptimeValue> {
@@ -272,51 +359,7 @@ impl ComptimeEngine for NoopComptimeEngine {
         None
     }
 
-    fn reserve_specialization(
-        &mut self,
-        _host: &mut ComptimeHost<'_>,
-        key: SpecializeKey,
-        _span: Span,
-    ) -> SpecializeReserve {
-        match self.cache.get(&key) {
-            Some(hit) => SpecializeReserve::Hit(hit.clone()),
-            None => SpecializeReserve::Reserved,
-        }
-    }
-
-    fn record_specialization(&mut self, key: SpecializeKey, info: SpecializedFnInfo) {
-        self.cache.insert(key, info);
-    }
-
-    fn remove_specialization(&mut self, key: &SpecializeKey) {
-        self.cache.shift_remove(key);
-    }
-
-    fn get_specialization(&self, key: &SpecializeKey) -> Option<SpecializedFnInfo> {
-        self.cache.get(key).cloned()
-    }
-
     fn consume_fuel_step(&mut self, _host: &mut ComptimeHost<'_>, _span: Span) -> bool {
         true
-    }
-
-    fn resolve_type_decl(
-        &mut self,
-        host: &mut ComptimeHost<'_>,
-        _target_ty: TyId,
-        decl_name: &str,
-        span: Span,
-        emit_error: bool,
-    ) -> Option<DefId> {
-        if emit_error {
-            host.diagnostics.push(
-                Diagnostic::error(
-                    ErrorCode::E0511,
-                    format!("cannot resolve `Type::callDecl(..., \"{decl_name}\")` without comptime engine"),
-                )
-                .with_primary_label(span, "missing comptime engine"),
-            );
-        }
-        None
     }
 }

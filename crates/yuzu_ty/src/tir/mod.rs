@@ -89,6 +89,7 @@ pub struct TirConst {
     pub def_id: DefId,
     pub name: Symbol,
     pub visibility: Visibility,
+    pub span: Span,
     pub ty: TyId,
     pub value: TirExpr,
 }

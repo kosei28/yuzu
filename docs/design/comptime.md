@@ -26,16 +26,16 @@ Yuzu の `comptime` は、複雑なマクロ構文や型レベル専用言語を
 
 ## 2. 値評価エンジン（CTFE）
 
-### 2.1 `ComptimeValue` 表現
+### 2.1 `ComptimeValue` 表現（`yuzu_ty::comptime_api`）
 
 ```rust
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum ComptimeValue {
     Unit,
     Bool(bool),
     Int(i64),                        // 安全整数範囲 -(2^53 - 1)..=(2^53 - 1) を厳密検査
     Float(f64),
-    BigInt(num_bigint::BigInt),
+    BigInt(String),                  // 10 進文字列表現（比較・パターン照合時は正規化して同値判定）
     String(String),
     Tuple(Vec<ComptimeValue>),
     Array(Vec<ComptimeValue>),
@@ -44,20 +44,31 @@ pub enum ComptimeValue {
         tag: Symbol,
         payload: Option<Box<ComptimeValue>>,
     },
-    /// 不透明型の定数値（例：Port::lit(8080) の結果）
-    Opaque {
-        def_id: OpaqueTypeId,
-        inner: Box<ComptimeValue>,
-    },
     /// 型リフレクション用の第一級型値（実行時値としては消去される）
     TypeVal(TyId),
-    /// Type::fields / Type::variants が返すメタデータ
+    /// Type::fields が返すメタデータ
     FieldMeta { name: String, ty: TyId },
-    VariantMeta { tag: String, payload_ty: Option<TyId> },
+    /// Type::variants が返すメタデータ
+    VariantMeta {
+        tag: String,
+        has_payload: bool,
+        payload_ty: Option<TyId>,
+    },
 }
 ```
 
-### 2.2 燃料管理（`FuelBudget`）
+### 2.2 モジュール構成と TIR 直接評価（`yuzu_comptime`）
+
+`yuzu_comptime` は HIR を再解釈せず、型検査済みの **TIR（`TirExpr` / `TirStmt` / `TirPat` / `TirFn` / `TirConst`）を直接評価**します。これにより演算子オーバーロード解決・レコード shorthand 展開・`Int`/`Float`/`BigInt` 数値型判別・`ComptimeValue` への型整合性検証がすべて `yuzu_ty` に一元化されます。
+
+- `budget.rs`: `FuelBudget`、値ノード割り当て上限、呼び出しスタック追跡、構造化エラー `ComptimeError`、および RAII ガード（`CallFrameGuard` / `ConstEvalGuard` / `SpeculativeGuard`）
+- `eval.rs`: ゼロコピー TIR インタプリタ（式・文・パターン照合・`comptime fn` 呼び出し）と `LocalBindingsGuard`
+- `ops.rs`: `ResolvedUnaryOp` / `ResolvedBinOp` の決定論的評価（安全整数範囲検査、Gleam 風整数除算 `b == 0 => 0`、`BigInt` 65,536-bit 上限、UTF-16 文字列比較）
+- `builtins.rs`: `Compile::error`・`Int::div`/`rem`・`String::len`/`contains`・`Array::len`/`get`・`Type::*` 組み込み関数評価
+- `reflect.rs`: `yuzu_ty::reflect` への委譲と `FieldMeta` / `VariantMeta` フィールドアクセス
+- `lib.rs`: `DefaultComptimeEngine` と `ComptimeEngine` 実装
+
+### 2.3 燃料管理（`FuelBudget`）
 
 ```rust
 pub struct FuelBudget {
@@ -68,13 +79,14 @@ pub struct FuelBudget {
 ```
 
 - 各式評価・ループ反復・関数呼び出しごとに `consume_step()` を呼び出し、0 に達したら「コンパイル時評価のステップ上限を超過しました（無限ループの可能性があります）」エラー（`E0501`）を**評価スタックトレース付き**で報告する。
+- 投機的評価（通常 `const` 初期化子の折り畳み等）は `SpeculativeGuard` により独立したステップ上限で実行し、失敗時に診断や親の燃料を汚染しない。
 - `comptime fn` 自体は純粋同期関数であることを宣言時に検証する（`async`・`Ask`・`Throw`・`extern` 呼び出しを禁止）。
 - `Compile::error(msg)` が実行されると、評価を即中断し、`msg` をメッセージ本文・呼び出し元（例：`Port::lit(99999)`）をプライマリスパン・`Compile::error` 位置をセカンダリラベルとした診断 `E0502` を発行する。
 
-### 2.3 定数の JS 出力への置換
+### 2.4 定数の JS 出力への置換
 `const HTTP_PORT: Port::T = Port::lit(8080);` のように `comptime fn` が評価成功した場合：
-- 戻り値の `ComptimeValue::Opaque { def_id: Port::T, inner: Int(8080) }` を保持する。
-- TIR 上の呼び出し式は評価済み定数リテラル `8080`（型 `Port::T`）に置換され、生成 JS には `const HTTP_PORT = 8080;` のみが残る（`Port::lit` 関数自体は JS に出力されない完全ゼロコスト消去！）。
+- 評価済み `ComptimeValue::Int(8080)` を返却し、`yuzu_ty` が呼び出し元の期待型 `Port::T` を付与した TIR リテラルへ置換する。
+- 生成 JS には `const HTTP_PORT = 8080;` のみが残る（`Port::lit` 関数自体は JS に出力されない完全ゼロコスト消去）。
 
 ---
 
@@ -85,25 +97,25 @@ pub struct FuelBudget {
 ```mermaid
 sequenceDiagram
     participant TC as TypeChecker (yuzu_ty)
+    participant Cache as SpecializationCache (yuzu_ty)
     participant CT as ComptimeEngine (yuzu_comptime)
-    participant Cache as SpecializationCache
 
     TC->>TC: 呼び出し式 Json::decode<CreateOrderInput>(rawBody) を検出
     TC->>TC: 型引数 T = CreateOrderInput が具体型（未解決 ?T なし）であることを確認
-    TC->>CT: specialize_call(DefId(Json::decode), [TypeVal(CreateOrderInput)], call_span)
-    CT->>Cache: (DefId, CanonicalKey(CreateOrderInput)) を検索
+    TC->>Cache: (DefId, CanonicalKey(CreateOrderInput)) を検索
     alt キャッシュヒット（または再帰型の展開中スタブ）
-        Cache-->>CT: 既存の SpecializedFnId & Signature
+        Cache-->>TC: 既存の SpecializedFnId & Signature
     else キャッシュミス
-        CT->>Cache: 先行登録（Tie-the-knot 用スタブ）
-        CT->>CT: テンプレート HIR を部分評価<br/>(comptime if 分岐削減 / comptime for 展開 / std:type 展開)
-        CT->>TC: 特殊化済み HIR 本体を型検査・エフェクト推論依頼
-        TC-->>CT: 確定済み TirFn (Throw<[#InvalidJson | #InvalidEmail(String) | ...]> 含む)
-        CT->>Cache: 確定結果をキャッシュ保存
+        TC->>Cache: 先行登録（Tie-the-knot 用スタブ）
+        TC->>CT: comptime if / comptime for 条件・反復式を TIR 評価依頼
+        CT-->>TC: 確定 ComptimeValue（std:type は yuzu_ty::reflect 経由）
+        TC->>TC: 展開済み本体を型検査・エフェクト推論し TirFn を確定
+        TC->>Cache: 確定結果をキャッシュ保存
     end
-    CT-->>TC: SpecializedFnId + 確定シグネチャ（戻り値型 & 確定 EffectRow）
     TC->>TC: 呼び出し元の AmbientEffects に確定 Throw/Ask を合流
 ```
+
+> **責務境界**: `SpecializationCache` と特殊化展開・型検査ループは `yuzu_ty` 内部が所有し、`std:type` の型リフレクション述語・フィールド/バリアント抽出ロジックも純粋関数モジュール `yuzu_ty::reflect` に集約されています。`ComptimeEngine`（`yuzu_comptime`）は TIR 式・`comptime fn` の決定論的値評価と燃料管理に専念します。
 
 ### 3.1 `comptime if` と `comptime for` の部分評価規則
 

@@ -1,10 +1,12 @@
 //! Sound conservative eager module-level `const` dependency analysis for cycle detection
 //! (`E0501`) and TDZ-free topological emission in `yuzu_js`.
 
-use yuzu_base::{FxIndexMap, FxIndexSet, fx_index_map, fx_index_set};
-use yuzu_resolve::{DefId, LocalId};
-
-use crate::tir::{TirConst, TirExpr, TirExprKind, TirFn, TirItem, TirPat, TirStmt};
+use yuzu_base::{FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index_set};
+use yuzu_diagnostics::{Diagnostic, ErrorCode};
+use yuzu_ty::{
+    DefId, LocalId, TirConst, TirExpr, TirExprKind, TirFn, TirItem, TirModule, TirPat, TirStmt,
+    TirVisitor, walk_pat,
+};
 
 /// Result of analyzing eager module-level `const` initializer dependencies within a single file.
 #[derive(Clone, Debug)]
@@ -14,6 +16,25 @@ pub struct ModuleConstOrder<'a> {
     pub ordered: Vec<(&'a TirConst, bool)>,
     /// All `const` items that participate in an eager initialization cycle (`C -> ... -> C`).
     pub cyclic_consts: Vec<&'a TirConst>,
+}
+
+/// Emit `E0501` diagnostics for any eager `const` initialization cycles in `module`.
+pub(crate) fn check_module_const_cycles(
+    module: &TirModule,
+    interner: &Interner,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let order = analyze_module_consts(&module.items);
+    for c in order.cyclic_consts {
+        let name = interner.resolve(c.name).to_owned();
+        diagnostics.push(
+            Diagnostic::error(
+                ErrorCode::E0501,
+                format!("cyclic `const` initializer detected involving `{name}`"),
+            )
+            .with_primary_label(c.span, "cyclic `const` initialization"),
+        );
+    }
 }
 
 /// Analyze all `const` items in `items` (including nested inline `mod`s) to compute a
@@ -53,7 +74,6 @@ pub fn analyze_module_consts(items: &[TirItem]) -> ModuleConstOrder<'_> {
         deps.push(walker.out);
     }
 
-    // Identify every const that can reach itself in the eager dependency graph.
     let mut cyclic_consts = Vec::new();
     for (start, &(c, _)) in consts.iter().enumerate() {
         if can_reach_self(start, &deps) {
@@ -61,7 +81,6 @@ pub fn analyze_module_consts(items: &[TirItem]) -> ModuleConstOrder<'_> {
         }
     }
 
-    // Topological sort (post-order DFS with cycle guard).
     let mut ordered_indices = Vec::with_capacity(consts.len());
     let mut state = vec![0u8; consts.len()];
     for start in 0..consts.len() {
@@ -124,23 +143,16 @@ fn topo_visit(idx: usize, deps: &[FxIndexSet<usize>], state: &mut [u8], ordered:
     ordered.push(idx);
 }
 
-fn collect_pat_locals(pat: &TirPat, out: &mut Vec<LocalId>) {
-    match pat {
-        TirPat::Ident(lid, _) => out.push(*lid),
-        TirPat::Variant {
-            payload: Some(p), ..
-        } => collect_pat_locals(p, out),
-        TirPat::Tuple(elems) | TirPat::Or(elems) => {
-            for e in elems {
-                collect_pat_locals(e, out);
-            }
+struct PatLocalCollector<'a> {
+    out: &'a mut Vec<LocalId>,
+}
+
+impl TirVisitor for PatLocalCollector<'_> {
+    fn visit_pat(&mut self, pat: &TirPat) {
+        if let TirPat::Ident(lid, _) = pat {
+            self.out.push(*lid);
         }
-        TirPat::Record { fields, .. } => {
-            for (_, p) in fields {
-                collect_pat_locals(p, out);
-            }
-        }
-        TirPat::Wildcard | TirPat::Literal(_) | TirPat::Variant { payload: None, .. } => {}
+        walk_pat(self, pat);
     }
 }
 
@@ -148,11 +160,10 @@ fn collect_pat_locals(pat: &TirPat, out: &mut Vec<LocalId>) {
 ///
 /// Operates in two modes:
 /// - `deep = false`: top-level value construction before any call. `Closure` bodies and plain
-///   function references are not entered, allowing recursive `const` closures (`const F = (n) => ... F(n - 1)`)
-///   and lazy closure containers (`const BOX = { f: () => Y }`).
+///   function references are not entered, allowing recursive `const` closures and lazy containers.
 /// - `deep = true` (sticky): entered on any `TirExprKind::Call` and never reset to `false`.
-///   Walks callee, all arguments, reachable closures, containers, bound pattern locals, functions,
-///   and referenced `const` initializers with permanent memoization sets (linear time, complete).
+///   Walks callee, arguments, reachable closures, containers, bound pattern locals, functions,
+///   and referenced `const` initializers with permanent memoization sets.
 struct ConstDepWalker<'a> {
     consts: &'a [(&'a TirConst, bool)],
     const_index: &'a FxIndexMap<DefId, usize>,
@@ -184,7 +195,7 @@ impl<'a> ConstDepWalker<'a> {
 
     fn bind_pat(&mut self, pat: &TirPat, init: &'a TirExpr, deep: bool) {
         let mut lids = Vec::new();
-        collect_pat_locals(pat, &mut lids);
+        PatLocalCollector { out: &mut lids }.visit_pat(pat);
         for lid in lids {
             self.record_local_init(lid, init, deep);
         }
@@ -216,9 +227,6 @@ impl<'a> ConstDepWalker<'a> {
                 }
             }
             TirExprKind::Call { callee, args, .. } => {
-                // Any runtime call during `const` init enters sticky `deep = true` mode for both
-                // the callee and every argument (covering curried calls, record/container-stored
-                // closures, const HOFs, extern HOFs, and recursive HOFs soundly).
                 self.saw_call = true;
                 self.walk_expr(callee, true);
                 for a in args {
@@ -355,5 +363,53 @@ impl<'a> ConstDepWalker<'a> {
             }
             TirStmt::Return(None) | TirStmt::Break | TirStmt::Continue => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use yuzu_base::{FileId, Interner};
+    use yuzu_hir::lower_file;
+    use yuzu_resolve::resolve_module;
+    use yuzu_syntax::parse;
+    use yuzu_ty::check_module;
+
+    use super::*;
+
+    #[test]
+    fn sorts_acyclic_consts_topologically_and_detects_cycles() {
+        let mut interner = Interner::new();
+        let acyclic_src = r#"
+pub const A: Int = B + 1;
+pub const B: Int = C + 2;
+pub const C: Int = 3;
+"#;
+        let p = parse(FileId::new(0), acyclic_src);
+        let l = lower_file(FileId::new(0), &p.syntax(), &mut interner);
+        let r = resolve_module(&l.hir, &interner);
+        let checked = check_module(&l.hir, &r, &mut interner);
+        let order = analyze_module_consts(&checked.tir.items);
+        assert!(order.cyclic_consts.is_empty());
+        let names: Vec<&str> = order
+            .ordered
+            .iter()
+            .map(|(c, _)| interner.resolve(c.name))
+            .collect();
+        assert_eq!(names, vec!["C", "B", "A"]);
+
+        let cyclic_src = r#"
+const X: Int = Y + 1;
+const Y: Int = X + 1;
+"#;
+        let p2 = parse(FileId::new(1), cyclic_src);
+        let l2 = lower_file(FileId::new(1), &p2.syntax(), &mut interner);
+        let r2 = resolve_module(&l2.hir, &interner);
+        let mut checked2 = check_module(&l2.hir, &r2, &mut interner);
+        let diags = crate::analyze_module(&checked2.tir, &mut checked2.tys, &interner);
+        assert_eq!(
+            diags.iter().filter(|d| d.code == ErrorCode::E0501).count(),
+            2,
+            "{diags:?}"
+        );
     }
 }

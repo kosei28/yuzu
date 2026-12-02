@@ -134,7 +134,7 @@ pub fn compile_source_with_budget(
         check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut comptime);
     sink.extend(checked.diagnostics);
 
-    let analysis_diags = analyze_module(&checked.tir, &checked.tys, &interner);
+    let analysis_diags = analyze_module(&checked.tir, &mut checked.tys, &interner);
     sink.extend(analysis_diags);
 
     sink.sort_deterministic();
@@ -295,7 +295,7 @@ pub fn compile_project_entry_with_budget(
         check_project_with_comptime(&hir_refs, &resolved, &mut interner, &mut comptime);
     sink.extend(checked.diagnostics.iter().cloned());
 
-    let analysis_diags = analyze_project(&checked, &interner);
+    let analysis_diags = analyze_project(&mut checked, &interner);
     sink.extend(analysis_diags);
 
     sink.sort_deterministic();
