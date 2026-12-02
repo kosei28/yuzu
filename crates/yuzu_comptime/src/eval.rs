@@ -590,12 +590,6 @@ impl DefaultComptimeEngine {
             TirStmt::Break => Ok(EvalFlow::Break),
             TirStmt::Continue => Ok(EvalFlow::Continue),
             TirStmt::Expr(e) => self.eval_tir_expr(host, e, env, call_span),
-            TirStmt::Throw(e) => Err(ComptimeError::error(
-                ErrorCode::E0503,
-                "`throw` is not allowed in compile-time evaluation",
-                e.span,
-                "forbidden in comptime",
-            )),
         }
     }
 }

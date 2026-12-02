@@ -5,7 +5,6 @@
 /// Standard library modules importable via `from "std:<name>" use ...`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StdModule {
-    Prelude,
     Async,
     Ffi,
     Json,
@@ -16,7 +15,6 @@ impl StdModule {
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
-            "prelude" => Self::Prelude,
             "async" => Self::Async,
             "ffi" => Self::Ffi,
             "json" => Self::Json,

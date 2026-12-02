@@ -540,7 +540,7 @@ impl Checker<'_> {
                         let span = self.hir.source_map.item_span(item_id);
                         if f.kind == FnKind::Comptime {
                             self.state.comptime_fns.insert(def_id);
-                            if !f.sig.effects.is_empty() {
+                            if f.sig.effects.as_ref().is_some_and(|e| !e.is_empty()) {
                                 self.state.diagnostics.push(
                                     Diagnostic::error(
                                         ErrorCode::E0503,
@@ -560,7 +560,8 @@ impl Checker<'_> {
                             .map(|p| self.lower_type_expr(p.ty))
                             .collect();
                         let ret = self.lower_type_expr(f.sig.ret_ty);
-                        let effects = self.lower_effects(&f.sig.effects, span);
+                        let effects =
+                            self.lower_effects(f.sig.effects.as_deref().unwrap_or(&[]), span);
                         let abi = effects.abi();
                         let runtime_abi =
                             self.build_runtime_abi(f.kind == FnKind::Async, abi, &params, ret);
@@ -627,7 +628,8 @@ impl Checker<'_> {
                                 .map(|p| self.lower_type_expr(p.ty))
                                 .collect();
                             let ret = self.lower_type_expr(ef.sig.ret_ty);
-                            let effects = self.lower_effects(&ef.sig.effects, span);
+                            let effects =
+                                self.lower_effects(ef.sig.effects.as_deref().unwrap_or(&[]), span);
                             let abi = effects.abi();
                             let runtime_abi =
                                 self.build_runtime_abi(ef.is_async, abi, &params, ret);

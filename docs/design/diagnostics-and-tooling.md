@@ -104,7 +104,7 @@ yuzu explain <E0xxx|W0xxx>                            # エラーコードの概
 
 ## 4. 組み込み標準ライブラリ設計（`yuzu_std` / `yuzu_js::runtime_assets`）
 
-- `yuzu_std` は標準モジュール（`std:prelude`, `std:async`, `std:ffi`, `std:json`, `std:type`）・組み込み型（`Unknown`, `Json::Value`）・組み込み関数メタデータ（`StdBuiltinFn` / `StdBuiltinMeta` / `BuiltinArity`）・ランタイムファイル依存関係（`StdRuntimeFile::deps()`）を提供する純粋メタデータクレートとして保つ。
+- `yuzu_std` はインポート可能な標準モジュール（`std:async`, `std:ffi`, `std:json`, `std:type`）・組み込み型（`Unknown`, `Json::Value`）・プリリュード／標準組み込み関数メタデータ（`StdBuiltinFn` / `StdBuiltinMeta` / `BuiltinArity`）・ランタイムファイル依存関係（`StdRuntimeFile::deps()`）を提供する純粋メタデータクレートとして保つ。
 - 最小 JS ランタイム補助（`std/runtime/*.mjs`）のソース埋め込みは `yuzu_js::runtime_assets` が所有し、ランタイム変更時の再ビルド範囲を最小化する。
 - `std:json` の `Json::decode<T>` / `Json::encode<T>` は `yuzu_ty::json_spec` で型構造に応じた TIR へ特殊化し、生の JSON 文字列 ⇔ `Json::Value` 変換部分のみ `std/runtime/json_bridge.mjs` に委譲する。
 

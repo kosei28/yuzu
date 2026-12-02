@@ -1256,7 +1256,7 @@ impl Checker<'_> {
                     self.remap_expr_locals(expr, map);
                 }
             }
-            TirStmt::Expr(e) | TirStmt::Throw(e) => {
+            TirStmt::Expr(e) => {
                 self.remap_expr_locals(e, map);
             }
             TirStmt::Break | TirStmt::Continue => {}

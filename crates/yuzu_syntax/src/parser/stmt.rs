@@ -77,13 +77,6 @@ impl Parser<'_> {
                 self.expect(SyntaxKind::SEMI);
                 self.complete(m, SyntaxKind::RETURN_STMT);
             }
-            SyntaxKind::KW_THROW => {
-                let m = self.start();
-                self.bump();
-                self.parse_expr();
-                self.expect(SyntaxKind::SEMI);
-                self.complete(m, SyntaxKind::THROW_STMT);
-            }
             SyntaxKind::KW_BREAK => {
                 let m = self.start();
                 self.bump();

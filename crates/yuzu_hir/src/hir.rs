@@ -124,7 +124,8 @@ pub struct FnSig {
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret_ty: TypeExprId,
-    pub effects: Vec<EffectItem>,
+    /// Explicit `! { ... }` effect clause (`Some(vec![])` for explicit `! {}`, `None` when omitted).
+    pub effects: Option<Vec<EffectItem>>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,7 +237,6 @@ pub enum Stmt {
         body: ExprId,
     },
     Return(Option<ExprId>),
-    Throw(ExprId),
     Break,
     Continue,
     Expr(ExprId),

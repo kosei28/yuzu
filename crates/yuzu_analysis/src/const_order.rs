@@ -348,7 +348,7 @@ impl<'a> ConstDepWalker<'a> {
                 self.walk_expr(value, effective_deep);
                 self.record_local_init(*target, value, effective_deep);
             }
-            TirStmt::Expr(value) | TirStmt::Throw(value) => {
+            TirStmt::Expr(value) => {
                 self.walk_expr(value, deep);
             }
             TirStmt::Return(Some(value)) => self.walk_expr(value, deep),

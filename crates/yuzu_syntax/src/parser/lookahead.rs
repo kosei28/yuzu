@@ -70,7 +70,7 @@ impl Parser<'_> {
         }
     }
 
-    /// True if current position begins a closure `[async] (params) [-> T [! { ... }]] (=> | {)`.
+    /// True if current position begins a closure `[async] (params) [-> T] [! { ... }] (=> | {)`.
     pub(super) fn is_closure_start(&self) -> bool {
         if self.at(SyntaxKind::KW_ASYNC) && self.nth(1) == SyntaxKind::L_PAREN {
             return true;
@@ -171,8 +171,9 @@ impl Parser<'_> {
             // Parameter type annotations (`(x: T)`) cannot appear in parenthesized expressions,
             // so `(x: T) { ... }` unambiguously starts a brace-bodied closure even in headers.
             SyntaxKind::L_BRACE => self.restrictions.allow_brace_closure || has_type_annotation,
-            // `(...) -> T` cannot be a parenthesized/tuple expression, so it always starts a closure.
+            // `(...) -> T` and `(...) ! { ... }` cannot be parenthesized/tuple expressions.
             SyntaxKind::ARROW => true,
+            SyntaxKind::BANG => self.nth(i + 1) == SyntaxKind::L_BRACE,
             _ => false,
         }
     }
