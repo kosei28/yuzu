@@ -237,8 +237,7 @@ impl Checker<'_> {
                     target_hir,
                     target_rf,
                     spec_ctx,
-                    false,
-                    synth_start,
+                    super::IsolatedLocalRetention::SynthOutputFile(synth_start),
                     |this| {
                         let fn_span = target_hir.source_map.item_span(item_id);
                         let param_tys: Vec<TyId> = f

@@ -240,10 +240,11 @@ impl Checker<'_> {
                         };
                     }
                     let msg_expr = self.check_expr(args[0], self.state.tys.string);
+                    let builtin_ty = self.std_builtin_ty(StdBuiltinFn::CompileError);
                     let b = TirBuilder::new(span);
                     return b.call_pure(
                         self.state.tys.never,
-                        b.builtin(self.state.tys.error, StdBuiltinFn::CompileError),
+                        b.builtin(builtin_ty, StdBuiltinFn::CompileError),
                         vec![msg_expr],
                     );
                 }

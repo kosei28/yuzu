@@ -217,7 +217,12 @@ pub fn check_project_with_comptime(
         }
 
         let mut norm_locals = fx_index_map();
-        for (&lid, &lty) in &checker.local_tys {
+        for (&lid, &lty) in checker
+            .decls
+            .prechecked_local_tys
+            .iter()
+            .chain(checker.local_tys.iter())
+        {
             let norm = checker.unify.normalize(&mut checker.state.tys, lty);
             norm_locals.insert(lid, norm);
         }
@@ -375,6 +380,7 @@ pub(crate) struct DeclTable {
     checked_defs: FxIndexSet<DefId>,
     prechecked_consts: FxIndexMap<DefId, TirConst>,
     prechecked_fns: FxIndexMap<DefId, TirFn>,
+    prechecked_local_tys: FxIndexMap<LocalId, TyId>,
     comptime_tir_fns: Vec<TirFn>,
 }
 
@@ -391,9 +397,19 @@ impl DeclTable {
             checked_defs: fx_index_set(),
             prechecked_consts: fx_index_map(),
             prechecked_fns: fx_index_map(),
+            prechecked_local_tys: fx_index_map(),
             comptime_tir_fns: Vec::new(),
         }
     }
+}
+
+/// How [`Checker::with_isolated_frame`] persists locals allocated inside the frame into
+/// `output_file`'s [`DeclTable::prechecked_local_tys`] without polluting the caller's active frame.
+pub(super) enum IsolatedLocalRetention {
+    /// Persist every local bound inside the frame (used when pre-checking an `output_file` item).
+    PrecheckedOutputFile,
+    /// Persist only synthetic locals (`>= synth_start`) emitted for a specialized function.
+    SynthOutputFile(u32),
 }
 
 pub(crate) struct Checker<'a> {
@@ -503,8 +519,7 @@ impl<'a> Checker<'a> {
         hir: &'a ModuleHir,
         rf: &'a ResolvedFile,
         next_body: Box<BodyCtx>,
-        merge_all_locals: bool,
-        synth_start: u32,
+        retention: IsolatedLocalRetention,
         f: impl FnOnce(&mut Self) -> R,
     ) -> (R, Box<BodyCtx>) {
         let prev_hir = self.hir;
@@ -522,14 +537,20 @@ impl<'a> Checker<'a> {
         let (prev_tys, prev_abis) = *prev_locals;
         let new_tys = std::mem::replace(&mut self.local_tys, prev_tys);
         self.local_fn_abis = prev_abis;
-        if merge_all_locals {
-            for (lid, lty) in new_tys {
-                self.local_tys.entry(lid).or_insert(lty);
+        // Persist output-file locals into `DeclTable::prechecked_local_tys` rather than merging
+        // into the caller's active `self.local_tys`, because `LocalId` is numbered per file and
+        // the caller may be inspecting a different file's template during cross-file specialization.
+        match retention {
+            IsolatedLocalRetention::PrecheckedOutputFile => {
+                for (lid, lty) in new_tys {
+                    self.decls.prechecked_local_tys.entry(lid).or_insert(lty);
+                }
             }
-        } else {
-            for (lid, lty) in new_tys {
-                if lid.0 >= synth_start {
-                    self.local_tys.insert(lid, lty);
+            IsolatedLocalRetention::SynthOutputFile(synth_start) => {
+                for (lid, lty) in new_tys {
+                    if lid.0 >= synth_start {
+                        self.decls.prechecked_local_tys.insert(lid, lty);
+                    }
                 }
             }
         }

@@ -467,13 +467,14 @@ impl DefaultComptimeEngine {
                 guard.const_cache.insert(def_id, v.clone());
                 Ok(EvalFlow::Value(v))
             }
-            EvalFlow::Return(_) => Err(ComptimeError::error(
-                ErrorCode::E0503,
-                "unexpected `return` in `const` initializer",
-                span,
-                "invalid comptime control flow",
-            )),
-            other => Ok(other),
+            EvalFlow::Return(_) | EvalFlow::Break | EvalFlow::Continue => {
+                Err(ComptimeError::error(
+                    ErrorCode::E0503,
+                    "unexpected control flow in `const` initializer",
+                    span,
+                    "invalid comptime control flow",
+                ))
+            }
         }
     }
 

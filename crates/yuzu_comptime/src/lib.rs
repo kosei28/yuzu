@@ -253,4 +253,90 @@ pub const RES: Int = divZeroAndForward();
         });
         assert!(res_const.is_some(), "expected RES == 47 in TIR");
     }
+
+    #[test]
+    fn cross_file_specialization_precheck_isolates_local_ids_and_preserves_output_locals() {
+        let mut interner = Interner::new();
+        let file_a = FileId::new(0);
+        let file_b = FileId::new(1);
+
+        let src_a = r#"
+from "std:type" use Type;
+
+pub fn spec<comptime T: type>() -> String {
+  comptime if Type::callDecl(T, "helper") == 1 {
+    let s = "ok";
+    s
+  } else {
+    "no"
+  }
+}
+"#;
+        let src_b = r#"
+from "./a.yuzu" use { spec };
+
+pub fn run() -> String {
+  spec<M::T>()
+}
+
+pub mod M {
+  pub opaque type T = Int;
+  pub fn helper() -> Int {
+    let n: Int = 1;
+    n
+  }
+}
+"#;
+        let parsed_a = parse(file_a, src_a);
+        let parsed_b = parse(file_b, src_b);
+        assert!(
+            parsed_a.diagnostics().is_empty(),
+            "{:?}",
+            parsed_a.diagnostics()
+        );
+        assert!(
+            parsed_b.diagnostics().is_empty(),
+            "{:?}",
+            parsed_b.diagnostics()
+        );
+
+        let lowered_a = lower_file(file_a, &parsed_a.syntax(), &mut interner);
+        let lowered_b = lower_file(file_b, &parsed_b.syntax(), &mut interner);
+        assert!(
+            lowered_a.diagnostics.is_empty(),
+            "{:?}",
+            lowered_a.diagnostics
+        );
+        assert!(
+            lowered_b.diagnostics.is_empty(),
+            "{:?}",
+            lowered_b.diagnostics
+        );
+
+        let mut hirs = fx_index_map();
+        hirs.insert(file_a, &lowered_a.hir);
+        hirs.insert(file_b, &lowered_b.hir);
+
+        let mut import_map = fx_index_map();
+        import_map.insert((file_b, "./a.yuzu".to_owned()), file_a);
+
+        let resolved =
+            yuzu_resolve::resolve_project(&hirs, &[file_a, file_b], &import_map, &interner);
+        assert!(
+            resolved.diagnostics.is_empty(),
+            "{:?}",
+            resolved.diagnostics
+        );
+
+        let mut engine = DefaultComptimeEngine::default();
+        let checked =
+            yuzu_ty::check_project_with_comptime(&hirs, &resolved, &mut interner, &mut engine);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+
+        let mod_b = checked.modules.get(&file_b).expect("file_b TIR module");
+        assert!(
+            mod_b.local_tys.values().any(|&ty| ty == checked.tys.int),
+            "expected prechecked `M::helper` local `n: Int` to be preserved in file_b local_tys"
+        );
+    }
 }

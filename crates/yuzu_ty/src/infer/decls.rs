@@ -568,8 +568,12 @@ impl Checker<'_> {
         self.decls.checking_defs.insert(def_id);
 
         let def_scopes = self.collect_ancestor_scopes(def_id);
-        let _ =
-            self.with_isolated_frame(out_hir, out_rf, BodyCtx::new(def_scopes), true, 0, |this| {
+        let _ = self.with_isolated_frame(
+            out_hir,
+            out_rf,
+            BodyCtx::new(def_scopes),
+            super::IsolatedLocalRetention::PrecheckedOutputFile,
+            |this| {
                 let item = &out_hir.items[item_id];
                 match &item.kind {
                     ItemKind::Const(c) => {
@@ -617,7 +621,8 @@ impl Checker<'_> {
                     }
                     _ => {}
                 }
-            });
+            },
+        );
 
         self.decls.checking_defs.shift_remove(&def_id);
         self.decls.checked_defs.insert(def_id);
