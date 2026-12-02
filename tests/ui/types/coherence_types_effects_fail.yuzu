@@ -1,0 +1,75 @@
+// mode: check-fail
+
+from "std:async" use Async;
+
+// 1. Float is rejected as a Dict key (E0341).
+fn badDictFloatKey() -> Dict<Float, Int> {
+  let d = Dict::empty(); //~ ERROR E0341
+  Dict::set(d, 1.5, 1) //~ ERROR E0341
+}
+
+// 2. `{ x }` is always a block expression, never an implicit 1-field shorthand record.
+fn badOneFieldBlockRecord(x: Int) -> { x: Int } {
+  { x } //~ ERROR E0300
+}
+
+// 3. Explicit type arguments on StdFn builtins and non-generic callees are validated (E0301).
+fn badStdTypeArgs<..R>() -> Unit {
+  let _ = String::len<Int>("a"); //~ ERROR E0301
+  let _ = Array::len<Int, String>([1]); //~ ERROR E0301
+  let _ = Array::len<..R>([1]); //~ ERROR E0301
+  let _ = Dict::empty<Int>(); //~ ERROR E0301
+  let _ = Async::all<Int, String>([]); //~ ERROR E0300
+  let f = (x: Int) => x;
+  let _ = f<Int>(1); //~ ERROR E0301
+  let r = { get: (x: Int) => x };
+  let _ = r.get<Int>(1); //~ ERROR E0301
+  let _ = Compile::error<Int>("boom"); //~ ERROR E0301
+}
+
+// 4. Task<T, E> validates non-variant error types eagerly (including forward opaque types).
+type BadTaskDirect = Task<Int, String>; //~ ERROR E0300
+type BadTaskOpaque = Task<Int, HiddenBad>; //~ ERROR E0300
+opaque type HiddenBad = Int;
+
+fn badTaskParam(t: Task<Int, Int>) -> Unit { //~ ERROR E0300
+  let _ = t;
+}
+
+// 5. External opaque variant Task errors cannot leak unhandled or be inspected (E0402).
+pub mod OpaqueErrMod {
+  pub opaque type Err = [#Fail(String)];
+
+  pub async fn fail() -> Int ! { Throw<[#Fail(String)]> } {
+    throw #Fail("nope");
+  }
+
+  pub fn makeTask() -> Task<Int, Err> {
+    fail()
+  }
+}
+
+pub async fn leakOpaqueTaskErr() -> Int {
+  await OpaqueErrMod::makeTask() //~ ERROR E0402
+}
+
+pub async fn inspectOpaqueTaskErr() -> Int {
+  try { //~ ERROR E0402
+    await OpaqueErrMod::makeTask()
+  } catch _ {
+    #Fail(_) => 0,
+    _ => 1,
+  }
+}
+
+// 6. Strict container ABI is preserved in both orders while closed expected arrays reject Ask.
+fn pureOne() -> Int { 1 }
+fn askOne() -> Int ! { Ask<{ x: Int }> } { (perform Ask()).x }
+
+fn badContainerJoinOrder() -> Unit {
+  let r1 = { f: pureOne };
+  let r2 = { f: askOne };
+  let _a = [r1, r2]; //~ ERROR E0401
+  let _b = [r2, r1]; //~ ERROR E0401
+  let _c: Array<() -> Int> = [askOne]; //~ ERROR E0401
+}

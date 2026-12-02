@@ -187,11 +187,11 @@ pub fn main() -> {
 fn e2e_ctfe_shorthand_record_recursion_and_non_finite_floats()
 -> Result<(), Box<dyn std::error::Error>> {
     // Shorthand records, recursion, and non-finite floats in CTFE:
-    // 1. `comptime fn` returning 1-field shorthand `{ x }` called BEFORE its own definition
-    //    must materialize a real JS object `{ x: 42 }` (NEVER `42`!).
+    // 1. `comptime fn` returning 1-field shorthand `{ x, }` called BEFORE its own definition
+    //    must materialize a real JS object `{ x: 42 }`.
     // 2. Transitive CTFE dependencies: same-file `const` initializers (`B`) and pure `fn` helpers
     //    (`helper`) declared AFTER a CTFE caller or referenced inside `comptime if` MUST be
-    //    pre-checked so their `{ x }` shorthand records evaluate as records (never poisoned!).
+    //    pre-checked before CTFE evaluation.
     // 3. Recursive `comptime fn` (`fact(6)`) typechecks and folds to `720` with zero runtime fn.
     // 4. Non-finite `Float` CTFE results (`1.0 / 0.0`, `-1.0 / 0.0`, `0.0 / 0.0`, `-0.0`)
     //    emit valid JS (`Infinity`, `-Infinity`, `NaN`, `-0`) and cannot be shadowed by user
@@ -202,7 +202,7 @@ pub const BEFORE_DEF: { x: Int } = makeBox(42);
 pub const CONST_DEP_EQ: Bool = checkB();
 pub const HELPER_DEP_EQ: Bool = checkWrap();
 pub const COMPTIME_IF_DEP: Int = pickFromB();
-pub const B: { x: Int } = { x };
+pub const B: { x: Int } = { x, };
 pub const FACT_6: Int = fact(6);
 pub const POS_INF: Float = divF(1.0, 0.0);
 pub const NEG_INF: Float = divF(-1.0, 0.0);
@@ -212,7 +212,7 @@ pub const NaN: String = "hijacked";
 pub const STILL_NAN: Float = divF(0.0, 0.0);
 
 pub comptime fn makeBox(x: Int) -> { x: Int } {
-  { x }
+  { x, }
 }
 
 pub comptime fn checkB() -> Bool {
@@ -228,7 +228,7 @@ pub comptime fn pickFromB() -> Int {
 }
 
 fn helper(x: Int) -> { x: Int } {
-  { x }
+  { x, }
 }
 
 pub comptime fn fact(n: Int) -> Int {
@@ -346,9 +346,9 @@ pub fn main() -> {
 #[test]
 fn e2e_comptime_if_cond_shorthand_short_circuit_and_inside_opaque_mod()
 -> Result<(), Box<dyn std::error::Error>> {
-    // `comptime if` condition disambiguation, short-circuit reflection, and opaque transparency:
-    // 1. `comptime if { x } == { x: 42 }`, `comptime if B == { x }`, and `comptime if checkBox({ x })`
-    //    statically disambiguate 1-field shorthand `{ x }` in `cond` BEFORE CTFE evaluation.
+    // `comptime if` condition record shorthand, short-circuit reflection, and opaque transparency:
+    // 1. Explicit 1-field shorthand `{ x, }` in `comptime if` conditions works cleanly, while
+    //    `{ x }` is unambiguously a scalar block expression.
     // 2. Short-circuit `&&` / `||` with `std:type` reflection (`Type::isArray(T) && Type::isPrimitive(Type::inner(T))`)
     //    still works cleanly when `T = Int` (does NOT evaluate `Type::inner(Int)`).
     // 3. `comptime if Secret::VAL == 42` is permitted INSIDE `mod Secret` (transparent scope),
@@ -357,7 +357,7 @@ fn e2e_comptime_if_cond_shorthand_short_circuit_and_inside_opaque_mod()
 from "std:type" use Type;
 
 const x: Int = 42;
-const B: { x: Int } = { x };
+const B: { x: Int } = { x, };
 
 comptime fn checkBox(b: { x: Int }) -> Bool {
   b.x == 42
@@ -369,9 +369,9 @@ pub mod Secret {
   pub const INSIDE_OK: Int = comptime if VAL == 42 { 7 } else { 0 };
 }
 
-pub const SHORTHAND_LHS: Int = comptime if { x } == { x: 42 } { 1 } else { 2 };
-pub const SHORTHAND_RHS: Int = comptime if B == { x } { 10 } else { 20 };
-pub const SHORTHAND_CALL: Int = comptime if checkBox({ x }) { 100 } else { 200 };
+pub const SHORTHAND_LHS: Int = comptime if { x, } == { x: 42 } { 1 } else { 2 };
+pub const SHORTHAND_RHS: Int = comptime if B == { x, } { 10 } else { 20 };
+pub const SHORTHAND_CALL: Int = comptime if checkBox({ x, }) { 100 } else { 200 };
 pub const BLOCK_SCALAR: Int = comptime if { x } == 42 { 5 } else { 0 };
 pub const NON_EMPTY_CONST_A: Int = comptime if true { let v = 3; v + 1 } else { 0 };
 pub const NON_EMPTY_CONST_B: Int = comptime if true { let v = 4; v + 2 } else { 0 };
@@ -401,9 +401,13 @@ pub const SPEC_NOT_POISONED: Int = comptime if (if false { specWithComptimeFn<In
   0
 };
 
-// Same HIR `{ x }` across specializations distinguishes shorthand record vs scalar block.
+// Explicit `{ x, }` record shorthand vs `{ x }` scalar block across specializations.
 fn polyShorthand<comptime T: type>() -> Int {
-  comptime if (comptime if Type::isRecord(T) { { x: 42 } } else { 42 }) == { x } { 1 } else { 2 }
+  comptime if Type::isRecord(T) {
+    comptime if { x: 42 } == { x, } { 1 } else { 2 }
+  } else {
+    comptime if 42 == { x } { 1 } else { 2 }
+  }
 }
 
 pub const POLY_SHORTHAND_REC: Int = polyShorthand<{ x: Int }>();
@@ -840,7 +844,7 @@ pub mod ForwardMeta {
 
   pub fn makeRec() -> { x: Int } {
     let x = 1;
-    { x }
+    { x, }
   }
 
   pub comptime fn add1(n: Int) -> Int {

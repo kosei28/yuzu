@@ -348,7 +348,6 @@ impl Checker<'_> {
                                 this.unify.normalize_record_row(ask_row).fields;
                         }
                         this.body.ambient = fn_init_ambient;
-                        this.body.structural_body_expr = Some(f.body);
                         let mut body = this.check_expr(f.body, ret_ty);
                         let _ = this.flush_ask_captures(true);
                         this.flush_throw_captures(true);
@@ -522,17 +521,37 @@ impl Checker<'_> {
             _ => Vec::new(),
         };
         let mut synth_args = Vec::with_capacity(args.len());
-        self.unify
-            .enter_call_effect_join(&self.state.tys, &inst_params);
+        let mut arg_abis = Vec::with_capacity(args.len());
+        self.unify.enter_effect_join(&self.state.tys, &inst_params);
         for (idx, &arg_id) in args.iter().enumerate() {
             let arg_expr = if let Some(&p_ty) = inst_params.get(idx) {
                 self.check_expr(arg_id, p_ty)
             } else {
                 self.synth_expr(arg_id)
             };
+            let abi = self.expr_runtime_abi(&arg_expr);
             synth_args.push(arg_expr);
+            arg_abis.push(abi);
         }
-        self.unify.exit_call_effect_join();
+        self.unify.exit_effect_join();
+        for ((arg_expr, actual_opt), &p_ty) in synth_args.iter_mut().zip(arg_abis).zip(&inst_params)
+        {
+            if let Some(actual) = actual_opt
+                && let Some(target_rabi) = self.fn_abi_from_ty(p_ty)
+            {
+                let ahead = self.expand_head(arg_expr.ty);
+                if !matches!(self.state.tys.get(ahead), TyKind::Never) {
+                    let placeholder = TirExpr {
+                        ty: arg_expr.ty,
+                        span: arg_expr.span,
+                        kind: TirExprKind::Error,
+                    };
+                    let moved = std::mem::replace(arg_expr, placeholder);
+                    *arg_expr = self.adapt_fn_expr_from_abi(moved, &actual, &target_rabi);
+                    arg_expr.ty = self.unify.normalize(&mut self.state.tys, p_ty);
+                }
+            }
+        }
         let mut tp_bindings = fx_index_map();
         for &tp in comptime_tps {
             let resolved_ty = self.unify.normalize(&mut self.state.tys, ty_map[&tp]);
@@ -629,17 +648,29 @@ impl Checker<'_> {
                     .with_primary_label(span, "argument count mismatch"),
                 );
             }
-            self.unify
-                .enter_call_effect_join(&self.state.tys, &inst_params);
+            let mut arg_abis = Vec::with_capacity(tir_args.len());
+            self.unify.enter_effect_join(&self.state.tys, &inst_params);
             for (idx, (arg_expr, &exp_ty)) in tir_args.iter_mut().zip(&inst_params).enumerate() {
+                if let Some((EffectAbi::WithCtx, _)) = callee_rabi
+                    .as_ref()
+                    .and_then(|s| s.param_abis.get(idx).copied().flatten())
+                {
+                    self.pin_arg_effect_var_for_with_ctx(arg_expr);
+                }
+                arg_abis.push(self.expr_runtime_abi(arg_expr));
                 self.unify(exp_ty, arg_expr.ty, arg_expr.span);
+            }
+            self.unify.exit_effect_join();
+            for (idx, ((arg_expr, actual_opt), &exp_ty)) in tir_args
+                .iter_mut()
+                .zip(arg_abis)
+                .zip(&inst_params)
+                .enumerate()
+            {
                 let target_rabi = if let Some((req_abi, pcount)) = callee_rabi
                     .as_ref()
                     .and_then(|s| s.param_abis.get(idx).copied().flatten())
                 {
-                    if req_abi == EffectAbi::WithCtx {
-                        self.pin_arg_effect_var_for_with_ctx(arg_expr);
-                    }
                     let mut target = self.fn_abi_from_ty(exp_ty).unwrap_or(FnRuntimeAbi {
                         is_async: false,
                         abi: req_abi,
@@ -651,17 +682,22 @@ impl Checker<'_> {
                 } else {
                     self.fn_abi_from_ty(exp_ty)
                 };
-                if let Some(target_rabi) = target_rabi {
-                    let placeholder = TirExpr {
-                        ty: arg_expr.ty,
-                        span: arg_expr.span,
-                        kind: TirExprKind::Error,
-                    };
-                    let moved = std::mem::replace(arg_expr, placeholder);
-                    *arg_expr = self.adapt_fn_expr(moved, &target_rabi);
+                if let Some(actual) = actual_opt
+                    && let Some(target_rabi) = target_rabi
+                {
+                    let ahead = self.expand_head(arg_expr.ty);
+                    if !matches!(self.state.tys.get(ahead), TyKind::Never) {
+                        let placeholder = TirExpr {
+                            ty: arg_expr.ty,
+                            span: arg_expr.span,
+                            kind: TirExprKind::Error,
+                        };
+                        let moved = std::mem::replace(arg_expr, placeholder);
+                        *arg_expr = self.adapt_fn_expr_from_abi(moved, &actual, &target_rabi);
+                        arg_expr.ty = self.unify.normalize(&mut self.state.tys, exp_ty);
+                    }
                 }
             }
-            self.unify.exit_call_effect_join();
             let norm_effects = self.normalize_and_validate_effect_row(&inst_effects, span);
             self.merge_effect_row_into_ambient(&norm_effects, true, !is_async, span);
             let ret_norm = self.unify.normalize(&mut self.state.tys, inst_ret);

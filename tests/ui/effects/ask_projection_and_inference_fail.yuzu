@@ -71,6 +71,8 @@ fn pureOne() -> Int {
 }
 
 fn bad_effect_join_and_container() -> Int ! { Ask<{ x: Int }> } {
-  let _arr = [pureOne, askInt]; //~ ERROR E0401
+  let r1 = { f: pureOne };
+  let r2 = { f: askInt };
+  let _arr = [r1, r2]; //~ ERROR E0401
   runBoth(askInt, askStr) //~ ERROR E0300
 }

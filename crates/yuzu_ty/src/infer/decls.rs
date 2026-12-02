@@ -409,7 +409,13 @@ impl Checker<'_> {
         // (`Const`/`Fn`/`ExternBlock`) never observes placeholder `TyKind::Error` targets or
         // missing row-kind metadata regardless of declaration order.
         let mut type_defs: Vec<(DefId, Span)> = Vec::new();
+        self.decls.in_type_def_pass = true;
         self.collect_type_def_targets(items, &mut type_defs);
+        self.decls.in_type_def_pass = false;
+        let pending_task_errs = std::mem::take(&mut self.decls.pending_task_err_checks);
+        for (err_ty, err_span) in pending_task_errs {
+            self.validate_task_err_ty(err_ty, err_span);
+        }
         self.solve_type_row_constraints_fixpoint(&type_defs);
         // Pass 2: lower `Const`, `Fn`, and `ExternBlock` signatures.
         self.collect_value_signatures(items);
@@ -898,7 +904,6 @@ impl Checker<'_> {
         fn_ctx.current_ret_ty = Some(ret_ty);
         fn_ctx.in_comptime_fn_def = f.kind == FnKind::Comptime;
         fn_ctx.ambient = fn_init_ambient;
-        fn_ctx.structural_body_expr = Some(f.body);
         fn_ctx.comptime_env = self.body.comptime_env.clone();
 
         let (body, _) = self.with_body_ctx(fn_ctx, |this| {

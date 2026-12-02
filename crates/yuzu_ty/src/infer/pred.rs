@@ -113,7 +113,6 @@ impl Checker<'_> {
             | TyKind::Never
             | TyKind::Bool
             | TyKind::Int
-            | TyKind::Float
             | TyKind::BigInt
             | TyKind::String
             | TyKind::Error => true,
@@ -141,7 +140,8 @@ impl Checker<'_> {
                     false
                 }
             }
-            TyKind::Tuple(_)
+            TyKind::Float
+            | TyKind::Tuple(_)
             | TyKind::Array(_)
             | TyKind::Dict(_, _)
             | TyKind::Record(_)
@@ -193,7 +193,7 @@ impl Checker<'_> {
                     )
                     .with_primary_label(
                         span,
-                        "Dict keys must be primitive value types (`Bool`, `Int`, `Float`, `BigInt`, `String`, or `Unit`)",
+                        "Dict keys must be primitive value types (`Bool`, `Int`, `BigInt`, `String`, or `Unit`)",
                     ),
                 );
             }

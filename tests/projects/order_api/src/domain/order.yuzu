@@ -58,7 +58,7 @@ pub mod Payment {
         _                            => throw #InvalidPayment,
       },
       #Some("bank_transfer") => match Json::getStr(v, "bank_code") {
-        #Some(bankCode) => #Bank({ bankCode }),
+        #Some(bankCode) => #Bank({ bankCode, }),
         #None           => throw #InvalidPayment,
       },
       _ => throw #InvalidPayment,

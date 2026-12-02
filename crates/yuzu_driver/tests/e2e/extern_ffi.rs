@@ -655,7 +655,7 @@ pub async fn main() -> {
   crossNested: Int,
   dictNanEq: Bool,
   dictNanNeq: Bool,
-  dictNegZeroEq: Bool,
+  dictDiffEq: Bool,
   dictNormalEq: Bool,
 } {
   let doubled = await doublePromise(make21());
@@ -711,13 +711,11 @@ pub async fn main() -> {
   let nestedInner = await getNestedTask();
   let crossNested = await nestedInner;
 
-  let nan = 0.0 / 0.0;
-  let dNan1 = Dict::set(Dict::empty(), nan, 1);
-  let dNan2 = Dict::set(Dict::empty(), nan, 1);
-  let dNeg0 = Dict::set(Dict::empty(), -0.0, 7);
-  let dPos0 = Dict::set(Dict::empty(), 0.0, 7);
-  let dNorm1 = Dict::set(Dict::empty(), 1.5, 10);
-  let dNorm2 = Dict::set(Dict::empty(), 1.5, 10);
+  let dInt1 = Dict::set(Dict::empty(), 1, 10);
+  let dInt2 = Dict::set(Dict::empty(), 1, 10);
+  let dIntDiff = Dict::set(Dict::empty(), 1, 20);
+  let dNanVal1 = Dict::set(Dict::empty(), "k", 0.0 / 0.0);
+  let dNanVal2 = Dict::set(Dict::empty(), "k", 0.0 / 0.0);
 
   {
     doubled,
@@ -732,10 +730,10 @@ pub async fn main() -> {
     crossDirect,
     crossAliased,
     crossNested,
-    dictNanEq: dNan1 == dNan2,
-    dictNanNeq: dNan1 != dNan2,
-    dictNegZeroEq: dNeg0 == dPos0,
-    dictNormalEq: dNorm1 == dNorm2,
+    dictNanEq: dNanVal1 == dNanVal2,
+    dictNanNeq: dNanVal1 != dNanVal2,
+    dictDiffEq: dInt1 == dIntDiff,
+    dictNormalEq: dInt1 == dInt2,
   }
 }
 "#,
@@ -764,7 +762,7 @@ pub async fn main() -> {
     assert_eq!(val["crossNested"], 44);
     assert_eq!(val["dictNanEq"], false);
     assert_eq!(val["dictNanNeq"], true);
-    assert_eq!(val["dictNegZeroEq"], true);
+    assert_eq!(val["dictDiffEq"], false);
     assert_eq!(val["dictNormalEq"], true);
 
     // Verify external JS callers receive standard JS Promises from `pub fn ... -> Task`

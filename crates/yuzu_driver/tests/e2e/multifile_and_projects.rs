@@ -196,7 +196,7 @@ fn e2e_crossfile_specialization_scc_proto_and_ctfe_soundness()
     //    - Recursive JSON type with Ask + Throw opaque parser propagates effects & WithCtx ABI across SCC.
     //    - Multiple specializations of `id<comptime T: type>` & heterogeneous `comptime for` keep isolated `local_tys`.
     //    - `"__proto__"` key round-trips cleanly in `Json::Value` & `Dict`.
-    //    - 1-field shorthand `{ inner }` works when `inner` itself is a Record.
+    //    - 1-field shorthand `{ inner, }` works when `inner` itself is a Record.
     //    - CTFE `match` preserves mutations to outer `let mut` variables.
     let src = r#"
 from "std:json" use Json;
@@ -305,7 +305,7 @@ pub fn main() -> {
   };
 
   let inner = { a: 99 };
-  let outer: { inner: { a: Int } } = { inner };
+  let outer: { inner: { a: Int } } = { inner, };
   let nestedShorthand = outer.inner.a;
 
   // Verify D16<Int> and D16<String> do NOT collide on DepthCap!

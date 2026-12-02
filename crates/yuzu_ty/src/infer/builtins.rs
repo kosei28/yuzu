@@ -13,6 +13,191 @@ use crate::ty::{EffectRow, EffectTail, TyId, TyKind, VariantRow};
 use super::Checker;
 
 impl Checker<'_> {
+    pub(crate) fn std_builtin_display_name(builtin: StdBuiltinFn) -> &'static str {
+        match builtin {
+            StdBuiltinFn::IntDiv => "Int::div",
+            StdBuiltinFn::IntRem => "Int::rem",
+            StdBuiltinFn::StringLen => "String::len",
+            StdBuiltinFn::StringContains => "String::contains",
+            StdBuiltinFn::ArrayGet => "Array::get",
+            StdBuiltinFn::ArrayLen => "Array::len",
+            StdBuiltinFn::DictEmpty => "Dict::empty",
+            StdBuiltinFn::DictGet => "Dict::get",
+            StdBuiltinFn::DictSet => "Dict::set",
+            StdBuiltinFn::AsyncAll => "Async::all",
+            StdBuiltinFn::JsonDecode => "Json::decode",
+            StdBuiltinFn::JsonEncode => "Json::encode",
+            StdBuiltinFn::JsonGetStr => "Json::getStr",
+            StdBuiltinFn::JsonParseRaw => "Json::parseRaw",
+            StdBuiltinFn::JsonStringifyRaw => "Json::stringifyRaw",
+            StdBuiltinFn::JsonIsSafeInt => "Json::isSafeInt",
+            StdBuiltinFn::JsonDictEntries => "Json::dictEntries",
+            StdBuiltinFn::JsonArrPush => "Json::arrPush",
+            StdBuiltinFn::JsonDictPut => "Json::dictPut",
+            StdBuiltinFn::CompileError => "Compile::error",
+            StdBuiltinFn::TypeIsRecord => "Type::isRecord",
+            StdBuiltinFn::TypeFields => "Type::fields",
+            StdBuiltinFn::TypeIsVariant => "Type::isVariant",
+            StdBuiltinFn::TypeVariants => "Type::variants",
+            StdBuiltinFn::TypeIsOpaque => "Type::isOpaque",
+            StdBuiltinFn::TypeIsOption => "Type::isOption",
+            StdBuiltinFn::TypeInner => "Type::inner",
+            StdBuiltinFn::TypeIsArray => "Type::isArray",
+            StdBuiltinFn::TypeIsTuple => "Type::isTuple",
+            StdBuiltinFn::TypeIsDict => "Type::isDict",
+            StdBuiltinFn::TypeIsPrimitive => "Type::isPrimitive",
+            StdBuiltinFn::TypeHasDecl => "Type::hasDecl",
+            StdBuiltinFn::TypeCallDecl => "Type::callDecl",
+        }
+    }
+
+    pub(crate) fn instantiate_std_builtin(
+        &mut self,
+        builtin: StdBuiltinFn,
+        type_args: &[TypeArg],
+        span: Span,
+    ) -> TyId {
+        if type_args.is_empty() {
+            return self.std_builtin_ty(builtin);
+        }
+        let name = Self::std_builtin_display_name(builtin);
+        match builtin {
+            StdBuiltinFn::ArrayGet => {
+                self.check_type_arg_count(type_args, name, 1, span);
+                let elem = self.require_type_arg(type_args, 0, name, 1, span);
+                let arr = self.state.tys.alloc(TyKind::Array(elem));
+                let ret = self.state.tys.option_of(elem, self.interner);
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![arr, self.state.tys.int],
+                    ret,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::ArrayLen => {
+                self.check_type_arg_count(type_args, name, 1, span);
+                let elem = self.require_type_arg(type_args, 0, name, 1, span);
+                let arr = self.state.tys.alloc(TyKind::Array(elem));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![arr],
+                    ret: self.state.tys.int,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::DictEmpty => {
+                self.check_type_arg_count(type_args, name, 2, span);
+                let k = self.require_type_arg(type_args, 0, name, 2, span);
+                let v = self.require_type_arg(type_args, 1, name, 2, span);
+                let dict = self.state.tys.alloc(TyKind::Dict(k, v));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![],
+                    ret: dict,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::DictGet => {
+                self.check_type_arg_count(type_args, name, 2, span);
+                let k = self.require_type_arg(type_args, 0, name, 2, span);
+                let v = self.require_type_arg(type_args, 1, name, 2, span);
+                let dict = self.state.tys.alloc(TyKind::Dict(k, v));
+                let ret = self.state.tys.option_of(v, self.interner);
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![dict, k],
+                    ret,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::DictSet => {
+                self.check_type_arg_count(type_args, name, 2, span);
+                let k = self.require_type_arg(type_args, 0, name, 2, span);
+                let v = self.require_type_arg(type_args, 1, name, 2, span);
+                let dict = self.state.tys.alloc(TyKind::Dict(k, v));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![dict, k, v],
+                    ret: dict,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::AsyncAll => {
+                self.check_type_arg_count(type_args, name, 2, span);
+                let ok = self.require_type_arg(type_args, 0, name, 2, span);
+                let err = self.require_type_arg(type_args, 1, name, 2, span);
+                let err_span = match type_args.get(1) {
+                    Some(TypeArg::Type(t)) => self.hir.source_map.type_span(*t),
+                    _ => span,
+                };
+                let checked_err = if self.validate_task_err_ty(err, err_span) {
+                    err
+                } else {
+                    self.state.tys.error
+                };
+                let task = self.state.tys.alloc(TyKind::Task {
+                    ok,
+                    err: checked_err,
+                });
+                let arr_tasks = self.state.tys.alloc(TyKind::Array(task));
+                let arr_ok = self.state.tys.alloc(TyKind::Array(ok));
+                let ret = self.state.tys.alloc(TyKind::Task {
+                    ok: arr_ok,
+                    err: checked_err,
+                });
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![arr_tasks],
+                    ret,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::JsonDictEntries => {
+                self.check_type_arg_count(type_args, name, 1, span);
+                let v = self.require_type_arg(type_args, 0, name, 1, span);
+                let dict = self.state.tys.alloc(TyKind::Dict(self.state.tys.string, v));
+                let pair = self
+                    .state
+                    .tys
+                    .alloc(TyKind::Tuple(vec![self.state.tys.string, v]));
+                let ret = self.state.tys.alloc(TyKind::Array(pair));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![dict],
+                    ret,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::JsonArrPush => {
+                self.check_type_arg_count(type_args, name, 1, span);
+                let t = self.require_type_arg(type_args, 0, name, 1, span);
+                let arr = self.state.tys.alloc(TyKind::Array(t));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![arr, t],
+                    ret: self.state.tys.unit,
+                    effects: EffectRow::pure(),
+                })
+            }
+            StdBuiltinFn::JsonDictPut => {
+                self.check_type_arg_count(type_args, name, 2, span);
+                let k = self.require_type_arg(type_args, 0, name, 2, span);
+                let v = self.require_type_arg(type_args, 1, name, 2, span);
+                let dict = self.state.tys.alloc(TyKind::Dict(k, v));
+                self.state.tys.alloc(TyKind::Fn {
+                    is_async: false,
+                    params: vec![dict, k, v],
+                    ret: self.state.tys.unit,
+                    effects: EffectRow::pure(),
+                })
+            }
+            _ => {
+                self.check_type_arg_count(type_args, name, 0, span);
+                self.std_builtin_ty(builtin)
+            }
+        }
+    }
+
     pub(crate) fn std_builtin_ty(&mut self, builtin: StdBuiltinFn) -> TyId {
         match builtin {
             StdBuiltinFn::IntDiv | StdBuiltinFn::IntRem => {

@@ -227,7 +227,7 @@ pub const OK: Bool = checkZero();
         let (checked, _) = check_with_ctfe(
             r#"
 comptime fn makePair(x: Int) -> { x: Int } {
-  { x }
+  { x, }
 }
 
 comptime fn divZeroAndForward() -> Int {
