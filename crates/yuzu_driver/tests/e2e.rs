@@ -4683,3 +4683,190 @@ pub async fn main() -> {
 
     Ok(())
 }
+
+#[test]
+fn e2e_runtime_neg_zero_promise_shadowing_reexport_async_and_async_all_deps()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = std::env::temp_dir()
+        .join("yuzu_e2e_tests")
+        .join(format!("{}_runtime_and_reexport_async", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src"))?;
+
+    // Part 1: `const Promise = 1` shadowing + sync `extern -> Task` + `Int::div`/`rem` -0 normalization
+    // + `$yuzuEq` symmetric Array/Map guards.
+    fs::write(
+        tmp.join("src/host.mjs"),
+        r#"
+export function resolveLater(n) { return Promise.resolve(n * 3); }
+export function rejectLater() { return Promise.reject(new Error("boom")); }
+export function isPositiveZero(opt) { return opt.type === "Some" && Object.is(opt.value, 0); }
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/a.yuzu"),
+        r#"
+pub async fn greet(name: String) -> String {
+  "hi " ++ name
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/b.yuzu"),
+        r#"
+pub from "./a.yuzu" use { greet };
+
+mod Hidden {
+  pub async fn compute(x: Int) -> Int {
+    x + 10
+  }
+}
+
+pub use Hidden::compute as publicCompute;
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/async_only.yuzu"),
+        r#"
+from "std:async" use Async;
+
+pub fn combineAll(tasks: Array<Task<Int, Never>>) -> Task<Array<Int>, Never> {
+  Async::all(tasks)
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "std:ffi" use { Unknown };
+from "./host.mjs" extern {
+  fn resolveLater(n: Int) -> Task<Int, Never>;
+  fn rejectLater() -> Task<Int, [#JsError(Unknown)]>;
+  fn isPositiveZero(opt: Option<Int>) -> Bool;
+}
+from "./b.yuzu" use { greet, publicCompute };
+
+pub const Promise: Int = 1;
+
+pub async fn main() -> {
+  promiseVal: Int,
+  resolved: Int,
+  rejectedCaught: Bool,
+  divZeroPos: Bool,
+  remZeroPos: Bool,
+  yuzuGreet: String,
+  yuzuCompute: Int,
+} {
+  let resolved = await resolveLater(14);
+  let rejectedCaught = try {
+    let _ = await rejectLater();
+    false
+  } catch _e {
+    #JsError(_) => true,
+  };
+  let divZeroPos = isPositiveZero(Int::div(-1, 2));
+  let remZeroPos = isPositiveZero(Int::rem(-2, 2));
+  let yuzuGreet = await greet("yuzu");
+  let yuzuCompute = await publicCompute(32);
+  {
+    promiseVal: Promise,
+    resolved,
+    rejectedCaught,
+    divZeroPos,
+    remZeroPos,
+    yuzuGreet,
+    yuzuCompute,
+  }
+}
+"#,
+    )?;
+
+    let out_dir = tmp.join("dist");
+    let (res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(!res.has_errors(), "diagnostics: {:?}", res.diagnostics);
+    let mjs_path = mjs_path.expect("entry mjs");
+    let b_mjs = out_dir.join("b.mjs");
+    let rt_mjs = out_dir.join("_std/runtime.mjs");
+
+    // Verify `Async::all`-only module emits `_std/runtime.mjs` alongside `_std/async.mjs`.
+    let async_out_dir = tmp.join("dist_async_only");
+    let (ares, amjs) = build_file(&tmp.join("src/async_only.yuzu"), &async_out_dir)?;
+    assert!(!ares.has_errors(), "diagnostics: {:?}", ares.diagnostics);
+    let amjs = amjs.expect("async_only mjs");
+    assert!(async_out_dir.join("_std/async.mjs").is_file());
+    let async_rt_mjs = async_out_dir.join("_std/runtime.mjs");
+    assert!(
+        async_rt_mjs.is_file(),
+        "Async::all-only module must emit _std/runtime.mjs dependency"
+    );
+
+    let runner = format!(
+        r#"
+import {{ pathToFileURL }} from 'node:url';
+const mainMod = await import(pathToFileURL({}).href);
+const bMod = await import(pathToFileURL({}).href);
+const rtMod = await import(pathToFileURL({}).href);
+const asyncOnlyMod = await import(pathToFileURL({}).href);
+const asyncRtMod = await import(pathToFileURL({}).href);
+
+const res = await mainMod.main();
+const extGreet = await bMod.greet('js');
+const extCompute = await bMod.publicCompute(5);
+const eqObjArr = rtMod.$yuzuEq({{}}, []);
+const eqArrObj = rtMod.$yuzuEq([], {{}});
+const eqObjMap = rtMod.$yuzuEq({{}}, new Map([['a', 1]]));
+const eqMapObj = rtMod.$yuzuEq(new Map([['a', 1]]), {{}});
+const combined = await asyncRtMod.$yuzuPromise(asyncOnlyMod.combineAll([
+  asyncRtMod.$yuzuFromPromise(Promise.resolve(1)),
+  asyncRtMod.$yuzuFromPromise(Promise.resolve(2)),
+]));
+console.log(JSON.stringify({{
+  res,
+  extGreet,
+  extCompute,
+  eqObjArr,
+  eqArrObj,
+  eqObjMap,
+  eqMapObj,
+  combined: asyncRtMod.$yuzuUnbox(combined),
+}}));
+"#,
+        serde_json::to_string(&mjs_path.to_string_lossy())?,
+        serde_json::to_string(&b_mjs.to_string_lossy())?,
+        serde_json::to_string(&rt_mjs.to_string_lossy())?,
+        serde_json::to_string(&amjs.to_string_lossy())?,
+        serde_json::to_string(&async_rt_mjs.to_string_lossy())?,
+    );
+    let output = Command::new("node")
+        .args([
+            "--unhandled-rejections=throw",
+            "--input-type=module",
+            "-e",
+            &runner,
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "Node.js failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(parsed["res"]["promiseVal"], 1);
+    assert_eq!(parsed["res"]["resolved"], 42);
+    assert_eq!(parsed["res"]["rejectedCaught"], true);
+    assert_eq!(parsed["res"]["divZeroPos"], true);
+    assert_eq!(parsed["res"]["remZeroPos"], true);
+    assert_eq!(parsed["res"]["yuzuGreet"], "hi yuzu");
+    assert_eq!(parsed["res"]["yuzuCompute"], 42);
+    assert_eq!(parsed["extGreet"], "hi js");
+    assert_eq!(parsed["extCompute"], 15);
+    assert_eq!(parsed["eqObjArr"], false);
+    assert_eq!(parsed["eqArrObj"], false);
+    assert_eq!(parsed["eqObjMap"], false);
+    assert_eq!(parsed["eqMapObj"], false);
+    assert_eq!(parsed["combined"], serde_json::json!([1, 2]));
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}

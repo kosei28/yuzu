@@ -1,7 +1,19 @@
 # JavaScript コード生成・ランタイム表現設計（`yuzu_js`）
 
-本ドキュメントは、検証済み TIR から人間可読な ES Modules（`.mjs`）および Source Map v3（`.mjs.map`）を生成するバックエンド（`yuzu_js`）の詳細設計を定義します。  
+本ドキュメントは、検証済み TIR から人間可読な ES Modules（`.mjs`）および最小ランタイム（`_std/*.mjs`）を生成するバックエンド（`yuzu_js`）の詳細設計を定義します。  
 対応仕様：[`language-spec.md` §1, §8, §9](../spec/language-spec.md)
+
+### モジュール構成（`yuzu_js`）
+
+- `ast.rs`: ES Module 向け構造化 JS AST（`JsModule`, `JsImport`, `JsStmt`, `JsExpr`, `JsPat`）
+- `hygiene.rs`: JS 予約語・制限識別子・非書き込みグローバルのエスケープとローカル変数シャドーイング衛生化
+- `naming.rs`: `$yuzu_async_<id>` / `$yuzu_priv_<id>` / デュアルエクスポート判定 / モジュール識別子割当の単一情報源（`ModuleNames`）
+- `imports.rs`: `yuzu_std::StdRuntimeFile::deps()` を用いた `_std/*.mjs` 推移依存閉包計算と ESM インポート管理（`ImportTable`）
+- `extern_abi.rs`: `TirExternFn` シグネチャからのコールバック適合・`#JsError`・`Task` 計画（`plan_extern_fn`, `extern_returns_task`）
+- `link.rs`: マルチファイル ESM リンク計画（`plan_project_links` — `TirProject` 非破壊での公開エクスポート表・クロスファイル特殊化用 `$yuzu_priv_<id>` 導出・相対 POSIX パス生成）
+- `runtime_assets.rs`: `std/runtime/*.mjs` の埋め込みアセット（`runtime_source`）
+- `lower/{mod,item,async_abi,extern_abi,expr,stmt,pattern}.rs`: モジュール状態（`ModuleLowerer`）と関数/定数/クロージャ単位状態（`FnLowerer`）を分離した Destination-Driven ローワリング
+- `printer.rs`: 防御的括弧付け・`\u{2028}`/`\u{2029}` エスケープ・`["__proto__"]` 計算プロパティ対応の ESM プリティプリンタ
 
 ---
 
@@ -127,8 +139,8 @@ export function $yuzuUnbox(res) {
   - `await task` は `$yuzuUnbox(await $yuzuPromise(task))` へ展開され、同期的にアンボックスするため、`val` が `Task<T, E>` であっても `{ then: (Int) -> Int }` であっても ECMAScript による自動同化・チェック例外漏洩・デッドロックが一切起きません。
   - `$yuzuTask` が生成時に `.catch(() => {})` を付与するため、未待機タスクが失敗しても Node.js の `unhandledRejection` が発火しません（後から `$yuzuUnbox(await $yuzuPromise(task))` を実行すれば元の `$yuzuThrow` が正確に再スローされます）。
 - **外部 JS 境界の相互運用**:
-  - ファイルルートの `pub async fn` は、Yuzu モジュール間呼び出し用の内部エクスポート `$yuzu_async_<id>`（`$yuzuTask` 返却）に加えて、外部 JS 呼び出し元向けに標準の `export async function <name>(...) { return $yuzuUnbox(await $yuzuPromise($yuzu_async_<id>(...))); }` を出力します。
-  - `extern async fn` および `Task<T, E>` を返す同期 `extern fn` は、外部 JS Promise を `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡します。また `WithCtx` / `async` コールバック引数には自動で `$ctx` 転送・アンラップアダプタを挿入します。
+  - ファイルルートの `pub async fn`・`pub extern` 非同期/Task 関数、およびファイルルートから `pub use` / `pub from ... use` で再エクスポートされた非同期/Task 関数は、Yuzu モジュール間呼び出し用の内部エクスポート `$yuzu_async_<id>`（`$yuzuTask` 返却）に加えて、外部 JS 呼び出し元向けに標準の `export async function <name>(...) { return $yuzuUnbox(await $yuzuPromise(...)); }` を出力します。
+  - `extern async fn` は `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡し、`Task<T, E>` を返す同期 `extern fn` は `_std/runtime.mjs` の `$yuzuFromPromise(raw, onReject)` 経由で変換します（ユーザーコード側で `const Promise = ...` とシャドーイングされてもグローバル `Promise` を安全に参照できます）。また `WithCtx` / `async` コールバック引数には自動で `$ctx` 転送・アンラップアダプタを挿入します。
 
 ### 4.2 `extern` FFI 境界の変換
 仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換ラッパへ落とす：
@@ -211,9 +223,8 @@ Yuzu の予約語（31 語）に含まれないが **JavaScript では予約語�
 
 ---
 
-## 7. 最小ランタイム（`_std/`）と Source Map v3
+## 7. 最小ランタイム（`_std/`）
 
-- **最小ランタイム出力**: ビルド先ディレクトリ `<outDir>/_std/` に、実際に使用された標準補助モジュール（`runtime.mjs`, `core.mjs`, `async.mjs`, `json_bridge.mjs`）のみを出力する（ゼロ npm 依存、総計 200 行未満）。
-- **Source Map v3（`.mjs.map`）**:
-  - `JsNode` に `Option<Span>` を付与し、`printer.rs` が出力行・列をカウントしながら VLQ マッピングを生成する。
-  - 各 `.mjs` 末尾に `//# sourceMappingURL=<name>.mjs.map` を付与し、`node --enable-source-maps` で `.yuzu` の元の行・列をスタックトレースへ復元可能にする。
+- **最小ランタイム出力**: ビルド先ディレクトリ `<outDir>/_std/` に、実際に使用された標準補助モジュール（`runtime.mjs`, `core.mjs`, `async.mjs`, `json_bridge.mjs`）と、`yuzu_std::StdRuntimeFile::deps()` で計算される推移依存モジュールのみを出力する（ゼロ npm 依存）。
+- **埋め込みアセット境界**: `std/runtime/*.mjs` は `yuzu_js::runtime_assets` に埋め込まれ、`yuzu_std` は純粋なメタデータクレートとして保つ。
+- **予約パス保護**: ユーザーソースファイルまたは相対 `extern` アセットの出力先が `_std/` 配下と衝突する場合は `E0003` エラーとして出力を中止する。

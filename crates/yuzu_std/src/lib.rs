@@ -1,11 +1,6 @@
-//! Yuzu standard library metadata and JS runtime module registry (`_std/*.mjs`).
+//! Yuzu standard library metadata and runtime module registry.
 
 #![forbid(unsafe_code)]
-
-pub const RUNTIME_MJS: &str = include_str!("../../../std/runtime/runtime.mjs");
-pub const CORE_MJS: &str = include_str!("../../../std/runtime/core.mjs");
-pub const ASYNC_MJS: &str = include_str!("../../../std/runtime/async.mjs");
-pub const JSON_BRIDGE_MJS: &str = include_str!("../../../std/runtime/json_bridge.mjs");
 
 /// Standard library modules importable via `from "std:<name>" use ...`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
