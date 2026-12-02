@@ -269,20 +269,14 @@ impl Checker<'_> {
             .interner
             .intern(&format!("$yuzu_json_dec_val_{}", spec_def_id.0));
 
-        // Pre-register Tie-the-knot stub before recursing into child/recursive fields!
-        let mut init_throw = fx_index_map();
-        let tm_sym = self.interner.intern("TypeMismatch");
-        init_throw.insert(tm_sym, Some(self.state.tys.string));
+        // Pre-register Tie-the-knot stub at bottom (`EffectRow::pure()`) so recursive decoders
+        // only acquire `#TypeMismatch` if a concrete decoding step actually throws it.
         let stub = SpecializedFnInfo {
             spec_def_id,
             name: fn_name,
             params: vec![json_val_ty],
             ret: target_ty,
-            effects: EffectRow::new(
-                None,
-                Some(VariantRow::closed(init_throw)),
-                EffectTail::Closed,
-            ),
+            effects: EffectRow::pure(),
             abi: EffectAbi::Pure,
             in_progress: true,
             has_explicit_effects: false,
