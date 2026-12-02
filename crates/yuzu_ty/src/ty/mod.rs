@@ -111,7 +111,11 @@ pub enum GenericArg {
     Type(TyId),
     RecordRow(RecordRow),
     VariantRow(VariantRow),
-    /// Tail-only row variable argument (`..R` / `..V`), applicable to either record or variant rows.
+    EffectRow(EffectRow),
+    /// Dual polymorphic argument carrying both a variant throw row (`[..E]`) and its linked
+    /// effect row (`! { ..E }`) without dropping either component across alias/opaque expansion.
+    VariantAndEffect(VariantRow, EffectRow),
+    /// Tail-only row variable argument (`..R` / `..V` / `..E`).
     RowTail(RowTail),
 }
 
@@ -363,7 +367,7 @@ impl TyInterner {
         let mut ty_map: FxIndexMap<TypeParamId, TyId> = fx_index_map();
         let mut rec_map: FxIndexMap<TypeParamId, RecordRow> = fx_index_map();
         let mut var_map: FxIndexMap<TypeParamId, VariantRow> = fx_index_map();
-        let eff_map: FxIndexMap<TypeParamId, EffectRow> = fx_index_map();
+        let mut eff_map: FxIndexMap<TypeParamId, EffectRow> = fx_index_map();
         for (&tp, arg) in params.iter().zip(args) {
             match arg {
                 GenericArg::Type(t) => {
@@ -375,9 +379,23 @@ impl TyInterner {
                 GenericArg::VariantRow(v) => {
                     var_map.insert(tp, v.clone());
                 }
+                GenericArg::EffectRow(e) => {
+                    eff_map.insert(tp, e.clone());
+                }
+                GenericArg::VariantAndEffect(v, e) => {
+                    var_map.insert(tp, v.clone());
+                    eff_map.insert(tp, e.clone());
+                }
                 GenericArg::RowTail(tail) => {
                     rec_map.insert(tp, RecordRow::open(fx_index_map(), *tail));
                     var_map.insert(tp, VariantRow::open(fx_index_map(), *tail));
+                    let eff_tail = match *tail {
+                        RowTail::Closed => EffectTail::Closed,
+                        RowTail::Param(p) => EffectTail::Param(p),
+                        RowTail::Infer(_) => EffectTail::Closed,
+                        RowTail::Error => EffectTail::Error,
+                    };
+                    eff_map.insert(tp, EffectRow::new(None, None, eff_tail));
                 }
             }
         }

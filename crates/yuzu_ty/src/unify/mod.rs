@@ -30,12 +30,15 @@ pub struct UnifyCtx<'a> {
     pub param_lacks: &'a FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
 }
 
+/// Key for coinductive recursion guards, tracking ABI-strictness context (`in_container`, `fn_depth.min(2)`)
+/// so a coinductive assumption entered before strict ABI checking never bypasses deeper `E0401` checks.
+pub(super) type ActivePairKey = (CanonTy, CanonTy, bool, u8);
+
 /// Union-Find unification engine for types (`?T`), Rémy rows (`..?r` / `..?v`), and effect rows (`..?e`).
 #[derive(Clone, Debug, Default)]
 pub struct UnifyTable {
     vars: VarStore,
-    /// Coinductive assumption set keyed by exact canonical structural keys (handles generic recursive aliases).
-    active_pairs: FxIndexSet<(CanonTy, CanonTy)>,
+    active_pairs: FxIndexSet<ActivePairKey>,
     unfold_depth: u32,
     /// Non-zero when unifying inside an existing compound container (Record/Tuple/Array/Variant/etc.),
     /// where `Pure` vs `WithCtx` function ABI coercion cannot insert an adapter.
@@ -518,6 +521,33 @@ impl UnifyTable {
         }
     }
 
+    fn unify_generic_effect_rows(
+        &mut self,
+        tys: &mut TyInterner,
+        ctx: UnifyCtx<'_>,
+        e1: &EffectRow,
+        e2: &EffectRow,
+        span: Span,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let e1_norm = self.normalize_effect_row(e1);
+        let e2_norm = self.normalize_effect_row(e2);
+        if self.is_effect_row_abi_committed(&e1_norm)
+            && self.is_effect_row_abi_committed(&e2_norm)
+            && self.effect_row_abi(&e1_norm) != self.effect_row_abi(&e2_norm)
+        {
+            diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0401,
+                    "cannot coerce function Effect ABI (`Pure` vs `Ask`/`..E`) inside a generic container",
+                )
+                .with_primary_label(span, "incompatible effect row ABI"),
+            );
+        }
+        self.unify_effect_rows(tys, ctx, e1, e2, span, diagnostics);
+        self.unify_effect_rows(tys, ctx, e2, e1, span, diagnostics);
+    }
+
     fn unify_generic_arg(
         &mut self,
         tys: &mut TyInterner,
@@ -537,72 +567,233 @@ impl UnifyTable {
             (GenericArg::VariantRow(v1), GenericArg::VariantRow(v2)) => {
                 self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
             }
-            (GenericArg::RowTail(t1), GenericArg::RowTail(t2)) => {
-                let is_variant = match (t1, t2) {
-                    (RowTail::Infer(rv), _) | (_, RowTail::Infer(rv)) => {
-                        self.vars.row_var_kind(rv) == RowKind::Variant
+            (GenericArg::EffectRow(e1), GenericArg::EffectRow(e2)) => {
+                self.unify_generic_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
+            }
+            (GenericArg::VariantAndEffect(v1, e1), GenericArg::VariantAndEffect(v2, e2)) => {
+                self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
+                self.unify_generic_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
+            }
+            (GenericArg::VariantAndEffect(v1, _), GenericArg::VariantRow(v2)) => {
+                self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
+            }
+            (GenericArg::VariantRow(v1), GenericArg::VariantAndEffect(v2, _)) => {
+                self.unify_variant_rows(tys, ctx, &v1, &v2, span, diagnostics);
+            }
+            (GenericArg::VariantAndEffect(_, e1), GenericArg::EffectRow(e2)) => {
+                self.unify_generic_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
+            }
+            (GenericArg::EffectRow(e1), GenericArg::VariantAndEffect(_, e2)) => {
+                self.unify_generic_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
+            }
+            (GenericArg::VariantAndEffect(v1, e1), GenericArg::RowTail(t2)) => {
+                if matches!(t2, RowTail::Infer(rv) if self.vars.row_var_kind(rv) != RowKind::Variant)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "incompatible generic arguments"),
+                    );
+                } else {
+                    self.unify_variant_rows(
+                        tys,
+                        ctx,
+                        &v1,
+                        &VariantRow::open(fx_index_map(), t2),
+                        span,
+                        diagnostics,
+                    );
+                    if !matches!(t2, RowTail::Infer(_)) {
+                        let et = match t2 {
+                            RowTail::Closed => EffectTail::Closed,
+                            RowTail::Param(p) => EffectTail::Param(p),
+                            RowTail::Error | RowTail::Infer(_) => EffectTail::Error,
+                        };
+                        self.unify_generic_effect_rows(
+                            tys,
+                            ctx,
+                            &e1,
+                            &EffectRow::new(None, None, et),
+                            span,
+                            diagnostics,
+                        );
                     }
-                    _ => false,
-                };
-                if is_variant {
+                }
+            }
+            (GenericArg::RowTail(t1), GenericArg::VariantAndEffect(v2, e2)) => {
+                if matches!(t1, RowTail::Infer(rv) if self.vars.row_var_kind(rv) != RowKind::Variant)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "incompatible generic arguments"),
+                    );
+                } else {
                     self.unify_variant_rows(
                         tys,
                         ctx,
                         &VariantRow::open(fx_index_map(), t1),
-                        &VariantRow::open(fx_index_map(), t2),
+                        &v2,
                         span,
                         diagnostics,
+                    );
+                    if !matches!(t1, RowTail::Infer(_)) {
+                        let et = match t1 {
+                            RowTail::Closed => EffectTail::Closed,
+                            RowTail::Param(p) => EffectTail::Param(p),
+                            RowTail::Error | RowTail::Infer(_) => EffectTail::Error,
+                        };
+                        self.unify_generic_effect_rows(
+                            tys,
+                            ctx,
+                            &EffectRow::new(None, None, et),
+                            &e2,
+                            span,
+                            diagnostics,
+                        );
+                    }
+                }
+            }
+            (GenericArg::RowTail(t1), GenericArg::EffectRow(e2)) => {
+                let et = match t1 {
+                    RowTail::Closed => EffectTail::Closed,
+                    RowTail::Param(p) => EffectTail::Param(p),
+                    RowTail::Infer(_) | RowTail::Error => EffectTail::Error,
+                };
+                if et == EffectTail::Error && matches!(t1, RowTail::Infer(_)) {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "incompatible generic arguments"),
+                    );
+                } else {
+                    let e1 = EffectRow::new(None, None, et);
+                    self.unify_generic_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
+                }
+            }
+            (GenericArg::EffectRow(e1), GenericArg::RowTail(t2)) => {
+                let et = match t2 {
+                    RowTail::Closed => EffectTail::Closed,
+                    RowTail::Param(p) => EffectTail::Param(p),
+                    RowTail::Infer(_) | RowTail::Error => EffectTail::Error,
+                };
+                if et == EffectTail::Error && matches!(t2, RowTail::Infer(_)) {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "incompatible generic arguments"),
+                    );
+                } else {
+                    let e2 = EffectRow::new(None, None, et);
+                    self.unify_generic_effect_rows(tys, ctx, &e1, &e2, span, diagnostics);
+                }
+            }
+            (GenericArg::RowTail(t1), GenericArg::RowTail(t2)) => {
+                let k1 = match t1 {
+                    RowTail::Infer(rv) => Some(self.vars.row_var_kind(rv)),
+                    _ => None,
+                };
+                let k2 = match t2 {
+                    RowTail::Infer(rv) => Some(self.vars.row_var_kind(rv)),
+                    _ => None,
+                };
+                match (k1, k2) {
+                    (Some(RowKind::Record), Some(RowKind::Variant))
+                    | (Some(RowKind::Variant), Some(RowKind::Record)) => {
+                        diagnostics.push(
+                            Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                                .with_primary_label(span, "incompatible row kinds"),
+                        );
+                    }
+                    (Some(RowKind::Variant), _) | (_, Some(RowKind::Variant)) => {
+                        self.unify_variant_rows(
+                            tys,
+                            ctx,
+                            &VariantRow::open(fx_index_map(), t1),
+                            &VariantRow::open(fx_index_map(), t2),
+                            span,
+                            diagnostics,
+                        );
+                    }
+                    _ => {
+                        self.unify_record_rows(
+                            tys,
+                            ctx,
+                            &RecordRow::open(fx_index_map(), t1),
+                            &RecordRow::open(fx_index_map(), t2),
+                            span,
+                            diagnostics,
+                        );
+                    }
+                }
+            }
+            (GenericArg::RowTail(t1), GenericArg::RecordRow(r2)) => {
+                if matches!(t1, RowTail::Infer(rv) if self.vars.row_var_kind(rv) != RowKind::Record)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "expected record row"),
                     );
                 } else {
                     self.unify_record_rows(
                         tys,
                         ctx,
                         &RecordRow::open(fx_index_map(), t1),
+                        &r2,
+                        span,
+                        diagnostics,
+                    );
+                }
+            }
+            (GenericArg::RecordRow(r1), GenericArg::RowTail(t2)) => {
+                if matches!(t2, RowTail::Infer(rv) if self.vars.row_var_kind(rv) != RowKind::Record)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "expected record row"),
+                    );
+                } else {
+                    self.unify_record_rows(
+                        tys,
+                        ctx,
+                        &r1,
                         &RecordRow::open(fx_index_map(), t2),
                         span,
                         diagnostics,
                     );
                 }
             }
-            (GenericArg::RowTail(t1), GenericArg::RecordRow(r2)) => {
-                self.unify_record_rows(
-                    tys,
-                    ctx,
-                    &RecordRow::open(fx_index_map(), t1),
-                    &r2,
-                    span,
-                    diagnostics,
-                );
-            }
-            (GenericArg::RecordRow(r1), GenericArg::RowTail(t2)) => {
-                self.unify_record_rows(
-                    tys,
-                    ctx,
-                    &r1,
-                    &RecordRow::open(fx_index_map(), t2),
-                    span,
-                    diagnostics,
-                );
-            }
             (GenericArg::RowTail(t1), GenericArg::VariantRow(v2)) => {
-                self.unify_variant_rows(
-                    tys,
-                    ctx,
-                    &VariantRow::open(fx_index_map(), t1),
-                    &v2,
-                    span,
-                    diagnostics,
-                );
+                if matches!(t1, RowTail::Infer(rv) if self.vars.row_var_kind(rv) != RowKind::Variant)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "expected variant row"),
+                    );
+                } else {
+                    self.unify_variant_rows(
+                        tys,
+                        ctx,
+                        &VariantRow::open(fx_index_map(), t1),
+                        &v2,
+                        span,
+                        diagnostics,
+                    );
+                }
             }
             (GenericArg::VariantRow(v1), GenericArg::RowTail(t2)) => {
-                self.unify_variant_rows(
-                    tys,
-                    ctx,
-                    &v1,
-                    &VariantRow::open(fx_index_map(), t2),
-                    span,
-                    diagnostics,
-                );
+                if matches!(t2, RowTail::Infer(rv) if self.vars.row_var_kind(rv) != RowKind::Variant)
+                {
+                    diagnostics.push(
+                        Diagnostic::error(ErrorCode::E0300, "generic argument kind mismatch")
+                            .with_primary_label(span, "expected variant row"),
+                    );
+                } else {
+                    self.unify_variant_rows(
+                        tys,
+                        ctx,
+                        &v1,
+                        &VariantRow::open(fx_index_map(), t2),
+                        span,
+                        diagnostics,
+                    );
+                }
             }
             _ => {
                 diagnostics.push(
@@ -1013,5 +1204,14 @@ mod tests {
                 .is_some_and(|v| v.cases.contains_key(&boom_sym)),
             "expected Throw<[#Boom]> to be preserved alongside Param(E): {merged2:?}"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "attempted to link non-Variant")]
+    fn var_store_rejects_cross_kind_row_var_linking() {
+        let mut u = UnifyTable::new();
+        let rv = u.fresh_row_var(RowKind::Record, fx_index_set());
+        u.vars
+            .link_variant_row_var(rv, VariantRow::closed(fx_index_map()));
     }
 }

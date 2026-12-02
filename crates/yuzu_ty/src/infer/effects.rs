@@ -126,7 +126,15 @@ impl Checker<'_> {
     pub(super) fn merge_throw_ty(&mut self, ty: TyId, span: Span, track_infer_tail: bool) {
         let head = self.expand_head(ty);
         match self.state.tys.get(head).clone() {
-            TyKind::Never | TyKind::Error => {}
+            TyKind::Never => {}
+            TyKind::Error => {
+                // Keep an error marker in ambient throws so enclosing `try ... catch` never
+                // collapses recovered `Task` error types to `Never`.
+                self.body
+                    .ambient
+                    .throw_open_tails
+                    .push((RowTail::Error, span));
+            }
             TyKind::Variant(row) => {
                 let flat = self.unify.normalize_variant_row(&row);
                 for (tag, payload) in flat.cases {
@@ -141,6 +149,12 @@ impl Checker<'_> {
                     }
                     RowTail::Infer(rv) if track_infer_tail => {
                         self.body.ambient.throw_capture_vars.push((rv, span));
+                    }
+                    RowTail::Error => {
+                        self.body
+                            .ambient
+                            .throw_open_tails
+                            .push((RowTail::Error, span));
                     }
                     _ => {}
                 }
@@ -157,7 +171,23 @@ impl Checker<'_> {
             TyKind::Param(tp) => {
                 self.body.ambient.throw_ty_params.push((tp, span));
             }
-            _ => {}
+            _ => {
+                let ty_str = self.state.tys.display(head, self.interner);
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0402,
+                        format!("cannot await `Task` with non-variant error type `{ty_str}`"),
+                    )
+                    .with_primary_label(span, "non-variant `Task` error type")
+                    .with_note(
+                        "`Task<T, E>` error type `E` must be `Never` or a variant type `[#Tag | ...]`",
+                    ),
+                );
+                self.body
+                    .ambient
+                    .throw_open_tails
+                    .push((RowTail::Error, span));
+            }
         }
     }
 
@@ -235,9 +265,8 @@ impl Checker<'_> {
         let mut req_open_throw = ambient.throw_open_tails.clone();
         let mut req_poly_tails: Vec<(EffectTail, Span)> = Vec::new();
         for &(pt, pspan) in &ambient.poly_tails {
-            let resolved = self
-                .unify
-                .normalize_effect_row(&EffectRow::new(None, None, pt));
+            let resolved =
+                self.normalize_and_validate_effect_row(&EffectRow::new(None, None, pt), pspan);
             if let Some(ar) = resolved.ask {
                 req_performed_ask.get_or_insert(pspan);
                 let rec = self.unify.normalize_record_row(&ar);
@@ -425,6 +454,9 @@ impl Checker<'_> {
             }
         }
         for (tail, tspan) in &req_open_throw {
+            if *tail == RowTail::Error {
+                continue;
+            }
             let covered_by_decl = decl_throw.as_ref().is_some_and(|dt| dt.tail == *tail)
                 || matches!(*tail, RowTail::Param(tp) if decl.tail == EffectTail::Param(tp));
             if !covered_by_decl && !allow_unhandled_throw {
@@ -612,9 +644,8 @@ impl Checker<'_> {
             .throw_ty_params
             .extend(inner.throw_ty_params);
         for (pt, pspan) in inner.poly_tails {
-            let resolved = self
-                .unify
-                .normalize_effect_row(&EffectRow::new(None, None, pt));
+            let resolved =
+                self.normalize_and_validate_effect_row(&EffectRow::new(None, None, pt), pspan);
             if let Some(ar) = resolved.ask {
                 let rec = self.unify.normalize_record_row(&ar);
                 for (field, req_ty) in rec.fields {
@@ -824,9 +855,8 @@ impl Checker<'_> {
         let mut inner_throw_capture_vars = inner.throw_capture_vars;
         let mut remaining_poly_tails: Vec<(EffectTail, Span)> = Vec::new();
         for (pt, pspan) in inner.poly_tails {
-            let resolved = self
-                .unify
-                .normalize_effect_row(&EffectRow::new(None, None, pt));
+            let resolved =
+                self.normalize_and_validate_effect_row(&EffectRow::new(None, None, pt), pspan);
             if let Some(ar) = resolved.ask {
                 self.body.ambient.performed_ask_span.get_or_insert(pspan);
                 let rec = self.unify.normalize_record_row(&ar);
@@ -994,7 +1024,10 @@ impl Checker<'_> {
                 }
             }
         }
-        let thrown_ty = if invalid_inspect {
+        let has_error_throw = inner_throw_open_tails
+            .iter()
+            .any(|&(t, _)| t == RowTail::Error);
+        let thrown_ty = if invalid_inspect || has_error_throw {
             self.state.tys.error
         } else if thrown_cases.is_empty() && !body_has_open_tail {
             self.state.tys.never
@@ -1261,6 +1294,9 @@ impl Checker<'_> {
         }
         let mut throw_tail = RowTail::Closed;
         for &(t, tspan) in &ambient.throw_open_tails {
+            if t == RowTail::Error {
+                continue;
+            }
             if throw_tail == RowTail::Closed {
                 throw_tail = t;
             } else if t != RowTail::Closed && t != throw_tail {
@@ -1285,9 +1321,8 @@ impl Checker<'_> {
         let mut eff_tail = EffectTail::Closed;
         let mut performed_ask = ambient.performed_ask_span;
         for &(pt, pspan) in &ambient.poly_tails {
-            let resolved = self
-                .unify
-                .normalize_effect_row(&EffectRow::new(None, None, pt));
+            let resolved =
+                self.normalize_and_validate_effect_row(&EffectRow::new(None, None, pt), pspan);
             if let Some(ar) = resolved.ask {
                 performed_ask.get_or_insert(pspan);
                 let flat = self.unify.normalize_record_row(&ar);

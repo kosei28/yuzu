@@ -2,7 +2,7 @@
 
 use yuzu_base::Interner;
 
-use crate::ty::{GenericArg, RowTail, TyId, TyInterner, TyKind};
+use crate::ty::{EffectTail, GenericArg, RowTail, TyId, TyInterner, TyKind};
 
 impl TyInterner {
     /// Format a type cleanly for diagnostic messages.
@@ -145,6 +145,17 @@ impl TyInterner {
                 GenericArg::VariantRow(v) => self
                     .display_tail(v.tail, interner)
                     .unwrap_or_else(|| "[]".to_owned()),
+                GenericArg::EffectRow(e) | GenericArg::VariantAndEffect(_, e) => match e.tail {
+                    EffectTail::Param(tp) => format!(
+                        "..{}",
+                        self.type_param_names
+                            .get(&tp)
+                            .map_or("E", |s| interner.resolve(*s))
+                    ),
+                    EffectTail::Infer(ev) => format!("..?e{}", ev.0),
+                    EffectTail::Closed => "{}".to_owned(),
+                    EffectTail::Error => "..<error>".to_owned(),
+                },
                 GenericArg::RowTail(t) => self
                     .display_tail(*t, interner)
                     .unwrap_or_else(|| "..".to_owned()),

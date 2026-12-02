@@ -28,6 +28,8 @@ pub(crate) struct FnScheme {
     /// Effect row params (`..E`) appearing inside a compound container or deeply nested function
     /// (`fn_depth >= 2`), which must remain pinned to `WithCtx` ABI at instantiation sites.
     pub(crate) container_effect_params: FxIndexSet<TypeParamId>,
+    /// Row params that had conflicting kind usage (`Record` vs `Variant`/`Effect`) in the signature.
+    pub(crate) error_row_params: FxIndexSet<TypeParamId>,
     pub(crate) runtime_abi: FnRuntimeAbi,
 }
 

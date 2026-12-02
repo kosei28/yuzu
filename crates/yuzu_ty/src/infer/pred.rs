@@ -308,6 +308,29 @@ impl Checker<'_> {
                         .flatten()
                         .all(|&v| self.is_concrete_ty_inner(v, seen))
             }
+            GenericArg::EffectRow(er) => {
+                let flat = self.unify.normalize_effect_row(&er);
+                matches!(flat.tail, EffectTail::Closed)
+                    && flat.ask.as_ref().is_none_or(|ar| {
+                        let r = self.unify.normalize_record_row(ar);
+                        matches!(r.tail, RowTail::Closed)
+                            && r.fields
+                                .values()
+                                .all(|&v| self.is_concrete_ty_inner(v, seen))
+                    })
+                    && flat.throw.as_ref().is_none_or(|vr| {
+                        let v = self.unify.normalize_variant_row(vr);
+                        matches!(v.tail, RowTail::Closed)
+                            && v.cases
+                                .values()
+                                .flatten()
+                                .all(|&p| self.is_concrete_ty_inner(p, seen))
+                    })
+            }
+            GenericArg::VariantAndEffect(vr, er) => {
+                self.is_concrete_generic_arg(GenericArg::VariantRow(vr), seen)
+                    && self.is_concrete_generic_arg(GenericArg::EffectRow(er), seen)
+            }
             GenericArg::RowTail(rt) => match self.unify.resolve_row_tail_arg(rt) {
                 GenericArg::RowTail(tail) => matches!(tail, RowTail::Closed),
                 other => self.is_concrete_generic_arg(other, seen),

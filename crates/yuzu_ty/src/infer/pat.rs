@@ -59,8 +59,8 @@ impl Checker<'_> {
             Pat::Ident(sym) => {
                 if let Some(&lid) = self.rf.pat_locals.get(&pat_id) {
                     if let Some(&prev_ty) = self.local_tys.get(&lid) {
-                        // Same LocalId bound across `|` OR pattern alternatives: unify types!
-                        self.unify(prev_ty, ty, span);
+                        // Same LocalId bound across `|` OR pattern alternatives cannot adapt ABI.
+                        self.unify_in_container(prev_ty, ty, span);
                     } else {
                         self.local_tys.insert(lid, ty);
                     }

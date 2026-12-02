@@ -122,15 +122,35 @@ impl VarStore {
     }
 
     pub(super) fn link_record_row_var(&mut self, var: RowVarId, row: RecordRow) {
-        if let Some(slot) = self.row_vars.get_mut(var.0 as usize) {
-            *slot = RowVarState::LinkedRecord(row);
+        let Some(slot) = self.row_vars.get_mut(var.0 as usize) else {
+            ice!("record row variable out of bounds");
+        };
+        if !matches!(
+            slot,
+            RowVarState::Unbound {
+                kind: RowKind::Record,
+                ..
+            }
+        ) {
+            ice!("attempted to link non-Record or already-linked row var as Record");
         }
+        *slot = RowVarState::LinkedRecord(row);
     }
 
     pub(super) fn link_variant_row_var(&mut self, var: RowVarId, row: VariantRow) {
-        if let Some(slot) = self.row_vars.get_mut(var.0 as usize) {
-            *slot = RowVarState::LinkedVariant(row);
+        let Some(slot) = self.row_vars.get_mut(var.0 as usize) else {
+            ice!("variant row variable out of bounds");
+        };
+        if !matches!(
+            slot,
+            RowVarState::Unbound {
+                kind: RowKind::Variant,
+                ..
+            }
+        ) {
+            ice!("attempted to link non-Variant or already-linked row var as Variant");
         }
+        *slot = RowVarState::LinkedVariant(row);
     }
 
     #[must_use]

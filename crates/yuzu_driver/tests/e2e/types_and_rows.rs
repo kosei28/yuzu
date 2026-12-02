@@ -686,3 +686,128 @@ pub fn main() -> {
     assert_eq!(res["divergingOk"], 55);
     Ok(())
 }
+
+#[test]
+fn e2e_late_expected_fn_adapt_and_effect_parameterized_type_alias()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+type Handler<..E> = (Int) -> Int ! { ..E };
+
+fn callHandler<..F>(h: Handler<..F>, x: Int) -> Int ! { ..F } {
+  h(x)
+}
+
+fn askFn(x: Int) -> Int ! { Ask<{ a: Int }> } {
+  let { a } = perform Ask();
+  x + a
+}
+
+fn pureFn(x: Int) -> Int {
+  x + 1
+}
+
+fn ignoreAndReturnPure<T>(_x: T) -> (Int) -> Int {
+  pureFn
+}
+
+fn lateAdaptCheck() -> Int ! { Ask<{ a: Int }> } {
+  let mut xs = [];
+  xs = [ignoreAndReturnPure({ xs = [askFn]; 0 })];
+  match Array::get(xs, 0) {
+    #Some(f) => f(10),
+    #None => -1,
+  }
+}
+
+pub mod BoxMod {
+  pub opaque type BoxVar<..V> = [#A | ..V];
+  pub fn make<..V>(v: [#A | ..V]) -> BoxVar<..V> { v }
+  pub fn idInner<..R>(b: BoxVar<..R>) -> BoxVar<..R> { b }
+  pub fn unwrap<..V>(b: BoxVar<..V>) -> Int {
+    match b {
+      #A => 1,
+      _ => 0,
+    }
+  }
+  pub fn checkInner() -> Int {
+    let b = idInner(make(#A));
+    match b {
+      #A => 1,
+      _ => 0,
+    }
+  }
+}
+
+fn idBoxVarOuter<..R>(b: BoxMod::BoxVar<..R>) -> BoxMod::BoxVar<..R> {
+  b
+}
+
+pub mod BoxEffMod {
+  pub opaque type BoxEff<..E> = (Int) -> Int ! { ..E };
+  pub fn wrap<..E>(f: (Int) -> Int ! { ..E }) -> BoxEff<..E> { f }
+  pub fn call<..E>(b: BoxEff<..E>, x: Int) -> Int ! { ..E } { b(x) }
+}
+
+fn idBoxEffOuter<..E>(b: BoxEffMod::BoxEff<..E>) -> BoxEffMod::BoxEff<..E> {
+  b
+}
+
+type RecHandler<..E> = (Int) -> RecHandler<..E> ! { ..E };
+type AskRec = (Int) -> AskRec ! { Ask<{ a: Int }> };
+
+fn askRecStep(x: Int) -> AskRec ! { Ask<{ a: Int }> } {
+  let { a } = perform Ask();
+  let _ = x + a;
+  askRecStep
+}
+
+fn runDualRec<..E>(err: [..E], h: RecHandler<..E>) -> Int ! { ..E } {
+  let _ = err;
+  let g = h(1);
+  let _ = g(2);
+  7
+}
+
+pub fn main() -> {
+  lateAdapted: Int,
+  handlerPure: Int,
+  handlerAsk: Int,
+  opaqueVarInner: Int,
+  opaqueVarOuter: Int,
+  opaqueEffAsk: Int,
+  dualRecAsk: Int,
+} {
+  let lateAdapted = provide { a: 100 } { lateAdaptCheck() };
+  let handlerPure = callHandler(pureFn, 41);
+  let handlerAsk = provide { a: 5 } { callHandler(askFn, 37) };
+  let opaqueVarInner = BoxMod::checkInner();
+  let opaqueVarOuter = BoxMod::unwrap(idBoxVarOuter(BoxMod::make(#A)));
+  let opaqueEffAsk = provide { a: 10 } { BoxEffMod::call(idBoxEffOuter(BoxEffMod::wrap(askFn)), 32) };
+  let dualRecAsk = provide { a: 7 } {
+    try {
+      runDualRec(#Tag, askRecStep)
+    } catch _ {
+      #Tag => -1,
+    }
+  };
+  {
+    lateAdapted,
+    handlerPure,
+    handlerAsk,
+    opaqueVarInner,
+    opaqueVarOuter,
+    opaqueEffAsk,
+    dualRecAsk,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("late_adapt_and_effect_alias", src)?;
+    assert_eq!(res["lateAdapted"], 11);
+    assert_eq!(res["handlerPure"], 42);
+    assert_eq!(res["handlerAsk"], 42);
+    assert_eq!(res["opaqueVarInner"], 1);
+    assert_eq!(res["opaqueVarOuter"], 1);
+    assert_eq!(res["opaqueEffAsk"], 42);
+    assert_eq!(res["dualRecAsk"], 7);
+    Ok(())
+}

@@ -1,16 +1,17 @@
 //! Type expression lowering, effect clause lowering, row constraint collection, and generic instantiation.
 
-use yuzu_base::{FxIndexMap, FxIndexSet, Span, Symbol, fx_index_map, fx_index_set};
+use yuzu_base::{FxIndexMap, FxIndexSet, Span, fx_index_map, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::*;
 use yuzu_resolve::{DefId, DefKind, PrimTy, Res, StdBuiltinType, TypeParamId};
 
+use crate::abi::FnScheme;
 use crate::comptime_api::ComptimeValue;
 use crate::ty::{
     EffectRow, EffectTail, GenericArg, RecordRow, RowKind, RowTail, TyId, TyKind, VariantRow,
 };
 
-use super::{Checker, RowConstraintAcc};
+use super::{Checker, CollectedRowConstraints, RowConstraintAcc};
 
 impl Checker<'_> {
     pub(super) fn lower_effects(&mut self, items: &[EffectItem], span: Span) -> EffectRow {
@@ -154,20 +155,155 @@ impl Checker<'_> {
     pub(super) fn collect_row_constraints(
         &mut self,
         ty: TyId,
-        lacks: &mut FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
-        kinds: &mut FxIndexMap<TypeParamId, RowKind>,
-        eff_params: &mut FxIndexSet<TypeParamId>,
-        container_eff_params: &mut FxIndexSet<TypeParamId>,
-    ) {
+        span: Span,
+    ) -> CollectedRowConstraints {
+        self.collect_row_constraints_with_opts(ty, span, true).0
+    }
+
+    pub(super) fn collect_row_constraints_with_opts(
+        &mut self,
+        ty: TyId,
+        span: Span,
+        emit_diagnostics: bool,
+    ) -> (CollectedRowConstraints, FxIndexSet<TypeParamId>) {
         let mut acc = RowConstraintAcc {
-            lacks,
-            kinds,
-            eff_params,
-            container_eff_params,
+            span,
+            emit_diagnostics,
+            direct_conflicts: fx_index_set(),
+            out: CollectedRowConstraints::default(),
             seen: fx_index_set(),
             visited_aliases: fx_index_set(),
         };
         self.collect_row_constraints_inner(ty, false, 0, &mut acc);
+        (acc.out, acc.direct_conflicts)
+    }
+
+    fn set_row_param_top(tp: TypeParamId, acc: &mut RowConstraintAcc) {
+        acc.out.error_row_params.insert(tp);
+        acc.out.row_kinds.shift_remove(&tp);
+        acc.out.effect_params.shift_remove(&tp);
+        acc.out.container_effect_params.shift_remove(&tp);
+    }
+
+    fn mark_direct_row_kind_conflict(
+        &mut self,
+        tp: TypeParamId,
+        message: &str,
+        acc: &mut RowConstraintAcc,
+    ) {
+        Self::set_row_param_top(tp, acc);
+        if acc.direct_conflicts.insert(tp) && acc.emit_diagnostics {
+            self.state.diagnostics.push(
+                Diagnostic::error(ErrorCode::E0300, message)
+                    .with_primary_label(acc.span, "conflicting row parameter kind"),
+            );
+        }
+    }
+
+    fn record_row_kind_use(&mut self, tp: TypeParamId, kind: RowKind, acc: &mut RowConstraintAcc) {
+        if acc.out.error_row_params.contains(&tp) {
+            return;
+        }
+        let conflict = acc.out.row_kinds.get(&tp).is_some_and(|&prev| prev != kind)
+            || (kind == RowKind::Record && acc.out.effect_params.contains(&tp));
+        if conflict {
+            let name = self
+                .interner
+                .resolve(self.resolved.type_params[tp.0 as usize].name)
+                .to_owned();
+            let msg = format!(
+                "row parameter `..{name}` cannot be used with conflicting row kinds (record vs variant/effect)"
+            );
+            self.mark_direct_row_kind_conflict(tp, &msg, acc);
+        } else {
+            acc.out.row_kinds.insert(tp, kind);
+        }
+    }
+
+    fn record_effect_param_use(
+        &mut self,
+        tp: TypeParamId,
+        in_container: bool,
+        fn_depth: u32,
+        acc: &mut RowConstraintAcc,
+    ) {
+        if acc.out.error_row_params.contains(&tp) {
+            return;
+        }
+        if acc.out.row_kinds.get(&tp) == Some(&RowKind::Record) {
+            let name = self
+                .interner
+                .resolve(self.resolved.type_params[tp.0 as usize].name)
+                .to_owned();
+            let msg = format!(
+                "row parameter `..{name}` cannot be used as both a record row and an effect row"
+            );
+            self.mark_direct_row_kind_conflict(tp, &msg, acc);
+            return;
+        }
+        acc.out.effect_params.insert(tp);
+        if in_container || fn_depth >= 2 {
+            acc.out.container_effect_params.insert(tp);
+        }
+    }
+
+    fn propagate_type_def_param_constraints(
+        &mut self,
+        def_id: DefId,
+        args: &[GenericArg],
+        in_container: bool,
+        fn_depth: u32,
+        acc: &mut RowConstraintAcc,
+    ) {
+        let Some(callee_rc) = self.state.type_row_constraints.get(&def_id).cloned() else {
+            return;
+        };
+        let Some(formal_params) = self.resolved.item_type_params.get(&def_id).cloned() else {
+            return;
+        };
+        for (&formal_tp, arg) in formal_params.iter().zip(args) {
+            let arg_tp = match arg {
+                GenericArg::RowTail(RowTail::Param(p)) => Some(*p),
+                GenericArg::RecordRow(r) => match r.tail {
+                    RowTail::Param(p) => Some(p),
+                    _ => None,
+                },
+                GenericArg::VariantRow(v) => match v.tail {
+                    RowTail::Param(p) => Some(p),
+                    _ => None,
+                },
+                GenericArg::EffectRow(e) => match e.tail {
+                    EffectTail::Param(p) => Some(p),
+                    _ => None,
+                },
+                GenericArg::VariantAndEffect(v, e) => match (v.tail, e.tail) {
+                    (RowTail::Param(p), _) | (_, EffectTail::Param(p)) => Some(p),
+                    _ => None,
+                },
+                GenericArg::RowTail(_) | GenericArg::Type(_) => None,
+            };
+            let Some(arg_tp) = arg_tp else {
+                continue;
+            };
+            if let Some(lacks) = callee_rc.param_lacks.get(&formal_tp) {
+                acc.out
+                    .param_lacks
+                    .entry(arg_tp)
+                    .or_insert_with(fx_index_set)
+                    .extend(lacks.iter().copied());
+            }
+            if callee_rc.error_row_params.contains(&formal_tp) {
+                Self::set_row_param_top(arg_tp, acc);
+                continue;
+            }
+            if let Some(&rk) = callee_rc.row_kinds.get(&formal_tp) {
+                self.record_row_kind_use(arg_tp, rk, acc);
+            }
+            if callee_rc.effect_params.contains(&formal_tp) {
+                let pinned = in_container || callee_rc.container_effect_params.contains(&formal_tp);
+                self.record_effect_param_use(arg_tp, pinned, fn_depth, acc);
+            }
+        }
     }
 
     pub(super) fn collect_row_constraints_inner(
@@ -175,7 +311,7 @@ impl Checker<'_> {
         ty: TyId,
         in_container: bool,
         fn_depth: u32,
-        acc: &mut RowConstraintAcc<'_>,
+        acc: &mut RowConstraintAcc,
     ) {
         let depth_bucket = u8::try_from(fn_depth.min(2)).unwrap_or(2);
         if !acc.seen.insert((ty, in_container, depth_bucket)) {
@@ -200,8 +336,9 @@ impl Checker<'_> {
             }
             TyKind::Record(row) => {
                 if let RowTail::Param(tp) = row.tail {
-                    acc.kinds.insert(tp, RowKind::Record);
-                    acc.lacks
+                    self.record_row_kind_use(tp, RowKind::Record, acc);
+                    acc.out
+                        .param_lacks
                         .entry(tp)
                         .or_insert_with(fx_index_set)
                         .extend(row.fields.keys().copied());
@@ -212,8 +349,9 @@ impl Checker<'_> {
             }
             TyKind::Variant(row) => {
                 if let RowTail::Param(tp) = row.tail {
-                    acc.kinds.insert(tp, RowKind::Variant);
-                    acc.lacks
+                    self.record_row_kind_use(tp, RowKind::Variant, acc);
+                    acc.out
+                        .param_lacks
                         .entry(tp)
                         .or_insert_with(fx_index_set)
                         .extend(row.cases.keys().copied());
@@ -241,8 +379,9 @@ impl Checker<'_> {
                 );
                 if let Some(ask) = &effects.ask {
                     if let RowTail::Param(tp) = ask.tail {
-                        acc.kinds.insert(tp, RowKind::Record);
-                        acc.lacks
+                        self.record_row_kind_use(tp, RowKind::Record, acc);
+                        acc.out
+                            .param_lacks
                             .entry(tp)
                             .or_insert_with(fx_index_set)
                             .extend(ask.fields.keys().copied());
@@ -253,8 +392,9 @@ impl Checker<'_> {
                 }
                 if let Some(throw) = &effects.throw {
                     if let RowTail::Param(tp) = throw.tail {
-                        acc.kinds.insert(tp, RowKind::Variant);
-                        acc.lacks
+                        self.record_row_kind_use(tp, RowKind::Variant, acc);
+                        acc.out
+                            .param_lacks
                             .entry(tp)
                             .or_insert_with(fx_index_set)
                             .extend(throw.cases.keys().copied());
@@ -264,27 +404,36 @@ impl Checker<'_> {
                     }
                 }
                 if let EffectTail::Param(tp) = effects.tail {
-                    acc.eff_params.insert(tp);
-                    if in_container || fn_depth >= 2 {
-                        acc.container_eff_params.insert(tp);
-                    }
+                    self.record_effect_param_use(tp, in_container, fn_depth, acc);
                 }
             }
             TyKind::Alias { def_id, args } => {
+                self.propagate_type_def_param_constraints(
+                    def_id,
+                    &args,
+                    in_container,
+                    fn_depth,
+                    acc,
+                );
+                let visit_key = (def_id, in_container, depth_bucket);
                 if let Some(info) = self.state.tys.alias_defs.get(&def_id).cloned()
-                    && acc.visited_aliases.insert(def_id)
+                    && acc.visited_aliases.insert(visit_key)
                 {
                     let expanded = self
                         .state
                         .tys
                         .substitute(info.target, &info.type_params, &args);
                     self.collect_row_constraints_inner(expanded, in_container, fn_depth, acc);
-                    acc.visited_aliases.shift_remove(&def_id);
+                    acc.visited_aliases.shift_remove(&visit_key);
                 } else {
                     self.collect_generic_arg_row_constraints(&args, fn_depth, acc);
                 }
             }
-            TyKind::Opaque { args, .. } | TyKind::Extern { args, .. } => {
+            TyKind::Opaque { def_id, args } => {
+                self.propagate_type_def_param_constraints(def_id, &args, true, fn_depth, acc);
+                self.collect_generic_arg_row_constraints(&args, fn_depth, acc);
+            }
+            TyKind::Extern { args, .. } => {
                 self.collect_generic_arg_row_constraints(&args, fn_depth, acc);
             }
             _ => {}
@@ -295,7 +444,7 @@ impl Checker<'_> {
         &mut self,
         args: &[GenericArg],
         fn_depth: u32,
-        acc: &mut RowConstraintAcc<'_>,
+        acc: &mut RowConstraintAcc,
     ) {
         for a in args {
             match a {
@@ -304,8 +453,9 @@ impl Checker<'_> {
                 }
                 GenericArg::RecordRow(r) => {
                     if let RowTail::Param(tp) = r.tail {
-                        acc.kinds.insert(tp, RowKind::Record);
-                        acc.lacks
+                        self.record_row_kind_use(tp, RowKind::Record, acc);
+                        acc.out
+                            .param_lacks
                             .entry(tp)
                             .or_insert_with(fx_index_set)
                             .extend(r.fields.keys().copied());
@@ -316,14 +466,88 @@ impl Checker<'_> {
                 }
                 GenericArg::VariantRow(v) => {
                     if let RowTail::Param(tp) = v.tail {
-                        acc.kinds.insert(tp, RowKind::Variant);
-                        acc.lacks
+                        self.record_row_kind_use(tp, RowKind::Variant, acc);
+                        acc.out
+                            .param_lacks
                             .entry(tp)
                             .or_insert_with(fx_index_set)
                             .extend(v.cases.keys().copied());
                     }
                     for p in v.cases.values().flatten().copied() {
                         self.collect_row_constraints_inner(p, true, fn_depth, acc);
+                    }
+                }
+                GenericArg::EffectRow(e) => {
+                    if let Some(ask) = &e.ask {
+                        if let RowTail::Param(tp) = ask.tail {
+                            self.record_row_kind_use(tp, RowKind::Record, acc);
+                            acc.out
+                                .param_lacks
+                                .entry(tp)
+                                .or_insert_with(fx_index_set)
+                                .extend(ask.fields.keys().copied());
+                        }
+                        for v in ask.fields.values().copied() {
+                            self.collect_row_constraints_inner(v, true, fn_depth, acc);
+                        }
+                    }
+                    if let Some(throw) = &e.throw {
+                        if let RowTail::Param(tp) = throw.tail {
+                            self.record_row_kind_use(tp, RowKind::Variant, acc);
+                            acc.out
+                                .param_lacks
+                                .entry(tp)
+                                .or_insert_with(fx_index_set)
+                                .extend(throw.cases.keys().copied());
+                        }
+                        for p in throw.cases.values().flatten().copied() {
+                            self.collect_row_constraints_inner(p, true, fn_depth, acc);
+                        }
+                    }
+                    if let EffectTail::Param(tp) = e.tail {
+                        self.record_effect_param_use(tp, true, fn_depth, acc);
+                    }
+                }
+                GenericArg::VariantAndEffect(v, e) => {
+                    if let RowTail::Param(tp) = v.tail {
+                        self.record_row_kind_use(tp, RowKind::Variant, acc);
+                        acc.out
+                            .param_lacks
+                            .entry(tp)
+                            .or_insert_with(fx_index_set)
+                            .extend(v.cases.keys().copied());
+                    }
+                    for p in v.cases.values().flatten().copied() {
+                        self.collect_row_constraints_inner(p, true, fn_depth, acc);
+                    }
+                    if let Some(ask) = &e.ask {
+                        if let RowTail::Param(tp) = ask.tail {
+                            self.record_row_kind_use(tp, RowKind::Record, acc);
+                            acc.out
+                                .param_lacks
+                                .entry(tp)
+                                .or_insert_with(fx_index_set)
+                                .extend(ask.fields.keys().copied());
+                        }
+                        for fv in ask.fields.values().copied() {
+                            self.collect_row_constraints_inner(fv, true, fn_depth, acc);
+                        }
+                    }
+                    if let Some(throw) = &e.throw {
+                        if let RowTail::Param(tp) = throw.tail {
+                            self.record_row_kind_use(tp, RowKind::Variant, acc);
+                            acc.out
+                                .param_lacks
+                                .entry(tp)
+                                .or_insert_with(fx_index_set)
+                                .extend(throw.cases.keys().copied());
+                        }
+                        for p in throw.cases.values().flatten().copied() {
+                            self.collect_row_constraints_inner(p, true, fn_depth, acc);
+                        }
+                    }
+                    if let EffectTail::Param(tp) = e.tail {
+                        self.record_effect_param_use(tp, true, fn_depth, acc);
                     }
                 }
                 GenericArg::RowTail(_) => {}
@@ -820,62 +1044,84 @@ impl Checker<'_> {
                             ty_map.insert(tp, self.state.tys.error);
                         } else {
                             let arg_tp = self.rf.row_uses.get(row_use).copied();
-                            if let Some(arg_tp_id) = arg_tp
-                                && let Some(req_lacks) = scheme.param_lacks.get(&tp)
-                            {
-                                let guaranteed = self.body.current_param_lacks.get(&arg_tp_id);
-                                for &sym in req_lacks {
-                                    if !guaranteed.is_some_and(|s| s.contains(&sym)) {
-                                        self.state.diagnostics.push(
-                                            Diagnostic::error(
-                                                ErrorCode::E0311,
-                                                format!(
-                                                    "row argument is not guaranteed to lack label `{}` required by `{name}`",
-                                                    self.interner.resolve(sym)
-                                                ),
-                                            )
-                                            .with_primary_label(span, "missing lacks constraint"),
-                                        );
+                            let mut kind_error = scheme.error_row_params.contains(&tp);
+                            if let Some(arg_tp_id) = arg_tp {
+                                let arg_rk = self.body.current_row_kinds.get(&arg_tp_id).copied();
+                                let arg_is_eff =
+                                    self.body.current_effect_params.contains(&arg_tp_id);
+                                let req_rk = scheme.row_kinds.get(&tp).copied();
+                                let req_eff = scheme.effect_params.contains(&tp);
+                                let mismatch = (req_rk == Some(RowKind::Record)
+                                    && (arg_rk == Some(RowKind::Variant) || arg_is_eff))
+                                    || (req_rk == Some(RowKind::Variant)
+                                        && arg_rk == Some(RowKind::Record))
+                                    || (req_eff && arg_rk == Some(RowKind::Record));
+                                if mismatch {
+                                    kind_error = true;
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0300,
+                                            format!(
+                                                "row argument kind does not match parameter of `{name}`"
+                                            ),
+                                        )
+                                        .with_primary_label(span, "incompatible row argument kind"),
+                                    );
+                                }
+                                if let Some(req_lacks) = scheme.param_lacks.get(&tp) {
+                                    let guaranteed = self.body.current_param_lacks.get(&arg_tp_id);
+                                    for &sym in req_lacks {
+                                        if !guaranteed.is_some_and(|s| s.contains(&sym)) {
+                                            self.state.diagnostics.push(
+                                                Diagnostic::error(
+                                                    ErrorCode::E0311,
+                                                    format!(
+                                                        "row argument is not guaranteed to lack label `{}` required by `{name}`",
+                                                        self.interner.resolve(sym)
+                                                    ),
+                                                )
+                                                .with_primary_label(span, "missing lacks constraint"),
+                                            );
+                                        }
                                     }
                                 }
                             }
-                            let tail = arg_tp.map_or(RowTail::Error, RowTail::Param);
-                            rec_map.insert(tp, RecordRow::open(fx_index_map(), tail));
-                            var_map.insert(tp, VariantRow::open(fx_index_map(), tail));
-                            let eff_tail = arg_tp.map_or(EffectTail::Error, EffectTail::Param);
-                            eff_map.insert(tp, EffectRow::new(None, None, eff_tail));
+                            if kind_error {
+                                rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Error));
+                                var_map
+                                    .insert(tp, VariantRow::open(fx_index_map(), RowTail::Error));
+                                eff_map.insert(tp, EffectRow::new(None, None, EffectTail::Error));
+                            } else {
+                                let tail = arg_tp.map_or(RowTail::Error, RowTail::Param);
+                                let eff_tail = arg_tp.map_or(EffectTail::Error, EffectTail::Param);
+                                match scheme.row_kinds.get(&tp).copied() {
+                                    Some(RowKind::Record) => {
+                                        rec_map.insert(tp, RecordRow::open(fx_index_map(), tail));
+                                    }
+                                    Some(RowKind::Variant) => {
+                                        var_map.insert(tp, VariantRow::open(fx_index_map(), tail));
+                                    }
+                                    None if !scheme.effect_params.contains(&tp) => {
+                                        rec_map.insert(tp, RecordRow::open(fx_index_map(), tail));
+                                    }
+                                    None => {}
+                                }
+                                if scheme.effect_params.contains(&tp) {
+                                    eff_map.insert(tp, EffectRow::new(None, None, eff_tail));
+                                }
+                            }
                         }
                     }
                     None => {
                         if kind == TypeParamKind::Row {
-                            let rk = scheme
-                                .row_kinds
-                                .get(&tp)
-                                .copied()
-                                .unwrap_or(RowKind::Record);
-                            let lacks = scheme
-                                .param_lacks
-                                .get(&tp)
-                                .cloned()
-                                .unwrap_or_else(fx_index_set);
-                            let rv = self.unify.fresh_row_var(rk, lacks);
-                            rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
-                            var_map
-                                .insert(tp, VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
-                            if scheme.effect_params.contains(&tp) {
-                                let ev = if pin_all_effects
-                                    || scheme.container_effect_params.contains(&tp)
-                                {
-                                    self.unify.fresh_eff_var_pinned_with_ctx()
-                                } else {
-                                    self.unify.fresh_eff_var()
-                                };
-                                if scheme.row_kinds.get(&tp) == Some(&RowKind::Variant) {
-                                    self.unify.link_eff_var_throw_row(ev, rv);
-                                }
-                                eff_map
-                                    .insert(tp, EffectRow::new(None, None, EffectTail::Infer(ev)));
-                            }
+                            self.instantiate_fresh_row_param(
+                                &scheme,
+                                tp,
+                                pin_all_effects,
+                                &mut rec_map,
+                                &mut var_map,
+                                &mut eff_map,
+                            );
                         } else {
                             let fv = self.unify.fresh_var(&mut self.state.tys);
                             ty_map.insert(tp, fv);
@@ -887,31 +1133,14 @@ impl Checker<'_> {
             for &tp in &scheme.type_params {
                 let kind = self.resolved.type_params[tp.0 as usize].kind;
                 if kind == TypeParamKind::Row {
-                    let rk = scheme
-                        .row_kinds
-                        .get(&tp)
-                        .copied()
-                        .unwrap_or(RowKind::Record);
-                    let lacks = scheme
-                        .param_lacks
-                        .get(&tp)
-                        .cloned()
-                        .unwrap_or_else(fx_index_set);
-                    let rv = self.unify.fresh_row_var(rk, lacks);
-                    rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
-                    var_map.insert(tp, VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
-                    if scheme.effect_params.contains(&tp) {
-                        let ev = if pin_all_effects || scheme.container_effect_params.contains(&tp)
-                        {
-                            self.unify.fresh_eff_var_pinned_with_ctx()
-                        } else {
-                            self.unify.fresh_eff_var()
-                        };
-                        if scheme.row_kinds.get(&tp) == Some(&RowKind::Variant) {
-                            self.unify.link_eff_var_throw_row(ev, rv);
-                        }
-                        eff_map.insert(tp, EffectRow::new(None, None, EffectTail::Infer(ev)));
-                    }
+                    self.instantiate_fresh_row_param(
+                        &scheme,
+                        tp,
+                        pin_all_effects,
+                        &mut rec_map,
+                        &mut var_map,
+                        &mut eff_map,
+                    );
                 } else {
                     let fv = self.unify.fresh_var(&mut self.state.tys);
                     ty_map.insert(tp, fv);
@@ -922,5 +1151,57 @@ impl Checker<'_> {
         self.state
             .tys
             .substitute_maps(scheme.ty, &ty_map, &rec_map, &var_map, &eff_map)
+    }
+
+    fn instantiate_fresh_row_param(
+        &mut self,
+        scheme: &FnScheme,
+        tp: TypeParamId,
+        pin_all_effects: bool,
+        rec_map: &mut FxIndexMap<TypeParamId, RecordRow>,
+        var_map: &mut FxIndexMap<TypeParamId, VariantRow>,
+        eff_map: &mut FxIndexMap<TypeParamId, EffectRow>,
+    ) {
+        if scheme.error_row_params.contains(&tp) {
+            rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Error));
+            var_map.insert(tp, VariantRow::open(fx_index_map(), RowTail::Error));
+            eff_map.insert(tp, EffectRow::new(None, None, EffectTail::Error));
+            return;
+        }
+        let lacks = scheme
+            .param_lacks
+            .get(&tp)
+            .cloned()
+            .unwrap_or_else(fx_index_set);
+        let is_eff = scheme.effect_params.contains(&tp);
+        let rv_opt = match scheme.row_kinds.get(&tp).copied() {
+            Some(RowKind::Record) => {
+                let rv = self.unify.fresh_row_var(RowKind::Record, lacks);
+                rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
+                Some((RowKind::Record, rv))
+            }
+            Some(RowKind::Variant) => {
+                let rv = self.unify.fresh_row_var(RowKind::Variant, lacks);
+                var_map.insert(tp, VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
+                Some((RowKind::Variant, rv))
+            }
+            None if !is_eff => {
+                let rv = self.unify.fresh_row_var(RowKind::Record, lacks);
+                rec_map.insert(tp, RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
+                Some((RowKind::Record, rv))
+            }
+            None => None,
+        };
+        if is_eff {
+            let ev = if pin_all_effects || scheme.container_effect_params.contains(&tp) {
+                self.unify.fresh_eff_var_pinned_with_ctx()
+            } else {
+                self.unify.fresh_eff_var()
+            };
+            if let Some((RowKind::Variant, rv)) = rv_opt {
+                self.unify.link_eff_var_throw_row(ev, rv);
+            }
+            eff_map.insert(tp, EffectRow::new(None, None, EffectTail::Infer(ev)));
+        }
     }
 }

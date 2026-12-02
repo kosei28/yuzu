@@ -56,6 +56,19 @@ pub enum CanonArg {
     Type(CanonTy),
     RecordRow(Vec<(Symbol, CanonTy)>, RowTail),
     VariantRow(Vec<(Symbol, Option<CanonTy>)>, RowTail),
+    EffectRow(
+        Option<CanonRecordRow>,
+        Option<CanonVariantRow>,
+        EffectTail,
+        bool,
+    ),
+    VariantAndEffect(
+        CanonVariantRow,
+        Option<CanonRecordRow>,
+        Option<CanonVariantRow>,
+        EffectTail,
+        bool,
+    ),
     RowTail(RowTail),
 }
 
@@ -110,6 +123,25 @@ impl CanonArg {
             Self::VariantRow(cs, _) => cs
                 .iter()
                 .any(|(_, p)| p.as_ref().is_some_and(CanonTy::has_depth_cap)),
+            Self::EffectRow(ask, throw, _, _) => {
+                ask.as_ref()
+                    .is_some_and(|(fs, _)| fs.iter().any(|(_, t)| t.has_depth_cap()))
+                    || throw.as_ref().is_some_and(|(cs, _)| {
+                        cs.iter()
+                            .any(|(_, p)| p.as_ref().is_some_and(CanonTy::has_depth_cap))
+                    })
+            }
+            Self::VariantAndEffect((vcs, _), ask, throw, _, _) => {
+                vcs.iter()
+                    .any(|(_, p)| p.as_ref().is_some_and(CanonTy::has_depth_cap))
+                    || ask
+                        .as_ref()
+                        .is_some_and(|(fs, _)| fs.iter().any(|(_, t)| t.has_depth_cap()))
+                    || throw.as_ref().is_some_and(|(cs, _)| {
+                        cs.iter()
+                            .any(|(_, p)| p.as_ref().is_some_and(CanonTy::has_depth_cap))
+                    })
+            }
             Self::RowTail(_) => false,
         }
     }
@@ -280,6 +312,31 @@ fn canonicalize_args<R: TyResolver>(
                 let (cs, tail) = canonicalize_variant_row(tys, resolver, v, depth, truncated);
                 CanonArg::VariantRow(cs, tail)
             }
+            GenericArg::EffectRow(e) => {
+                let flat = resolver.normalize_effect_row(e);
+                let ask = flat
+                    .ask
+                    .as_ref()
+                    .map(|r| canonicalize_record_row(tys, resolver, r, depth, truncated));
+                let throw = flat
+                    .throw
+                    .as_ref()
+                    .map(|v| canonicalize_variant_row(tys, resolver, v, depth, truncated));
+                CanonArg::EffectRow(ask, throw, flat.tail, flat.pinned_with_ctx)
+            }
+            GenericArg::VariantAndEffect(v, e) => {
+                let vrow = canonicalize_variant_row(tys, resolver, v, depth, truncated);
+                let flat = resolver.normalize_effect_row(e);
+                let ask = flat
+                    .ask
+                    .as_ref()
+                    .map(|r| canonicalize_record_row(tys, resolver, r, depth, truncated));
+                let throw = flat
+                    .throw
+                    .as_ref()
+                    .map(|vr| canonicalize_variant_row(tys, resolver, vr, depth, truncated));
+                CanonArg::VariantAndEffect(vrow, ask, throw, flat.tail, flat.pinned_with_ctx)
+            }
             GenericArg::RowTail(t) => match resolver.resolve_row_tail_arg(*t) {
                 GenericArg::RecordRow(r) => {
                     let (fs, tail) = canonicalize_record_row(tys, resolver, &r, depth, truncated);
@@ -288,6 +345,31 @@ fn canonicalize_args<R: TyResolver>(
                 GenericArg::VariantRow(v) => {
                     let (cs, tail) = canonicalize_variant_row(tys, resolver, &v, depth, truncated);
                     CanonArg::VariantRow(cs, tail)
+                }
+                GenericArg::EffectRow(e) => {
+                    let flat = resolver.normalize_effect_row(&e);
+                    let ask = flat
+                        .ask
+                        .as_ref()
+                        .map(|r| canonicalize_record_row(tys, resolver, r, depth, truncated));
+                    let throw = flat
+                        .throw
+                        .as_ref()
+                        .map(|v| canonicalize_variant_row(tys, resolver, v, depth, truncated));
+                    CanonArg::EffectRow(ask, throw, flat.tail, flat.pinned_with_ctx)
+                }
+                GenericArg::VariantAndEffect(v, e) => {
+                    let vrow = canonicalize_variant_row(tys, resolver, &v, depth, truncated);
+                    let flat = resolver.normalize_effect_row(&e);
+                    let ask = flat
+                        .ask
+                        .as_ref()
+                        .map(|r| canonicalize_record_row(tys, resolver, r, depth, truncated));
+                    let throw = flat
+                        .throw
+                        .as_ref()
+                        .map(|vr| canonicalize_variant_row(tys, resolver, vr, depth, truncated));
+                    CanonArg::VariantAndEffect(vrow, ask, throw, flat.tail, flat.pinned_with_ctx)
                 }
                 GenericArg::RowTail(rt) => CanonArg::RowTail(rt),
                 GenericArg::Type(ty) => {

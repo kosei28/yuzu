@@ -156,6 +156,7 @@ pub fn check_project_with_comptime(
         tys,
         def_tys: fx_index_map(),
         fn_schemes: fx_index_map(),
+        type_row_constraints: fx_index_map(),
         diagnostics: Vec::new(),
         next_spec_def_id,
         comptime_fns: fx_index_set(),
@@ -279,6 +280,9 @@ pub(crate) struct ProjectTypeState {
     pub(crate) tys: TyInterner,
     pub(crate) def_tys: FxIndexMap<DefId, TyId>,
     pub(crate) fn_schemes: FxIndexMap<DefId, FnScheme>,
+    /// Per-`TypeAlias` / `OpaqueType` formal row-parameter kind and effect constraints solved
+    /// to a monotone fixpoint so callers (even outside opaque defining scopes) infer exact kinds.
+    pub(crate) type_row_constraints: FxIndexMap<DefId, CollectedRowConstraints>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) next_spec_def_id: u32,
     pub(crate) comptime_fns: FxIndexSet<DefId>,
@@ -291,13 +295,25 @@ pub(crate) struct ProjectTypeState {
     pub(crate) specializations: SpecializationCache,
 }
 
-struct RowConstraintAcc<'a> {
-    lacks: &'a mut FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
-    kinds: &'a mut FxIndexMap<TypeParamId, RowKind>,
-    eff_params: &'a mut FxIndexSet<TypeParamId>,
-    container_eff_params: &'a mut FxIndexSet<TypeParamId>,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CollectedRowConstraints {
+    pub(super) param_lacks: FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
+    pub(super) row_kinds: FxIndexMap<TypeParamId, RowKind>,
+    pub(super) effect_params: FxIndexSet<TypeParamId>,
+    pub(super) container_effect_params: FxIndexSet<TypeParamId>,
+    /// Canonical top element `⊤` of the per-param kind lattice; whenever a param enters
+    /// `error_row_params`, its entries in `row_kinds`/`effect_params`/`container_effect_params`
+    /// are cleared so fixpoint iteration is strictly monotone and guaranteed to terminate.
+    pub(super) error_row_params: FxIndexSet<TypeParamId>,
+}
+
+struct RowConstraintAcc {
+    span: Span,
+    emit_diagnostics: bool,
+    direct_conflicts: FxIndexSet<TypeParamId>,
+    out: CollectedRowConstraints,
     seen: FxIndexSet<(TyId, bool, u8)>,
-    visited_aliases: FxIndexSet<DefId>,
+    visited_aliases: FxIndexSet<(DefId, bool, u8)>,
 }
 
 type SpecSccEntry = (SpecializeKey, DefId, usize);
@@ -313,6 +329,8 @@ pub(super) enum AliasTargetState {
 pub(crate) struct BodyCtx {
     pub(crate) transparent_scopes: FxIndexSet<ScopeOwner>,
     pub(crate) current_param_lacks: FxIndexMap<TypeParamId, FxIndexSet<Symbol>>,
+    pub(crate) current_row_kinds: FxIndexMap<TypeParamId, RowKind>,
+    pub(crate) current_effect_params: FxIndexSet<TypeParamId>,
     current_ret_ty: Option<TyId>,
     loop_depth: u32,
     ambient: AmbientEffects,
@@ -329,6 +347,8 @@ impl BodyCtx {
         Box::new(Self {
             transparent_scopes,
             current_param_lacks: fx_index_map(),
+            current_row_kinds: fx_index_map(),
+            current_effect_params: fx_index_set(),
             current_ret_ty: None,
             loop_depth: 0,
             ambient: AmbientEffects::new(false, false),
@@ -1576,6 +1596,7 @@ pub fn main() -> Array<Int> {
             tys: TyInterner::new(),
             def_tys: fx_index_map(),
             fn_schemes: fx_index_map(),
+            type_row_constraints: fx_index_map(),
             diagnostics: Vec::new(),
             next_spec_def_id: 1,
             comptime_fns: fx_index_set(),
