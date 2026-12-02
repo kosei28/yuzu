@@ -291,9 +291,13 @@ impl FileResolver<'_> {
     fn resolve_type_path(&mut self, ty_id: TypeExprId, segments: &[Symbol], span: Span) -> Res {
         if segments.len() == 1 {
             let sym = segments[0];
+            let local_opt = self.lookup_local(sym);
             if let Some(tp_id) = self.lookup_type_param(sym) {
                 let info = &self.state.type_params[tp_id.0 as usize];
                 if info.kind == TypeParamKind::Row {
+                    if let Some(lid) = local_opt {
+                        return Res::Local(lid);
+                    }
                     self.state.diagnostics.push(
                         Diagnostic::error(
                             ErrorCode::E0300,
@@ -306,16 +310,13 @@ impl FileResolver<'_> {
                     );
                     return Res::Error;
                 }
+                if let Some(lid) = local_opt {
+                    self.type_local_candidates.insert(ty_id, lid);
+                }
                 return Res::TypeParam(tp_id);
             }
-            let name = self.interner.resolve(sym);
-            if let Some(prim) = lookup_prim_ty(name) {
-                return Res::Prim(prim);
-            }
 
-            let local_opt = self.lookup_local(sym);
             let mod_entry = self.state.scopes.lookup_lexical(&self.scope_stack, sym);
-
             if let Some(entry) = mod_entry {
                 match entry.target {
                     ScopeTarget::StdType(st) => {
@@ -330,15 +331,19 @@ impl FileResolver<'_> {
                         }
                         return Res::Def(kind, def_id);
                     }
-                    _ => {
-                        // A local variable in scope may hold a compile-time `type` value shadowing
-                        // a non-type module item; let `yuzu_ty` validate it as a `TypeVal`.
-                        if let Some(lid) = local_opt {
-                            return Res::Local(lid);
-                        }
-                    }
+                    _ => {}
                 }
-            } else if let Some(lid) = local_opt {
+            }
+
+            let name = self.interner.resolve(sym);
+            if let Some(prim) = lookup_prim_ty(name) {
+                if let Some(lid) = local_opt {
+                    self.type_local_candidates.insert(ty_id, lid);
+                }
+                return Res::Prim(prim);
+            }
+
+            if let Some(lid) = local_opt {
                 return Res::Local(lid);
             }
         }
@@ -491,6 +496,13 @@ impl FileResolver<'_> {
                 body,
                 ..
             } => {
+                // Resolve parameter, return, and effect types in the enclosing lexical scope so
+                // earlier closure parameters cannot shadow outer `type` bindings.
+                for p in params {
+                    if let Some(ty) = p.ty {
+                        self.resolve_type(ty);
+                    }
+                }
                 if let Some(r_ty) = ret_ty {
                     self.resolve_type(*r_ty);
                 }
@@ -502,9 +514,6 @@ impl FileResolver<'_> {
                 self.with_local_scope(|r| {
                     let mut seen_params = fx_index_map();
                     for (idx, p) in params.iter().enumerate() {
-                        if let Some(ty) = p.ty {
-                            r.resolve_type(ty);
-                        }
                         let Some(name) = p.name else {
                             continue;
                         };

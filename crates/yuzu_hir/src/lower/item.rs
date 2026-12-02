@@ -2,6 +2,7 @@
 
 use yuzu_base::{Span, Symbol};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
+use yuzu_syntax::SyntaxKind;
 use yuzu_syntax::ast::{self, AstNode};
 
 use crate::hir::*;
@@ -109,10 +110,14 @@ impl LowerCtx<'_> {
                         .param_list()
                         .map(|pl| self.lower_params(&pl))
                         .unwrap_or_default(),
-                    ret_ty: f
-                        .ret_ty()
-                        .map(|n| self.lower_type(&n))
-                        .unwrap_or_else(|| self.alloc_type(TypeExpr::Unit, range)),
+                    ret_ty: f.ret_ty().map(|n| self.lower_type(&n)).unwrap_or_else(|| {
+                        let kind = if ast::has_token(f.syntax(), SyntaxKind::ARROW) {
+                            TypeExpr::Error
+                        } else {
+                            TypeExpr::Unit
+                        };
+                        self.alloc_type(kind, range)
+                    }),
                     effects: f
                         .effect_clause()
                         .map(|ec| self.lower_effects(&ec))
@@ -173,10 +178,14 @@ impl LowerCtx<'_> {
                 .param_list()
                 .map(|pl| self.lower_params(&pl))
                 .unwrap_or_default(),
-            ret_ty: ef
-                .ret_ty()
-                .map(|n| self.lower_type(&n))
-                .unwrap_or_else(|| self.alloc_type(TypeExpr::Unit, range)),
+            ret_ty: ef.ret_ty().map(|n| self.lower_type(&n)).unwrap_or_else(|| {
+                let kind = if ast::has_token(ef.syntax(), SyntaxKind::ARROW) {
+                    TypeExpr::Error
+                } else {
+                    TypeExpr::Unit
+                };
+                self.alloc_type(kind, range)
+            }),
             effects: ef
                 .effect_clause()
                 .map(|ec| self.lower_effects(&ec))

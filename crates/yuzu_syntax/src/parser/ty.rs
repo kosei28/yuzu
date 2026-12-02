@@ -132,12 +132,16 @@ impl Parser<'_> {
         let m = self.start();
         self.bump();
         self.eat(SyntaxKind::PIPE);
+        let mut count = 0usize;
+        let mut saw_trailing_pipe = false;
         while !self.at(SyntaxKind::R_BRACKET) && !self.at_eof() {
             if self.at(SyntaxKind::DOT2) {
                 let tail = self.start();
                 self.bump();
                 self.expect(SyntaxKind::IDENT);
                 self.complete(tail, SyntaxKind::ROW_TAIL_TYPE);
+                count += 1;
+                saw_trailing_pipe = false;
                 break;
             }
             let case = self.start();
@@ -151,9 +155,24 @@ impl Parser<'_> {
                 self.expect(SyntaxKind::R_PAREN);
             }
             self.complete(case, SyntaxKind::VARIANT_CASE);
-            if !self.eat(SyntaxKind::PIPE) {
+            count += 1;
+            if self.eat(SyntaxKind::PIPE) {
+                saw_trailing_pipe = true;
+            } else {
+                saw_trailing_pipe = false;
                 break;
             }
+        }
+        if count == 0 {
+            self.error_at_current(
+                ErrorCode::E0104,
+                "variant type cannot be empty; use `Never` for an uninhabited type",
+            );
+        } else if saw_trailing_pipe {
+            self.error_at_current(
+                ErrorCode::E0104,
+                "expected variant tag or `..Row` after `|`",
+            );
         }
         self.expect(SyntaxKind::R_BRACKET);
         self.complete(m, SyntaxKind::VARIANT_TYPE);
@@ -162,6 +181,7 @@ impl Parser<'_> {
     pub(super) fn parse_type_args(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::LT);
+        let mut count = 0usize;
         self.parse_delimited(SyntaxKind::GT, SyntaxKind::COMMA, |p| {
             let arg = p.start();
             if p.eat(SyntaxKind::DOT2) {
@@ -175,8 +195,12 @@ impl Parser<'_> {
                 }
             }
             p.complete(arg, SyntaxKind::TYPE_ARG);
+            count += 1;
             true
         });
+        if count == 0 {
+            self.error_at_current(ErrorCode::E0104, "type argument list `<>` cannot be empty");
+        }
         self.expect(SyntaxKind::GT);
         self.complete(m, SyntaxKind::TYPE_ARGS);
     }

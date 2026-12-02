@@ -1,0 +1,29 @@
+// mode: check-fail
+// expect-error: E0003
+// expect-error: E0103
+// expect-error: E0104
+// forbid-error: E0300
+
+type EmptyVar = []; //~ ERROR E0104
+type EmptyPipe = [|]; //~ ERROR E0104
+type TrailingPipe = [#A |]; //~ ERROR E0104
+type EmptyTypeArgs = Option<>; //~ ERROR E0104
+
+fn emptyTypeParams<>() -> Int { 1 } //~ ERROR E0104
+
+fn badUnicodeEscape() -> String {
+  "\u{+41}" //~ ERROR E0103
+}
+
+fn badMatchArm(x: Int) -> Int {
+  match x {
+    1 => { 1 } + 2
+    _ => 0 //~ ERROR E0104
+  }
+}
+
+fn missingReturnType() -> ! {} { 1 } //~ ERROR E0104
+
+from "./.mjs" extern { //~ ERROR E0003
+  fn badExtern() -> Int;
+}

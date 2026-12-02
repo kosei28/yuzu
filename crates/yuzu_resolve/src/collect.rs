@@ -266,12 +266,23 @@ impl FileResolver<'_> {
     pub(crate) fn process_uses_fixed_point(&mut self, items: &[ItemId], owner: ScopeOwner) {
         // First process all external `from "..." use ...` declarations across all inline mods.
         self.process_external_uses(items, owner);
+        // Track pending local `use` aliases per scope so a forward-referencing `use` never falls
+        // back to an outer scope while an inner scope still has an unresolved `use` for that name.
+        let mut pending_aliases: FxIndexMap<ScopeOwner, FxIndexMap<Symbol, usize>> = fx_index_map();
+        self.collect_pending_local_use_aliases(items, owner, &mut pending_aliases);
         // Converge local `use` / `pub use` to a fixed point so forward declarations across
         // sibling or nested inline modules resolve regardless of declaration order.
         let mut resolved_bindings: FxIndexSet<(ItemId, usize)> = fx_index_set();
         loop {
             let mut progress = false;
-            self.process_local_uses(items, owner, &mut resolved_bindings, false, &mut progress);
+            self.process_local_uses(
+                items,
+                owner,
+                &mut resolved_bindings,
+                &mut pending_aliases,
+                false,
+                &mut progress,
+            );
             if !progress {
                 break;
             }
@@ -281,9 +292,38 @@ impl FileResolver<'_> {
             items,
             owner,
             &mut resolved_bindings,
+            &mut pending_aliases,
             true,
             &mut dummy_progress,
         );
+    }
+
+    fn collect_pending_local_use_aliases(
+        &self,
+        items: &[ItemId],
+        owner: ScopeOwner,
+        pending: &mut FxIndexMap<ScopeOwner, FxIndexMap<Symbol, usize>>,
+    ) {
+        for &item_id in items {
+            match &self.hir.items[item_id].kind {
+                ItemKind::Mod(m) => {
+                    if let Some(&mod_def) = self.item_defs.get(&item_id) {
+                        self.collect_pending_local_use_aliases(
+                            &m.items,
+                            ScopeOwner::InlineMod(mod_def),
+                            pending,
+                        );
+                    }
+                }
+                ItemKind::Use(u) if u.from.is_none() => {
+                    let entry = pending.entry(owner).or_insert_with(fx_index_map);
+                    for binding in &u.bindings {
+                        *entry.entry(binding.alias).or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn process_external_uses(&mut self, items: &[ItemId], owner: ScopeOwner) {
@@ -509,11 +549,41 @@ impl FileResolver<'_> {
         }
     }
 
+    fn has_pending_shadowing_use(
+        &self,
+        owner: ScopeOwner,
+        first_seg: Symbol,
+        self_alias: Symbol,
+        pending_aliases: &FxIndexMap<ScopeOwner, FxIndexMap<Symbol, usize>>,
+    ) -> bool {
+        for &scope in self.scope_stack.iter().rev() {
+            if self.state.scopes.get(scope, first_seg).is_some() {
+                return false;
+            }
+            if let Some(count) = pending_aliases
+                .get(&scope)
+                .and_then(|m| m.get(&first_seg))
+                .copied()
+            {
+                let effective = if scope == owner && self_alias == first_seg {
+                    count.saturating_sub(1)
+                } else {
+                    count
+                };
+                if effective > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn process_local_uses(
         &mut self,
         items: &[ItemId],
         owner: ScopeOwner,
         resolved_bindings: &mut FxIndexSet<(ItemId, usize)>,
+        pending_aliases: &mut FxIndexMap<ScopeOwner, FxIndexMap<Symbol, usize>>,
         emit_errors: bool,
         progress: &mut bool,
     ) {
@@ -527,6 +597,7 @@ impl FileResolver<'_> {
                                 &m.items,
                                 ScopeOwner::InlineMod(mod_def),
                                 resolved_bindings,
+                                pending_aliases,
                                 emit_errors,
                                 progress,
                             );
@@ -538,11 +609,28 @@ impl FileResolver<'_> {
                         if resolved_bindings.contains(&(item_id, idx)) {
                             continue;
                         }
+                        if !emit_errors
+                            && let Some(&first_seg) = binding.path.first()
+                            && self.has_pending_shadowing_use(
+                                owner,
+                                first_seg,
+                                binding.alias,
+                                pending_aliases,
+                            )
+                        {
+                            continue;
+                        }
                         let bspan = Span::new(self.hir.file, binding.range);
                         match self.resolve_use_target(&binding.path, bspan) {
                             Ok((entry, target_vis, diags)) => {
                                 self.state.diagnostics.extend(diags);
                                 resolved_bindings.insert((item_id, idx));
+                                if let Some(count) = pending_aliases
+                                    .get_mut(&owner)
+                                    .and_then(|m| m.get_mut(&binding.alias))
+                                {
+                                    *count = count.saturating_sub(1);
+                                }
                                 *progress = true;
                                 if item.visibility == Visibility::Public
                                     && target_vis == Visibility::Private

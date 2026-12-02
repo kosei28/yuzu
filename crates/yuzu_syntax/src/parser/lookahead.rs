@@ -83,6 +83,7 @@ impl Parser<'_> {
         let mut depth = 1u32;
         let mut valid_params = true;
         let mut expect_param_ident = true;
+        let mut has_type_annotation = false;
 
         while depth > 0 {
             match self.nth(i) {
@@ -101,6 +102,7 @@ impl Parser<'_> {
                 SyntaxKind::IDENT if depth == 1 && expect_param_ident => {
                     expect_param_ident = false;
                     if self.nth(i + 1) == SyntaxKind::COLON {
+                        has_type_annotation = true;
                         i += 2;
                         let mut p_depth = 0u32;
                         let mut b_depth = 0u32;
@@ -166,7 +168,9 @@ impl Parser<'_> {
 
         match self.nth(i) {
             SyntaxKind::FAT_ARROW => self.restrictions.allow_fat_arrow_closure,
-            SyntaxKind::L_BRACE => self.restrictions.allow_brace_closure,
+            // Parameter type annotations (`(x: T)`) cannot appear in parenthesized expressions,
+            // so `(x: T) { ... }` unambiguously starts a brace-bodied closure even in headers.
+            SyntaxKind::L_BRACE => self.restrictions.allow_brace_closure || has_type_annotation,
             // `(...) -> T` cannot be a parenthesized/tuple expression, so it always starts a closure.
             SyntaxKind::ARROW => true,
             _ => false,

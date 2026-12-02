@@ -151,7 +151,11 @@ impl SourceFile {
         let raw = self
             .text
             .get(usize::from(range.start())..usize::from(range.end()))?;
-        Some(raw.trim_end_matches(['\r', '\n']))
+        let stripped = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
+        Some(stripped)
     }
 
     /// Convert a byte column within 0-based `line` to a 0-based Unicode scalar column,
@@ -205,5 +209,10 @@ mod tests {
             (3, 1)
         );
         assert_eq!(src.line_index().line_col(TextSize::from(9999)).line, 2);
+
+        let cr_src = SourceFile::new(FileId::new(1), "cr.yuzu", "a\r\r\nb\r\r\nc\r");
+        assert_eq!(cr_src.line_text(0), Some("a\r"));
+        assert_eq!(cr_src.line_text(1), Some("b\r"));
+        assert_eq!(cr_src.line_text(2), Some("c\r"));
     }
 }

@@ -194,6 +194,7 @@ impl Parser<'_> {
     pub(super) fn parse_type_params(&mut self) {
         let m = self.start();
         self.expect(SyntaxKind::LT);
+        let mut count = 0usize;
         self.parse_delimited(SyntaxKind::GT, SyntaxKind::COMMA, |p| {
             let tp = p.start();
             if p.eat(SyntaxKind::DOT2) {
@@ -207,8 +208,12 @@ impl Parser<'_> {
                 return false;
             }
             p.complete(tp, SyntaxKind::TYPE_PARAM);
+            count += 1;
             true
         });
+        if count == 0 {
+            self.error_at_current(ErrorCode::E0104, "type parameter list `<>` cannot be empty");
+        }
         self.expect(SyntaxKind::GT);
         self.complete(m, SyntaxKind::TYPE_PARAMS);
     }
