@@ -3,7 +3,7 @@
 from "std:json" use Json;
 from "std:type" use Type;
 
-// Bug #1: first-class comptime-only standard builtins must emit E0503
+// First-class comptime-only standard builtins must emit `E0503`.
 fn badFirstClassBuiltins() -> Int {
   let _ = ({ Json::decode })(); //~ ERROR E0503
   let f = Compile::error; //~ ERROR E0503
@@ -13,7 +13,7 @@ fn badFirstClassBuiltins() -> Int {
   0
 }
 
-// Bug #6: generic parseJson<A> / toJson<A> with unconstrained type params must emit E0502
+// Generic `parseJson<A>` / `toJson<A>` with unconstrained type params must emit `E0502`.
 pub mod BadJsonOpaque {
   pub opaque type T = String;
 
@@ -36,7 +36,7 @@ fn badGenericJsonHooks() -> Int ! { Throw<[#InvalidJson | #Err(Int)]>, Ask<{ tag
   0
 }
 
-// Bug #8: comptime fn bodies must undergo match exhaustiveness checking (E0410)
+// `comptime fn` bodies must undergo match exhaustiveness checking (`E0410`).
 comptime fn badComptimeMatch(x: [#A | #B]) -> Int {
   match x { //~ ERROR E0410
     #A => 1,
@@ -53,7 +53,7 @@ mod InlineComptimeMatch {
   }
 }
 
-// Round 1 Finding #2: ill-typed local `const` must not poison `comptime_env.locals` with cascading E0503
+// Ill-typed local `const` must emit `E0300` without poisoning `comptime_env.locals`.
 fn badLocalConstNoCascade() -> Int {
   const BAD: Int = "not_int"; //~ ERROR E0300
   BAD + 1

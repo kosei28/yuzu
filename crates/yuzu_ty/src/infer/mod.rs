@@ -821,7 +821,7 @@ pub fn badOpaqueEq(a: Email::T, b: Email::T) -> Bool {
     }
 
     #[test]
-    fn reviewer_soundness_regressions_are_rejected_and_generic_recursive_terminates() {
+    fn effect_abi_soundness_and_generic_recursive_termination() {
         let mut interner = Interner::new();
         // 1. Symmetric Never coercion must be rejected (E0300)
         let s1 = "pub fn coerce<A, B>(x: A) -> B { let n: Never = x; n }";

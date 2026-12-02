@@ -30,21 +30,35 @@ fn all_ui_fixtures_match_expectations() -> Result<(), Box<dyn std::error::Error>
     collect_yuzu_files(&ui_root, &mut fixtures)?;
     assert!(!fixtures.is_empty(), "expected at least one UI fixture");
 
+    let mut failures = Vec::new();
     for path in fixtures {
         let source = fs::read_to_string(&path)?;
-        let spec = parse_ui_spec(&source)
-            .unwrap_or_else(|err| panic!("invalid UI spec in {}: {err}", path.display()));
+        let spec = match parse_ui_spec(&source) {
+            Ok(s) => s,
+            Err(err) => {
+                failures.push(format!("{}: invalid UI spec: {err}", path.display()));
+                continue;
+            }
+        };
         let emit_js = spec.mode == UiTestMode::BuildPass;
         let result = compile_source(path.display().to_string(), source, emit_js);
-        verify_ui_diagnostics(&spec, &result.file, &result.diagnostics)
-            .unwrap_or_else(|err| panic!("UI test failed for {}: {err}", path.display()));
-        if emit_js {
-            assert!(
-                result.emitted.is_some(),
-                "expected JS output for build-pass fixture {}",
+        if let Err(err) = verify_ui_diagnostics(&spec, &result.file, &result.diagnostics) {
+            failures.push(format!("{}:\n  {err}", path.display()));
+            continue;
+        }
+        if emit_js && result.emitted.is_none() {
+            failures.push(format!(
+                "{}: expected JS output for build-pass fixture",
                 path.display()
-            );
+            ));
         }
     }
+
+    assert!(
+        failures.is_empty(),
+        "{} UI fixture(s) failed:\n\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
     Ok(())
 }

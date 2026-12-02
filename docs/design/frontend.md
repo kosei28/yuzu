@@ -184,10 +184,11 @@ pub enum ExprOrigin {
 ```rust
 pub enum Res {
     Local(LocalId),
-    Def(DefKind, DefId),        // Fn, Const, TypeAlias, OpaqueType, ExternType, ExternFn, Module
+    Def(DefKind, DefId),        // FileMod, Mod, Fn, ExternFn, Const, TypeAlias, OpaqueType, ExternType
     TypeParam(TypeParamId),     // T, ..R, comptime T: type
-    Prim(PrimTy),               // Unit, Never, Bool, Int, Float, BigInt, String, Array, Task
-    BuiltinEffect(EffectKind),  // Ask, Throw
+    Prim(PrimTy),               // Unit, Never, Bool, Int, Float, BigInt, String, Array, Dict, Task, Option, Result
+    StdType(StdBuiltinType),    // Unknown, Json::Value
+    StdFn(StdBuiltinFn),        // Int::div, Array::get, Async::all, Type::*, Json::*, Compile::error 等
     Error,                      // エラー回復用センチネル
 }
 ```

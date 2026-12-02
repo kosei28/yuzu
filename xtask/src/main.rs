@@ -36,6 +36,7 @@ fn run_arch_check() -> Result<()> {
     check_markdown_links(&root, &mut violations)?;
     check_no_unreviewed_snapshots(&root, &mut violations)?;
     check_error_codes_covered(&root, &mut violations)?;
+    check_no_historical_markers(&root, &mut violations)?;
 
     if !violations.is_empty() {
         eprintln!("arch-check FAILED with {} violation(s):", violations.len());
@@ -46,7 +47,7 @@ fn run_arch_check() -> Result<()> {
     }
 
     println!(
-        "arch-check PASSED (crate DAG, external encapsulation, markdown links, snapshots, error codes)"
+        "arch-check PASSED (crate DAG, external encapsulation, markdown links, snapshots, error codes, hygiene)"
     );
     Ok(())
 }
@@ -325,4 +326,138 @@ where
         }
     }
     Ok(())
+}
+
+/// Enforce the Current-State-Only policy (`AGENTS.md` §1.6, `docs/contributing/standards.md`)
+/// by rejecting historical/process markers across source code, tests, runtime, and documentation.
+fn check_no_historical_markers(root: &Path, violations: &mut Vec<String>) -> Result<()> {
+    let mut files = Vec::new();
+    collect_files(
+        root,
+        &|p| {
+            matches!(
+                p.extension().and_then(|e| e.to_str()),
+                Some("rs" | "yuzu" | "mjs" | "md")
+            )
+        },
+        &mut files,
+    )?;
+    files.sort();
+
+    for path in files {
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let rel_str = rel.to_string_lossy();
+        // Policy files intentionally quote forbidden examples; this linter defines them.
+        if matches!(
+            rel_str.as_ref(),
+            "AGENTS.md" | "docs/contributing/standards.md" | "xtask/src/main.rs"
+        ) || rel_str.starts_with(".github/")
+        {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        for (idx, line) in text.lines().enumerate() {
+            if let Some(marker) = find_historical_marker(line) {
+                violations.push(format!(
+                    "historical/process marker `{marker}` in {}:{}",
+                    rel_str,
+                    idx + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn find_historical_marker(line: &str) -> Option<&'static str> {
+    if line.contains("監査指摘") {
+        return Some("監査指摘");
+    }
+    if line.contains("reviewer_") {
+        return Some("reviewer_");
+    }
+    for (prefix, label) in [
+        ("Issue #", "Issue #<N>"),
+        ("PR #", "PR #<N>"),
+        ("Bug #", "Bug #<N>"),
+        ("Finding #", "Finding #<N>"),
+        ("Reviewer #", "Reviewer #<N>"),
+        ("Round ", "Round <N>"),
+    ] {
+        if has_prefix_followed_by_digit(line, prefix) {
+            return Some(label);
+        }
+    }
+    if has_slice_marker(line) {
+        return Some("Slice <ID>");
+    }
+    None
+}
+
+fn has_prefix_followed_by_digit(line: &str, prefix: &str) -> bool {
+    let mut rest = line;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_slice_marker(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    // Match `Slice <A-Z|1-9>` followed by a non-alphanumeric boundary.
+    let mut rest = line;
+    while let Some(pos) = rest.find("Slice ") {
+        let after = &rest[pos + 6..];
+        let ab = after.as_bytes();
+        if let Some(&first) = ab.first()
+            && (first.is_ascii_uppercase() || first.is_ascii_digit())
+            && !ab.get(1).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            return true;
+        }
+        rest = after;
+    }
+    // Match `slice_<a-z|0-9>_` or `slice<1-9>_` identifiers in test names / filenames.
+    for i in 0..bytes.len() {
+        if bytes[i..].starts_with(b"slice_") {
+            let after = &bytes[i + 6..];
+            if after.first().is_some_and(u8::is_ascii_alphanumeric) && after.get(1) == Some(&b'_') {
+                return true;
+            }
+        } else if bytes[i..].starts_with(b"slice") {
+            let after = &bytes[i + 5..];
+            if after.first().is_some_and(u8::is_ascii_digit) && after.get(1) == Some(&b'_') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn historical_marker_detector_catches_process_prose_without_false_positives() {
+        assert!(find_historical_marker("// Fix for Issue #32").is_some());
+        assert!(find_historical_marker("// Bug #7: edge case").is_some());
+        assert!(find_historical_marker("// Round 2 Finding #1").is_some());
+        assert!(find_historical_marker("// Slice F soundness").is_some());
+        assert!(find_historical_marker("fn e2e_slice_a_test()").is_some());
+        assert!(find_historical_marker("fn e2e_slice1_test()").is_some());
+        assert!(find_historical_marker("fn reviewer_soundness()").is_some());
+        assert!(find_historical_marker("// 監査指摘対応").is_some());
+
+        // Legitimate prose and Rust/Yuzu syntax (including multibyte UTF-8) must not trigger.
+        assert!(find_historical_marker("// Iterate over a slice of items").is_none());
+        assert!(find_historical_marker("fn slice_range(xs: &[u8])").is_none());
+        assert!(find_historical_marker("独立 Reviewer AI 承認 😀").is_none());
+        assert!(find_historical_marker("PR タイトル検証").is_none());
+    }
 }

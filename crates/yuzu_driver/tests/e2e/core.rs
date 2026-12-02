@@ -1,0 +1,601 @@
+use crate::common::{TestTempDir, run_mjs_main, run_yuzu_e2e};
+use std::fs;
+use yuzu_driver::build_file;
+
+#[test]
+fn e2e_core_language_features_execute_on_nodejs() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+const BASE: Int = 10;
+
+pub mod Calc {
+  fn helper(x: Int) -> Int {
+    x + BASE
+  }
+
+  pub fn scale(x: Int, factor: Int) -> Int {
+    helper(x) * factor
+  }
+}
+
+fn apply(v: Int, f: (Int) -> Int) -> Int {
+  f(v)
+}
+
+pub fn main() -> {
+  piped: Int,
+  sum: Int,
+  label: String,
+  eqRecord: Bool,
+  neqArray: Bool,
+  concatArrLen: Int,
+  strContains: Bool,
+  jsReservedOk: Int,
+  shadowOk: Int,
+} {
+  let piped = 5 |> apply((n) => n + 2) |> Calc::scale(3);
+
+  let mut sum = 0;
+  for x in [1, 2, 3, 4, 5] {
+    sum = sum + x;
+  }
+
+  let mut countdown = 3;
+  while countdown > 0 {
+    countdown = countdown - 1;
+    sum = sum + 1;
+  }
+
+  let label = if sum > 15 {
+    "hi" ++ "_" ++ "yuzu"
+  } else {
+    "small"
+  };
+
+  let r1 = { a: 1, b: "ok" };
+  let r2 = { ...r1, a: 2 };
+  let eqRecord = r2 == { a: 2, b: "ok" };
+  let neqArray = [1, 2] != [1, 3];
+  let merged = [1, 2] ++ [3, 4, 5];
+  let concatArrLen = Array::len(merged);
+  let strContains = String::contains("hello@yuzu.dev", "@");
+
+  // JS reserved words (`super`, `class`, `default`) must be hygienically escaped
+  let super = 20;
+  let class = 22;
+  let jsReservedOk = super + class;
+
+  // Local variable shadowing must not collide in JS `const`
+  let x = 1;
+  let x = x + 10;
+  let x = x * 2;
+  let shadowOk = x;
+
+  {
+    piped,
+    sum,
+    label,
+    eqRecord,
+    neqArray,
+    concatArrLen,
+    strContains,
+    jsReservedOk,
+    shadowOk,
+  }
+}
+"#;
+
+    let res = run_yuzu_e2e("core_features", src)?;
+    assert_eq!(res["piped"], 51);
+    assert_eq!(res["sum"], 18);
+    assert_eq!(res["label"], "hi_yuzu");
+    assert_eq!(res["eqRecord"], true);
+    assert_eq!(res["neqArray"], true);
+    assert_eq!(res["concatArrLen"], 5);
+    assert_eq!(res["strContains"], true);
+    assert_eq!(res["jsReservedOk"], 42);
+    assert_eq!(res["shadowOk"], 22);
+    Ok(())
+}
+
+#[test]
+fn e2e_int_div_and_rem_avoid_nan_on_zero() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+pub fn main() -> {
+  divOk: Option<Int>,
+  divZero: Option<Int>,
+  remOk: Option<Int>,
+  remZero: Option<Int>,
+  arrOk: Option<Int>,
+  arrOob: Option<Int>,
+} {
+  {
+    divOk: Int::div(17, 5),
+    divZero: Int::div(17, 0),
+    remOk: Int::rem(17, 5),
+    remZero: Int::rem(17, 0),
+    arrOk: Array::get([10, 20, 30], 1),
+    arrOob: Array::get([10, 20, 30], 9),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("safe_ops", src)?;
+    assert_eq!(
+        res["divOk"],
+        serde_json::json!({ "type": "Some", "value": 3 })
+    );
+    assert_eq!(res["divZero"], serde_json::json!({ "type": "None" }));
+    assert_eq!(
+        res["remOk"],
+        serde_json::json!({ "type": "Some", "value": 2 })
+    );
+    assert_eq!(res["remZero"], serde_json::json!({ "type": "None" }));
+    assert_eq!(
+        res["arrOk"],
+        serde_json::json!({ "type": "Some", "value": 20 })
+    );
+    assert_eq!(res["arrOob"], serde_json::json!({ "type": "None" }));
+    Ok(())
+}
+
+#[test]
+fn e2e_frontend_literals_and_resolver_scoping() -> Result<(), Box<dyn std::error::Error>> {
+    // Frontend parsing (comparison vs generic call, match guards) and lexical/std scoping:
+    // 1. Parser lookahead `a < b && c > (1 + 2)` parsed as comparison (not generic call).
+    // 2. Match guard `y if (y) => 1` & `y if flag && (y) => 1` parsed cleanly while still allowing
+    //    real closures inside nested calls/parens (`y if apply((z) => z, y) => 1`).
+    // 3. Runtime locals/params with same name as a type (`fn make(User: Int) -> User`) do not
+    //    shadow module-level type names in type annotations.
+    // 4. Multi-file `pub from "std:*" use ...` re-exports (module, type, fn), non-module
+    //    intermediate segment rejection (`E0200`), and private std import enforcement (`E0203`).
+    let single_src = r#"
+from "std:type" use Type;
+from "std:json" use Json;
+from "std:async" use { all };
+
+type User = { id: Int };
+type Inner = String;
+type Payload = String;
+type FieldTy = String;
+
+fn makeUser(User: Int) -> User {
+  let u: User = { id: User };
+  u
+}
+
+fn runtimeTyFieldNoShadow(r: { ty: Int }) -> Int {
+  let User = r.ty;
+  let u: User = { id: User };
+  let { ty: User } = r;
+  let u2: User = { id: User + 1 };
+  u.id + u2.id
+}
+
+fn unwrapComptimeLocalShadow<comptime T: type>(v: Int) -> Int {
+  let Inner = Type::inner(T);
+  let x: Inner = v;
+  x
+}
+
+fn variantPayloadTyShadow<comptime T: type>(v: Int) -> Int {
+  let mut out = 0;
+  comptime for variant in Type::variants(T) {
+    comptime if variant.hasPayload {
+      let Payload = variant.payloadTy;
+      let tmp: Payload = v;
+      out = out + tmp;
+    }
+  }
+  out
+}
+
+fn recordFieldTyShadow<comptime T: type>(v: Int) -> Int {
+  let mut out = 0;
+  comptime for f in Type::fields(T) {
+    let FieldTy = f.ty;
+    let tmp: FieldTy = v;
+    out = out + tmp;
+  }
+  out
+}
+
+mod InnerShadowStd {
+  pub mod Json {
+    pub type Value = Int;
+    pub fn decode(x: Int) -> Int {
+      x + 1
+    }
+  }
+  pub fn testJson(v: Json::Value) -> Int {
+    Json::decode(v)
+  }
+
+  fn all(x: Int) -> Int {
+    x + 2
+  }
+  pub fn testAll() -> Int {
+    all(40)
+  }
+}
+
+fn idGeneric<T>(x: T) -> T {
+  x
+}
+
+fn applyBool(f: (Bool) -> Bool, b: Bool) -> Bool {
+  f(b)
+}
+
+fn guardParen(x: Bool) -> Int {
+  match x {
+    y if (y) => 10,
+    _ => 20,
+  }
+}
+
+fn guardAndParen(flag: Bool, x: Bool) -> Int {
+  match x {
+    y if flag && (y) => 30,
+    _ => 40,
+  }
+}
+
+fn guardWithNestedClosure(x: Bool) -> Int {
+  match x {
+    y if applyBool((z: Bool) => z, y) => 50,
+    _ => 60,
+  }
+}
+
+fn guardNestedMatchClosure(x: Bool) -> Int {
+  match x {
+    y if match y { true => (z: Bool) => z, false => (z: Bool) => !z } |> applyBool(y) => 70,
+    _ => 80,
+  }
+}
+
+fn guardMatchScrutineeClosure(x: Bool) -> Int {
+  match x {
+    y if match (z: Bool) => z { f => f(y) } => 110,
+    _ => 120,
+  }
+}
+
+fn headerNestedMatchBraceClosure(x: Bool) -> Int {
+  if match x { true => (z: Bool) { z }, false => (z: Bool) { !z } } |> applyBool(x) {
+    90
+  } else {
+    91
+  }
+}
+
+pub fn main() -> {
+  cmpOk: Bool,
+  cmpFalse: Bool,
+  recCmpX: Bool,
+  recCmpY: Bool,
+  genCall: Int,
+  userId: Int,
+  runtimeTyNoShadow: Int,
+  comptimeLocalShadow: Int,
+  payloadTyShadow: Int,
+  fieldTyShadow: Int,
+  shadowStdJson: Int,
+  shadowStdAll: Int,
+  g1True: Int,
+  g1False: Int,
+  g2True: Int,
+  g2False: Int,
+  g3True: Int,
+  g3False: Int,
+  g4Nested: Int,
+  g5ScrutineeClosureTrue: Int,
+  g5ScrutineeClosureFalse: Int,
+  headerNested: Int,
+} {
+  let a = 1;
+  let b = 2;
+  let c = 5;
+  let cmpOk = a < b && c > (1 + 2);
+  let cmpFalse = a < b && c > (3 + 4);
+  let recCmp = { x: a < b, y: c > (1 + 2) };
+  let genCall = idGeneric<Int>(77);
+  let u = makeUser(42);
+  {
+    cmpOk,
+    cmpFalse,
+    recCmpX: recCmp.x,
+    recCmpY: recCmp.y,
+    genCall,
+    userId: u.id,
+    runtimeTyNoShadow: runtimeTyFieldNoShadow({ ty: 20 }),
+    comptimeLocalShadow: unwrapComptimeLocalShadow<Option<Int>>(55),
+    payloadTyShadow: variantPayloadTyShadow<[#None | #Some(Int)]>(33),
+    fieldTyShadow: recordFieldTyShadow<{ a: Int, b: Int }>(15),
+    shadowStdJson: InnerShadowStd::testJson(40),
+    shadowStdAll: InnerShadowStd::testAll(),
+    g1True: guardParen(true),
+    g1False: guardParen(false),
+    g2True: guardAndParen(true, true),
+    g2False: guardAndParen(false, true),
+    g3True: guardWithNestedClosure(true),
+    g3False: guardWithNestedClosure(false),
+    g4Nested: guardNestedMatchClosure(false),
+    g5ScrutineeClosureTrue: guardMatchScrutineeClosure(true),
+    g5ScrutineeClosureFalse: guardMatchScrutineeClosure(false),
+    headerNested: headerNestedMatchBraceClosure(false),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("frontend_and_resolver_single", single_src)?;
+    assert_eq!(res["cmpOk"], true);
+    assert_eq!(res["cmpFalse"], false);
+    assert_eq!(res["recCmpX"], true);
+    assert_eq!(res["recCmpY"], true);
+    assert_eq!(res["genCall"], 77);
+    assert_eq!(res["userId"], 42);
+    assert_eq!(res["runtimeTyNoShadow"], 41);
+    assert_eq!(res["comptimeLocalShadow"], 55);
+    assert_eq!(res["payloadTyShadow"], 33);
+    assert_eq!(res["fieldTyShadow"], 30);
+    assert_eq!(res["shadowStdJson"], 41);
+    assert_eq!(res["shadowStdAll"], 42);
+    assert_eq!(res["g1True"], 10);
+    assert_eq!(res["g1False"], 20);
+    assert_eq!(res["g2True"], 30);
+    assert_eq!(res["g2False"], 40);
+    assert_eq!(res["g3True"], 50);
+    assert_eq!(res["g3False"], 60);
+    assert_eq!(res["g4Nested"], 70);
+    assert_eq!(res["g5ScrutineeClosureTrue"], 110);
+    assert_eq!(res["g5ScrutineeClosureFalse"], 120);
+    assert_eq!(res["headerNested"], 90);
+
+    // Multi-file tests: `pub from "std:*" use ...` re-exports, non-module segment E0200, private std E0203
+    let tmp = TestTempDir::new("frontend_resolver_multifile")?;
+    fs::create_dir_all(tmp.join("src"))?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "std_reexport_multi", "version": "0.1.0" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/std_reexp.yuzu"),
+        r#"
+pub from "std:json" use Json;
+pub from "std:ffi" use Unknown;
+pub from "std:async" use { all };
+from "std:json" use Json as PrivateJson;
+
+pub fn notAMod() -> Int {
+  1
+}
+
+pub mod StdBox {
+  pub from "std:json" use Json;
+  pub from "std:ffi" use Unknown;
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "./std_reexp.yuzu" use { Json, Unknown, all, StdBox };
+
+async fn work(n: Int) -> Int {
+  n * 2
+}
+
+fn acceptUnknown(_x: Unknown) -> Int {
+  9
+}
+
+pub async fn main() -> {
+  encoded: String,
+  decoded: Int,
+  allSum: Int,
+  boxDecoded: Int,
+} {
+  let encoded = Json::encode<Int>(42);
+  let decoded = try {
+    Json::decode<Int>(encoded)
+  } catch _ {
+    _ => -1,
+  };
+  let boxDecoded = try {
+    StdBox::Json::decode<Int>("99")
+  } catch _ {
+    _ => -1,
+  };
+  let xs = await all([work(3), work(4)]);
+  let mut allSum = 0;
+  for v in xs {
+    allSum = allSum + v;
+  }
+  {
+    encoded,
+    decoded,
+    allSum,
+    boxDecoded,
+  }
+}
+"#,
+    )?;
+    let out_dir = tmp.join("dist");
+    let (proj_res, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !proj_res.has_errors(),
+        "unexpected errors in multi-file std reexport project: {:?}",
+        proj_res.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing main.mjs")?;
+    let val = run_mjs_main(&mjs_path)?;
+    assert_eq!(val["encoded"], "42");
+    assert_eq!(val["decoded"], 42);
+    assert_eq!(val["allSum"], 14);
+    assert_eq!(val["boxDecoded"], 99);
+
+    // Negative test 1: `from "./std_reexp.yuzu" use notAMod::notAMod;` must reject non-module segment with E0200
+    fs::write(
+        tmp.join("src/bad_seg.yuzu"),
+        r#"
+from "./std_reexp.yuzu" use notAMod::notAMod;
+pub fn main() -> Int { 0 }
+"#,
+    )?;
+    let bad_seg_res = yuzu_driver::compile_project_entry(&tmp.join("src/bad_seg.yuzu"), false)?;
+    assert!(
+        bad_seg_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0200),
+        "expected E0200 for non-module intermediate segment in `from ... use a::b`, got: {:?}",
+        bad_seg_res.diagnostics
+    );
+
+    // Negative test 2: importing private `from "std:json" use Json as PrivateJson` must fail with E0203
+    fs::write(
+        tmp.join("src/bad_priv_std.yuzu"),
+        r#"
+from "./std_reexp.yuzu" use { PrivateJson };
+pub fn main() -> Int { 0 }
+"#,
+    )?;
+    let bad_priv_res =
+        yuzu_driver::compile_project_entry(&tmp.join("src/bad_priv_std.yuzu"), false)?;
+    assert!(
+        bad_priv_res
+            .diagnostics
+            .iter()
+            .any(|d| d.code == yuzu_diagnostics::ErrorCode::E0203),
+        "expected E0203 for private std import re-access, got: {:?}",
+        bad_priv_res.diagnostics
+    );
+
+    Ok(())
+}
+
+#[test]
+fn e2e_pragmatic_main_throw_task_discard_and_int_div() -> Result<(), Box<dyn std::error::Error>> {
+    // 1. Gleam-style `Int / Int` (truncating toward zero, division by 0 yields 0) in CTFE & runtime.
+    // 2. Plain identifier usability for `detach`.
+    // 3. Unawaited `Task<T, E>` compiles and runs without unhandled rejection crashes.
+    // 4. `pub (async) fn main` allows unhandled `Throw` (while helper fns still require E0402).
+    // 5. `Option<Option<Int>>`, `Option<Json::Value>`, and `Option<Float>` with NaN JSON round-trips.
+    let src = r#"
+from "std:json" use Json;
+
+const CT_POS: Int = 7 / 2;
+const CT_NEG_A: Int = -7 / 2;
+const CT_NEG_B: Int = 7 / -2;
+const CT_NEG_BOTH: Int = -7 / -2;
+const CT_NEG_ZERO: Int = -1 / 2;
+const CT_DIV_ZERO: Int = 42 / 0;
+
+async fn bgWork(x: Int) -> Int ! { Throw<[#BgFail]> } {
+  if x < 0 {
+    throw #BgFail;
+  }
+  x + 1
+}
+
+fn divRt(a: Int, b: Int) -> Int {
+  a / b
+}
+
+pub async fn main() -> {
+  ctPos: Int,
+  ctNegA: Int,
+  ctNegB: Int,
+  ctNegBoth: Int,
+  ctNegZero: Int,
+  ctDivZero: Int,
+  rtPos: Int,
+  rtNegA: Int,
+  rtNegB: Int,
+  rtNegBoth: Int,
+  rtNegZero: Int,
+  rtDivZero: Int,
+  detachIdent: Int,
+  optOptJson: String,
+  optOptDecodedSome: Int,
+  optOptDecodedNull: Bool,
+  optJsonValEnc: String,
+  optFloatNanIsNone: Bool,
+  mainUnhandledDecode: Int,
+} {
+  // Unawaited tasks (including throwing background tasks) do not trigger E0430 or crash Node.js
+  bgWork(1);
+  let _ = bgWork(-1);
+  let _unawaited = bgWork(2);
+
+  // `detach` is now an ordinary identifier
+  let detach = 123;
+
+  // `Option<Option<Int>>` and `Option<Json::Value>` JSON encode/decode work without null-collision error
+  let optOptJson = Json::encode<Option<Option<Int>>>(#Some(#Some(9)));
+  let decodedSome = Json::decode<Option<Option<Int>>>("9");
+  let optOptDecodedSome = match decodedSome {
+    #Some(#Some(n)) => n,
+    _ => -1,
+  };
+  let decodedNull = Json::decode<Option<Option<Int>>>("null");
+  let optOptDecodedNull = match decodedNull {
+    #None => true,
+    _ => false,
+  };
+  let optJsonValEnc = Json::encode<Option<Json::Value>>(#Some(#Num(3.5)));
+
+  // Non-finite Float encodes to JSON `null` per JS JSON.stringify
+  let nanEnc = Json::encode<Option<Float>>(#Some(0.0 / 0.0));
+  let optFloatNanIsNone = match Json::decode<Option<Float>>(nanEnc) {
+    #None => true,
+    #Some(_) => false,
+  };
+
+  // Unhandled Throw in `pub async fn main` without `! { Throw<...> }`
+  let mainUnhandledDecode = Json::decode<Int>("77");
+
+  {
+    ctPos: CT_POS,
+    ctNegA: CT_NEG_A,
+    ctNegB: CT_NEG_B,
+    ctNegBoth: CT_NEG_BOTH,
+    ctNegZero: CT_NEG_ZERO,
+    ctDivZero: CT_DIV_ZERO,
+    rtPos: divRt(7, 2),
+    rtNegA: divRt(-7, 2),
+    rtNegB: divRt(7, -2),
+    rtNegBoth: divRt(-7, -2),
+    rtNegZero: divRt(-1, 2),
+    rtDivZero: divRt(42, 0),
+    detachIdent: detach,
+    optOptJson,
+    optOptDecodedSome,
+    optOptDecodedNull,
+    optJsonValEnc,
+    optFloatNanIsNone,
+    mainUnhandledDecode,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("pragmatic_type_safety", src)?;
+    assert_eq!(res["ctPos"], 3);
+    assert_eq!(res["ctNegA"], -3);
+    assert_eq!(res["ctNegB"], -3);
+    assert_eq!(res["ctNegBoth"], 3);
+    assert_eq!(res["ctNegZero"], 0);
+    assert_eq!(res["ctDivZero"], 0);
+    assert_eq!(res["rtPos"], 3);
+    assert_eq!(res["rtNegA"], -3);
+    assert_eq!(res["rtNegB"], -3);
+    assert_eq!(res["rtNegBoth"], 3);
+    assert_eq!(res["rtNegZero"], 0);
+    assert_eq!(res["rtDivZero"], 0);
+    assert_eq!(res["detachIdent"], 123);
+    assert_eq!(res["optOptJson"], "9");
+    assert_eq!(res["optOptDecodedSome"], 9);
+    assert_eq!(res["optOptDecodedNull"], true);
+    assert_eq!(res["optJsonValEnc"], "3.5");
+    assert_eq!(res["optFloatNanIsNone"], true);
+    assert_eq!(res["mainUnhandledDecode"], 77);
+    Ok(())
+}
