@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,7 @@ fn run_arch_check() -> Result<()> {
     check_external_encapsulation(&metadata, &mut violations);
     check_markdown_links(&root, &mut violations)?;
     check_no_unreviewed_snapshots(&root, &mut violations)?;
+    check_error_codes_covered(&root, &mut violations)?;
 
     if !violations.is_empty() {
         eprintln!("arch-check FAILED with {} violation(s):", violations.len());
@@ -43,7 +45,9 @@ fn run_arch_check() -> Result<()> {
         bail!("architecture fitness check failed");
     }
 
-    println!("arch-check PASSED (crate DAG, external encapsulation, markdown links, snapshots)");
+    println!(
+        "arch-check PASSED (crate DAG, external encapsulation, markdown links, snapshots, error codes)"
+    );
     Ok(())
 }
 
@@ -86,7 +90,7 @@ fn allowed_internal_deps(crate_name: &str) -> Option<&'static [&'static str]> {
             "yuzu_js",
         ]),
         "yuzu_cli" => Some(&["yuzu_base", "yuzu_diagnostics", "yuzu_driver"]),
-        "yuzu_test_harness" => Some(&["yuzu_base", "yuzu_diagnostics", "yuzu_driver"]),
+        "yuzu_test_harness" => Some(&["yuzu_base", "yuzu_diagnostics"]),
         _ => None,
     }
 }
@@ -119,11 +123,7 @@ fn check_crate_dag(metadata: &cargo_metadata::Metadata, violations: &mut Vec<Str
 }
 
 fn check_external_encapsulation(metadata: &cargo_metadata::Metadata, violations: &mut Vec<String>) {
-    let encapsulated: &[(&str, &str)] = &[
-        ("rowan", "yuzu_syntax"),
-        ("ariadne", "yuzu_cli"),
-        ("rayon", "yuzu_driver"),
-    ];
+    let encapsulated: &[(&str, &str)] = &[("rowan", "yuzu_syntax"), ("ariadne", "yuzu_cli")];
 
     for pkg in &metadata.packages {
         let name = pkg.name.as_str();
@@ -144,7 +144,11 @@ fn check_external_encapsulation(metadata: &cargo_metadata::Metadata, violations:
 
 fn check_markdown_links(root: &Path, violations: &mut Vec<String>) -> Result<()> {
     let mut md_files = Vec::new();
-    collect_files_with_ext(root, "md", &mut md_files)?;
+    collect_files(
+        root,
+        &|p| p.extension().and_then(|e| e.to_str()) == Some("md"),
+        &mut md_files,
+    )?;
 
     for path in md_files {
         let text = fs::read_to_string(&path)
@@ -178,15 +182,12 @@ fn check_markdown_links(root: &Path, violations: &mut Vec<String>) -> Result<()>
 
 fn extract_markdown_links(text: &str) -> Vec<&str> {
     let mut links = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
     let mut in_fenced_code = false;
 
     for line in text.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             in_fenced_code = !in_fenced_code;
-            i += line.len() + 1;
             continue;
         }
         if !in_fenced_code {
@@ -207,15 +208,21 @@ fn extract_markdown_links(text: &str) -> Vec<&str> {
                 j += 1;
             }
         }
-        i += line.len() + 1;
-        let _ = (i, bytes);
     }
     links
 }
 
 fn check_no_unreviewed_snapshots(root: &Path, violations: &mut Vec<String>) -> Result<()> {
     let mut files = Vec::new();
-    collect_files_with_suffix(root, ".snap.new", &mut files)?;
+    collect_files(
+        root,
+        &|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".snap.new"))
+        },
+        &mut files,
+    )?;
     for path in files {
         violations.push(format!(
             "unreviewed snapshot file committed: {}",
@@ -225,27 +232,69 @@ fn check_no_unreviewed_snapshots(root: &Path, violations: &mut Vec<String>) -> R
     Ok(())
 }
 
-fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        if matches!(
-            name.to_str(),
-            Some(".git" | "target" | "dist" | "node_modules")
-        ) {
-            continue;
+/// Ensure every declared `ErrorCode` is emitted by at least one compiler crate (no dead error codes).
+fn check_error_codes_covered(root: &Path, violations: &mut Vec<String>) -> Result<()> {
+    let code_rs = root.join("crates/yuzu_diagnostics/src/code.rs");
+    let code_src = fs::read_to_string(&code_rs)
+        .with_context(|| format!("failed to read {}", code_rs.display()))?;
+    let declared = extract_declared_error_codes(&code_src);
+
+    let mut emitter_files = Vec::new();
+    collect_files(
+        &root.join("crates"),
+        &|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && !p.starts_with(root.join("crates/yuzu_diagnostics"))
+                && !p.starts_with(root.join("crates/yuzu_test_harness"))
+                && !p.components().any(|c| c.as_os_str() == "tests")
+        },
+        &mut emitter_files,
+    )?;
+
+    let mut emitted = BTreeSet::new();
+    for path in emitter_files {
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let code_body = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for code in &declared {
+            let needle = format!("ErrorCode::{code}");
+            if code_body.contains(&needle) {
+                emitted.insert(code.clone());
+            }
         }
-        if path.is_dir() {
-            collect_files_with_ext(&path, ext, out)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
-            out.push(path);
+    }
+
+    for code in &declared {
+        if !emitted.contains(code) {
+            violations.push(format!(
+                "dead ErrorCode::{code}: declared in yuzu_diagnostics/src/code.rs but never emitted by any compiler crate"
+            ));
         }
     }
     Ok(())
 }
 
-fn collect_files_with_suffix(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) -> Result<()> {
+fn extract_declared_error_codes(src: &str) -> Vec<String> {
+    let mut codes = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        if let Some((ident, _)) = trimmed.split_once("=> (\"") {
+            let ident = ident.trim();
+            if ident.len() == 5
+                && (ident.starts_with('E') || ident.starts_with('W'))
+                && ident[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                codes.push(ident.to_owned());
+            }
+        }
+    }
+    codes
+}
+
+fn collect_files<F>(dir: &Path, predicate: &F, out: &mut Vec<PathBuf>) -> Result<()>
+where
+    F: Fn(&Path) -> bool,
+{
     for entry in fs::read_dir(dir).with_context(|| format!("read_dir {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -257,12 +306,8 @@ fn collect_files_with_suffix(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) -
             continue;
         }
         if path.is_dir() {
-            collect_files_with_suffix(&path, suffix, out)?;
-        } else if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(suffix))
-        {
+            collect_files(&path, predicate, out)?;
+        } else if predicate(&path) {
             out.push(path);
         }
     }

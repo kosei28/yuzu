@@ -1411,6 +1411,9 @@ impl Emitter<'_> {
             TirExprKind::StdBuiltin(builtin) => {
                 let sym = builtin.js_export_name().to_owned();
                 match builtin.runtime_file() {
+                    StdRuntimeFile::Runtime => {
+                        self.runtime_imports.insert(sym.clone());
+                    }
                     StdRuntimeFile::Core => {
                         self.core_imports.insert(sym.clone());
                     }

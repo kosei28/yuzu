@@ -5,23 +5,20 @@ pub use text_size::{TextRange, TextSize};
 
 use crate::FileId;
 
-/// Source code span tied to a specific [`FileId`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Span {
-    /// File containing this span.
     pub file: FileId,
     /// Half-open UTF-8 byte range `[start, end)` within the file.
     pub range: TextRange,
 }
 
 impl Span {
-    /// Construct a new [`Span`].
     #[must_use]
     pub const fn new(file: FileId, range: TextRange) -> Self {
         Self { file, range }
     }
 
-    /// Construct a zero-length dummy span at the beginning of `file`.
+    /// Zero-length dummy span at the beginning of `file`.
     #[must_use]
     pub const fn dummy(file: FileId) -> Self {
         Self {
@@ -30,7 +27,7 @@ impl Span {
         }
     }
 
-    /// Return the minimal covering span of `self` and `other` if they belong to the same file.
+    /// Minimal covering span of `self` and `other` if both belong to the same file.
     #[must_use]
     pub fn merge(self, other: Self) -> Option<Self> {
         if self.file != other.file {

@@ -4,26 +4,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FxIndexSet, fx_index_set, ice};
 
-/// Compact, `Copy` handle representing an interned identifier, field label, or variant tag.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Symbol(u32);
 
 impl Symbol {
-    /// Return the underlying raw index.
     #[must_use]
     pub const fn raw(self) -> u32 {
         self.0
     }
 }
 
-/// Deterministic, instance-scoped string interner with no global mutable state.
 #[derive(Clone, Debug, Default)]
 pub struct Interner {
     entries: FxIndexSet<Box<str>>,
 }
 
 impl Interner {
-    /// Create a new empty [`Interner`].
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -31,7 +27,6 @@ impl Interner {
         }
     }
 
-    /// Intern `text` and return its unique [`Symbol`].
     pub fn intern(&mut self, text: &str) -> Symbol {
         if let Some(idx) = self.entries.get_index_of(text) {
             return Symbol(u32::try_from(idx).unwrap_or_else(|_| {
@@ -44,7 +39,6 @@ impl Interner {
         }))
     }
 
-    /// Look up `text` without inserting it.
     #[must_use]
     pub fn lookup(&self, text: &str) -> Option<Symbol> {
         let idx = self.entries.get_index_of(text)?;
@@ -53,7 +47,6 @@ impl Interner {
         })))
     }
 
-    /// Resolve a [`Symbol`] back to its `&str` slice.
     #[must_use]
     pub fn resolve(&self, symbol: Symbol) -> &str {
         self.entries
@@ -62,13 +55,11 @@ impl Interner {
             .unwrap_or_else(|| ice!("invalid Symbol({:?}) for this Interner", symbol))
     }
 
-    /// Total number of interned symbols.
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Return `true` if no symbols have been interned.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()

@@ -1,12 +1,7 @@
 //! Shared foundational primitives for the Yuzu compiler.
 //!
-//! # Preconditions
-//! - Leaf crate in the Yuzu workspace dependency DAG; has no internal crate dependencies.
-//!
-//! # Postconditions
-//! - Provides deterministic collections (`FxIndexMap`, `FxIndexSet`), source file/line indexing,
-//!   lightweight `Copy` identifiers (`FileId`, `Symbol`, `Span`), and structured ICE reporting.
-//! - Zero global mutable state, guaranteeing deterministic parallel compilation and testing.
+//! Leaf crate in the workspace dependency DAG with no internal crate dependencies
+//! and zero global mutable state.
 
 #![forbid(unsafe_code)]
 
@@ -20,3 +15,6 @@ pub use collections::{FxBuildHasher, FxIndexMap, FxIndexSet, fx_index_map, fx_in
 pub use file::{FileId, LineCol, LineIndex, SourceFile};
 pub use span::{Span, TextRange, TextSize};
 pub use symbol::{Interner, Symbol};
+
+/// Maximum magnitude of an IEEE 754 safe integer (`2^53 - 1`), defining the `Int` domain `[-MAX_SAFE_INT, MAX_SAFE_INT]`.
+pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;

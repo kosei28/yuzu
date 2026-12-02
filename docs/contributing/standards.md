@@ -15,6 +15,7 @@
    - `ariadne` への直接依存は `yuzu_cli` のみ許可。
 3. **未承認スナップショット検知**: `*.snap.new` の残存を禁止する。
 4. **ドキュメントリンク整合**: `docs/` 内の相対 Markdown リンク切れゼロを検証する。
+5. **死コードエラー検査**: `yuzu_diagnostics` に宣言された全 `ErrorCode` がいずれかのコンパイラクレートから実際に送出されていることを検証する。
 
 ### 1.2 コンパイラ・Clippy・Cargo Deny 規約
 ルート `Cargo.toml` の `[workspace.lints]`、`clippy.toml`、`deny.toml` により以下を `-D warnings` で強制します：

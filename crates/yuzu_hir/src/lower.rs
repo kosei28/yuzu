@@ -10,7 +10,7 @@ use crate::id::{ExprId, ItemId, PatId, StmtId, TypeExprId};
 use crate::source_map::{ExprOrigin, HirSourceMap};
 
 /// IEEE 754 maximum safe integer (`2^53 - 1`).
-pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+pub use yuzu_base::MAX_SAFE_INT;
 
 /// Output of lowering a CST root into [`ModuleHir`].
 #[derive(Clone, Debug)]
