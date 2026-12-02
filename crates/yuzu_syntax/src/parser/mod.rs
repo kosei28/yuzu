@@ -123,11 +123,31 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn is_item_start(&self) -> bool {
+        match self.current() {
+            SyntaxKind::KW_PUB
+            | SyntaxKind::KW_MOD
+            | SyntaxKind::KW_TYPE
+            | SyntaxKind::KW_OPAQUE
+            | SyntaxKind::KW_CONST
+            | SyntaxKind::KW_FROM
+            | SyntaxKind::KW_USE
+            | SyntaxKind::KW_EXTERN
+            | SyntaxKind::KW_FN => true,
+            SyntaxKind::KW_COMPTIME | SyntaxKind::KW_ASYNC => self.nth(1) == SyntaxKind::KW_FN,
+            _ => false,
+        }
+    }
+
     fn parse_source_file(&mut self) {
         let m = self.start();
         while !self.at_eof() {
             let before = self.pos;
-            self.parse_item();
+            if self.is_item_start() {
+                self.parse_item();
+            } else {
+                self.parse_stmt_or_tail_expr(false);
+            }
             if self.pos == before {
                 let err_m = self.start();
                 self.error_at_current(ErrorCode::E0104, "unexpected token at top level");
@@ -471,6 +491,44 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
             p_header_closures.diagnostics().is_empty(),
             "{:?}",
             p_header_closures.diagnostics()
+        );
+    }
+
+    #[test]
+    fn parses_top_level_statements_and_disambiguates_comptime_and_async() {
+        let valid = r#"
+const C: Int = 1;
+comptime if true {
+  let _a = 1;
+}
+comptime for x in [1, 2] {
+  let _b = x;
+}
+async () => 1;
+(async () => { 2 })();
+fn helper() -> Int { 3 }
+if true {
+  helper();
+}
+"#;
+        let parsed = parse(FileId::new(0), valid);
+        assert!(
+            parsed.diagnostics().is_empty(),
+            "{:?}",
+            parsed.diagnostics()
+        );
+        assert_eq!(parsed.syntax().text().to_string(), valid);
+        assert_eq!(parsed.tree().items().count(), 2);
+        assert_eq!(parsed.tree().stmts().count(), 5);
+
+        let missing_semi = parse(FileId::new(0), "fn run() -> Int { 1 }\nrun()");
+        assert!(
+            missing_semi
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == ErrorCode::E0104),
+            "expected E0104 for top-level non-block expr without `;`, got {:?}",
+            missing_semi.diagnostics()
         );
     }
 

@@ -1,5 +1,5 @@
-//! 3-phase module emission: hoisted functions/externs, topologically sorted `const`s,
-//! two-pass inline `mod` namespace objects, root re-exports, and internal private exports.
+//! 4-phase module emission: hoisted functions/externs, topologically sorted `const`s,
+//! two-pass inline `mod` namespace objects with exports, and file-root executable statements.
 
 use yuzu_analysis::analyze_module_consts;
 use yuzu_base::fx_index_map;
@@ -83,13 +83,30 @@ impl ModuleLowerer<'_> {
         }
     }
 
-    pub(super) fn emit_consts_topologically(&mut self, items: &[TirItem], out: &mut Vec<JsStmt>) {
-        // Top-level `const` initializers emit into the shared JS module scope, so reuse one
-        // module-level `HygieneScope` across all `const`s to prevent `$tmp0` redeclarations.
-        let mut const_hygiene = self.new_hygiene();
+    pub(super) fn emit_consts_topologically(
+        &mut self,
+        items: &[TirItem],
+        module_hygiene: &mut HygieneScope,
+        out: &mut Vec<JsStmt>,
+    ) {
         let order = analyze_module_consts(items);
         for (c, is_root) in order.ordered {
-            self.emit_const(c, &mut const_hygiene, out, is_root);
+            self.emit_const(c, module_hygiene, out, is_root);
+        }
+    }
+
+    pub(super) fn emit_top_level_stmts(
+        &mut self,
+        stmts: &[yuzu_ty::TirStmt],
+        module_hygiene: &mut HygieneScope,
+        out: &mut Vec<JsStmt>,
+    ) {
+        if stmts.is_empty() {
+            return;
+        }
+        let mut fn_lower = FnLowerer::new(self, module_hygiene, false);
+        for stmt in stmts {
+            fn_lower.lower_stmt(stmt, out);
         }
     }
 

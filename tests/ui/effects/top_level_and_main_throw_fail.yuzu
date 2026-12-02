@@ -1,0 +1,35 @@
+// mode: check-fail
+
+pub fn main() -> Unit {
+  throw #Escape; //~ ERROR E0402
+}
+
+pub async fn asyncMain() -> Unit {
+  throw #AsyncEscape; //~ ERROR E0402
+}
+
+pub fn magic<T>() -> T {
+  try {
+    main();
+    magic()
+  } catch e {
+    _ => e,
+  }
+}
+
+fn cannotSeeTopLevelLet() -> Int {
+  topSecret //~ ERROR E0200
+}
+
+let topSecret = 1;
+let badSyncClosure = () => await asyncMain(); //~ ERROR E0420
+
+let { missing } = perform Ask(); //~ ERROR E0401
+return; //~ ERROR E0300
+break; //~ ERROR E0300
+continue; //~ ERROR E0300
+
+let flag = true;
+match flag { //~ ERROR E0410
+  true => 1,
+}

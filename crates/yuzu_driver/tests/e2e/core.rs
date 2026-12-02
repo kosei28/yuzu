@@ -1,4 +1,4 @@
-use crate::common::{TestTempDir, run_mjs_main, run_yuzu_e2e};
+use crate::common::{TestTempDir, run_mjs_main, run_node_esm, run_yuzu_e2e};
 use std::fs;
 use yuzu_driver::build_file;
 
@@ -521,7 +521,7 @@ pub async fn main() -> {
   optJsonValEnc: String,
   optFloatNanIsNone: Bool,
   mainUnhandledDecode: Int,
-} {
+} ! { Throw<[#InvalidJson | #TypeMismatch(String)]> } {
   // Unawaited tasks (including throwing background tasks) do not trigger E0430 or crash Node.js
   bgWork(1);
   let _ = bgWork(-1);
@@ -551,7 +551,7 @@ pub async fn main() -> {
     #Some(_) => false,
   };
 
-  // Unhandled Throw in `pub async fn main` without `! { Throw<...> }`
+  // Declared Throw in `pub async fn main`
   let mainUnhandledDecode = Json::decode<Int>("77");
 
   {
@@ -597,5 +597,196 @@ pub async fn main() -> {
     assert_eq!(res["optJsonValEnc"], "3.5");
     assert_eq!(res["optFloatNanIsNone"], true);
     assert_eq!(res["mainUnhandledDecode"], 77);
+    Ok(())
+}
+
+#[test]
+fn e2e_top_level_execution_await_and_no_implicit_main_invocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestTempDir::new("top_level_exec")?;
+    let src_dir = dir.join("src");
+    let out_dir = dir.join("dist");
+    fs::create_dir_all(&src_dir)?;
+
+    fs::write(
+        src_dir.join("io.mjs"),
+        "export const events = []; export function record(msg) { events.push(msg); }\n",
+    )?;
+
+    // 1. Defining `pub fn main` without calling it at top level must NOT execute `main`.
+    let silent_entry = src_dir.join("silent.yuzu");
+    fs::write(
+        &silent_entry,
+        r#"
+from "./io.mjs" extern {
+  fn record(msg: String) -> Unit;
+}
+
+pub fn main() -> Unit {
+  record("should_not_run");
+}
+"#,
+    )?;
+    let (silent_res, silent_mjs) = yuzu_driver::build_file(&silent_entry, &out_dir)?;
+    assert!(!silent_res.has_errors(), "{:?}", silent_res.diagnostics);
+    let silent_mjs = silent_mjs.ok_or("silent build failed")?;
+    let io_mjs = out_dir.join("io.mjs");
+    let silent_out = run_node_esm(&format!(
+        "import {{ pathToFileURL }} from 'node:url'; \
+         await import(pathToFileURL({silent}).href); \
+         const io = await import(pathToFileURL({io}).href); \
+         console.log(JSON.stringify(io.events));",
+        silent = serde_json::to_string(&silent_mjs.to_string_lossy())?,
+        io = serde_json::to_string(&io_mjs.to_string_lossy())?,
+    ))?;
+    assert!(
+        silent_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&silent_out.stderr)
+    );
+    let check_silent: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&silent_out.stdout).trim())?;
+    assert_eq!(check_silent, serde_json::json!([]));
+
+    // 2. Top-level statements run in order, supporting top-level `let`, `provide`, `await`,
+    //    and calling `Throw`-declaring functions without `try ... catch`.
+    let active_entry = src_dir.join("active.yuzu");
+    fs::write(
+        &active_entry,
+        r#"
+from "./io.mjs" extern {
+  fn record(msg: String) -> Unit;
+}
+
+fn mayFail(ok: Bool) -> String ! { Throw<[#Boom]> } {
+  if !ok {
+    throw #Boom;
+  }
+  "sync_ok"
+}
+
+async fn asyncWork(n: Int) -> String ! { Ask<{ prefix: String }>, Throw<[#AsyncFail]> } {
+  let { prefix } = perform Ask();
+  if n < 0 {
+    throw #AsyncFail;
+  }
+  if n == 42 {
+    prefix ++ "42"
+  } else {
+    prefix ++ "other"
+  }
+}
+
+let first = mayFail(true);
+record(first);
+
+provide { prefix: "async_" } {
+  let second = await asyncWork(42);
+  record(second);
+}
+
+let caught = try {
+  mayFail(false)
+} catch _ {
+  #Boom => "caught_top_level",
+};
+record(caught);
+"#,
+    )?;
+    let (res, active_mjs) = yuzu_driver::build_file(&active_entry, &out_dir)?;
+    assert!(
+        !res.has_errors(),
+        "unexpected top-level compile errors: {:?}",
+        res.diagnostics
+    );
+    let active_mjs = active_mjs.ok_or("active build failed")?;
+    let active_out = run_node_esm(&format!(
+        "import {{ pathToFileURL }} from 'node:url'; \
+         await import(pathToFileURL({active}).href); \
+         const io = await import(pathToFileURL({io}).href); \
+         console.log(JSON.stringify(io.events));",
+        active = serde_json::to_string(&active_mjs.to_string_lossy())?,
+        io = serde_json::to_string(&io_mjs.to_string_lossy())?,
+    ))?;
+    assert!(
+        active_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&active_out.stderr)
+    );
+    let check_active: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&active_out.stdout).trim())?;
+    assert_eq!(
+        check_active,
+        serde_json::json!(["sync_ok", "async_42", "caught_top_level"])
+    );
+
+    // 3. Top-level hygiene with `const` block initializers, sequential `let` shadowing,
+    //    shadowing module item names, and cross-file specialization referencing a private helper.
+    fs::write(
+        src_dir.join("spec_lib.yuzu"),
+        r#"
+from "std:type" use Type;
+
+fn privateTag() -> String {
+  "priv_spec"
+}
+
+pub fn describe<comptime T: type>() -> String {
+  comptime if Type::isPrimitive(T) {
+    privateTag()
+  } else {
+    "other"
+  }
+}
+"#,
+    )?;
+    let hygiene_entry = src_dir.join("hygiene_and_spec.yuzu");
+    fs::write(
+        &hygiene_entry,
+        r#"
+from "./io.mjs" extern {
+  fn record(msg: String) -> Unit;
+}
+from "./spec_lib.yuzu" use { describe };
+
+const x: Int = {
+  let tmp = if true { 10 } else { 20 };
+  tmp + 1
+};
+
+fn base() -> Int {
+  x
+}
+
+let x = base();
+let x = if x == 11 { "shadow_ok" } else { "shadow_bad" };
+let base = describe<Int>();
+record(x);
+record(base);
+"#,
+    )?;
+    let (h_res, h_mjs) = yuzu_driver::build_file(&hygiene_entry, &out_dir)?;
+    assert!(
+        !h_res.has_errors(),
+        "unexpected hygiene/spec compile errors: {:?}",
+        h_res.diagnostics
+    );
+    let h_mjs = h_mjs.ok_or("hygiene build failed")?;
+    let h_out = run_node_esm(&format!(
+        "import {{ pathToFileURL }} from 'node:url'; \
+         await import(pathToFileURL({entry}).href); \
+         const io = await import(pathToFileURL({io}).href); \
+         console.log(JSON.stringify(io.events));",
+        entry = serde_json::to_string(&h_mjs.to_string_lossy())?,
+        io = serde_json::to_string(&io_mjs.to_string_lossy())?,
+    ))?;
+    assert!(
+        h_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&h_out.stderr)
+    );
+    let check_h: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&h_out.stdout).trim())?;
+    assert_eq!(check_h, serde_json::json!(["shadow_ok", "priv_spec"]));
     Ok(())
 }

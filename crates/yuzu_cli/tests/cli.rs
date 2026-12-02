@@ -50,7 +50,7 @@ fn cli_handles_utf8_diagnostics_manifest_out_dir_and_run_with_relative_extern()
     )?;
     fs::write(
         root.0.join("src/helper.mjs"),
-        "export function doubleIt(n) { return n * 2; }\n",
+        "export function doubleIt(n) { return n * 2; }\nexport function printInt(n) { console.log(n); }\n",
     )?;
     let entry = root.0.join("src/main.yuzu");
     fs::write(
@@ -58,11 +58,14 @@ fn cli_handles_utf8_diagnostics_manifest_out_dir_and_run_with_relative_extern()
         r#"
 from "./helper.mjs" extern {
   fn doubleIt(n: Int) -> Int;
+  fn printInt(n: Int) -> Unit;
 }
 
 pub fn main() -> Int {
   doubleIt(21)
 }
+
+printInt(main());
 "#,
     )?;
 
@@ -132,10 +135,18 @@ fn cli_supports_json_diagnostics_explain_comptime_limit_and_exit_code_propagatio
     assert_eq!(explain_bad.status.code(), Some(2));
 
     // `--comptime-limit` caps fuel for both `check` and `run`.
+    fs::write(
+        root.0.join("src/print_helper.mjs"),
+        "export function printInt(n) { console.log(n); }\n",
+    )?;
     let loop_file = root.0.join("src/loop_ctfe.yuzu");
     fs::write(
         &loop_file,
         r#"
+from "./print_helper.mjs" extern {
+  fn printInt(n: Int) -> Unit;
+}
+
 comptime fn sumUp(n: Int) -> Int {
   let mut i = 0;
   let mut acc = 0;
@@ -147,7 +158,7 @@ comptime fn sumUp(n: Int) -> Int {
 }
 
 pub const V: Int = sumUp(100);
-pub fn main() -> Int { V }
+printInt(V);
 "#,
     )?;
     let low_limit = Command::new(bin)
@@ -184,9 +195,11 @@ from "./exit_helper.mjs" extern {
   fn exitWith(code: Int) -> Unit;
 }
 
-pub fn main() -> Unit {
+fn runExit() -> Unit {
   exitWith(42);
 }
+
+runExit();
 "#,
     )?;
     let exit_out = Command::new(bin).args(["run"]).arg(&exit_file).output()?;

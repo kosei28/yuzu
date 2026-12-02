@@ -29,6 +29,7 @@ pub struct ImportSource {
 pub struct ModuleHir {
     pub file: FileId,
     pub root_items: Vec<ItemId>,
+    pub root_stmts: Vec<StmtId>,
     pub items: Arena<Item>,
     pub exprs: Arena<Expr>,
     pub stmts: Arena<Stmt>,

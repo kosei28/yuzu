@@ -150,6 +150,9 @@ pub fn plan_project_links(
         for item in &tir_mod.items {
             collector.visit_item(item);
         }
+        for stmt in &tir_mod.top_level_stmts {
+            collector.visit_stmt(stmt);
+        }
         for def_id in collector.refs {
             if export_table.contains_key(&def_id) || !value_defs.contains(&def_id) {
                 continue;

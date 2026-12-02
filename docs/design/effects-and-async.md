@@ -99,10 +99,10 @@ pub struct AmbientEffects {
      - `Ask<{ db: Db }>` は**呼び出し時点**の `ambient.ask_row` へ即座に要求・解決される（仕様 §5.2：「その場で `Ask<R>` コンテキストを解決して実行を開始」）。
      - `Throw<[#NotFound | #DbDown]>` は呼び出し時点の `ambient.throw_row` には**合流しない**。代わりに、戻り値型が **`Task<User, [#NotFound | #DbDown]>`** となる（`Throw` がない `async fn` の戻り値型は `Task<User, Never>`）。
 2. **`await expr`**:
-   - `ambient.is_async_ctx == true` でなければコンパイルエラー `E0420`（`await` は `async fn` / `async` クロージャ内のみ）。
+   - `ambient.is_async_ctx == true` でなければコンパイルエラー `E0420`（`await` は `async fn` / `async` クロージャ / ファイル直下のトップレベル文のみ）。
    - `expr` の型を `Task<?T, ?E>` と単一化する。
    - `?E` が `Never`（空バリアント）でなければ、`?E` を現在の `ambient.throw_row` へ合流させる。
    - `await expr` 全体の型は `?T` となる。
-3. **非同期タスクの自由な扱いとエントリーポイント**:
+3. **非同期タスクの自由な扱いとトップレベル実行**:
    - `Task<T, E>` に消費強制（Must-Use）は課さず、完了を待たないバックグラウンド処理は通常の `async fn` 呼び出しや `(async () => { ... })()` で記述する。
-   - ファイル直下の公開エントリーポイント（`pub fn main` / `pub async fn main`）では未宣言の `Throw` を許容し、通常関数では引き続き `E0402` で `Throw<E>` を静的に追跡する。
+   - すべての関数（`main` を含む）で `E0402` により `Throw<E>` を静的に追跡する。ファイル直下のトップレベル文では未処理の `Throw` とトップレベル `await` を許容し、`Ask` には `provide` を要求する（`return` / `break` / `continue` は禁止）。

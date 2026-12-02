@@ -1,0 +1,5 @@
+// mode: check-fail
+
+pub async fn main() -> Unit {
+  throw #AsyncEscape; //~ ERROR E0402
+}

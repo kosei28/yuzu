@@ -102,15 +102,19 @@ pub fn emit_module_with_context(
     };
 
     let mut stmts = Vec::new();
-    // 3-phase module emission:
+    let mut module_hygiene = lowerer.new_hygiene();
+    // 4-phase module emission:
     // 1. All hoisted `function` declarations & `extern` wrappers (ready for any `const` init).
     // 2. All `const` declarations topologically sorted by eager initializer dependencies (no TDZ).
-    // 3. Inline `mod` namespace objects bottom-up (referencing already-initialized fns & consts).
+    // 3. Inline `mod` namespace objects bottom-up (referencing already-initialized fns & consts),
+    //    root re-exports, and internal private exports.
+    // 4. File-root executable statements in source order (sharing module hygiene with `const`s).
     lowerer.emit_fns_and_externs(&module.items, &mut stmts, true);
-    lowerer.emit_consts_topologically(&module.items, &mut stmts);
+    lowerer.emit_consts_topologically(&module.items, &mut module_hygiene, &mut stmts);
     lowerer.emit_mod_objects(&module.items, &mut stmts, true);
     lowerer.emit_root_reexports(&mut stmts);
     lowerer.emit_extra_private_exports(&mut stmts);
+    lowerer.emit_top_level_stmts(&module.top_level_stmts, &mut module_hygiene, &mut stmts);
 
     let needed_runtime_files = lowerer.imports.needed_runtime_files();
     let needs_runtime = needed_runtime_files.contains(&StdRuntimeFile::Runtime);
@@ -285,6 +289,7 @@ mod tests {
                 body,
                 transparent_scopes: Vec::new(),
             })],
+            top_level_stmts: Vec::new(),
             comptime_fns: Vec::new(),
             reexports: Vec::new(),
             local_tys: fx_index_map(),
@@ -325,6 +330,7 @@ mod tests {
                     transparent_scopes: Vec::new(),
                 }],
             })],
+            top_level_stmts: Vec::new(),
             comptime_fns: Vec::new(),
             reexports: Vec::new(),
             local_tys: fx_index_map(),
@@ -370,6 +376,7 @@ mod tests {
                     transparent_scopes: Vec::new(),
                 })],
             })],
+            top_level_stmts: Vec::new(),
             comptime_fns: Vec::new(),
             reexports: vec![TirReexport {
                 owner: ScopeOwner::File(FileId::new(0)),

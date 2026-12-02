@@ -115,6 +115,7 @@ pub fn check_module_with_comptime(
     let tir = proj.modules.shift_remove(&hir.file).unwrap_or(TirModule {
         file: hir.file,
         items: Vec::new(),
+        top_level_stmts: Vec::new(),
         comptime_fns: Vec::new(),
         reexports: Vec::new(),
         local_tys: fx_index_map(),
@@ -206,6 +207,7 @@ pub fn check_project_with_comptime(
         // any `const` or runtime item invokes CTFE (regardless of declaration order).
         checker.check_comptime_fn_defs(&hir.root_items);
         let mut tir_items = checker.check_items(&hir.root_items);
+        let top_level_stmts = checker.check_root_stmts(&hir.root_stmts);
         let spec_fns = std::mem::take(&mut checker.spec.specialized_fns);
         for mut sf in spec_fns {
             checker.normalize_tir_expr(&mut sf.body);
@@ -257,6 +259,7 @@ pub fn check_project_with_comptime(
             TirModule {
                 file: file_id,
                 items: tir_items,
+                top_level_stmts,
                 comptime_fns,
                 reexports,
                 local_tys: norm_locals,
@@ -664,6 +667,14 @@ impl<'a> Checker<'a> {
             unify: &self.unify,
         };
         normalizer.visit_expr_mut(expr);
+    }
+
+    pub(super) fn normalize_tir_stmt(&mut self, stmt: &mut crate::tir::TirStmt) {
+        let mut normalizer = TirNormalizer {
+            tys: &mut self.state.tys,
+            unify: &self.unify,
+        };
+        normalizer.visit_stmt_mut(stmt);
     }
 }
 

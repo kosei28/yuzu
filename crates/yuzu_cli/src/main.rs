@@ -43,7 +43,7 @@ enum Commands {
         #[arg(long)]
         comptime_limit: Option<u64>,
     },
-    /// Compile and execute a Yuzu file's exported `main()` via Node.js
+    /// Compile a Yuzu file and execute the resulting ES module via Node.js
     Run {
         file: PathBuf,
         #[arg(long)]
@@ -122,17 +122,9 @@ fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
             let Some(mjs_path) = out_path else {
                 return Ok(ExitCode::from(1));
             };
-            let runner = format!(
-                "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({}).href); if (typeof m.main === 'function') {{ const r = await m.main(); if (r !== undefined) console.log(r); }}",
-                serde_json::to_string(&mjs_path.to_string_lossy())?
-            );
             let status = Command::new("node")
-                .args([
-                    "--unhandled-rejections=throw",
-                    "--input-type=module",
-                    "-e",
-                    &runner,
-                ])
+                .arg("--unhandled-rejections=throw")
+                .arg(&mjs_path)
                 .status()
                 .context("failed to spawn `node` (ensure Node.js >= 20 is installed on PATH)")?;
             if status.success() {

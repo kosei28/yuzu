@@ -41,6 +41,8 @@ pub struct TirProject {
 pub struct TirModule {
     pub file: FileId,
     pub items: Vec<TirItem>,
+    /// File-root executable statements run in source order after module declarations initialize.
+    pub top_level_stmts: Vec<TirStmt>,
     /// Erased `comptime fn` bodies retained solely for static analysis (e.g. `match` exhaustiveness).
     pub comptime_fns: Vec<TirFn>,
     pub reexports: Vec<TirReexport>,

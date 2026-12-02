@@ -41,15 +41,22 @@ pub fn lower_file(file: FileId, root: &SyntaxNode, interner: &mut Interner) -> L
     };
 
     let mut root_items = Vec::new();
+    let mut root_stmts = Vec::new();
     if let Some(sf) = ast::SourceFile::cast(root.clone()) {
         for item in sf.items() {
             root_items.push(ctx.lower_item(&item));
+        }
+        for stmt in sf.stmts() {
+            if let Some(sid) = ctx.lower_stmt(&stmt) {
+                root_stmts.push(sid);
+            }
         }
     }
 
     let hir = ModuleHir {
         file,
         root_items,
+        root_stmts,
         items: ctx.items,
         exprs: ctx.exprs,
         stmts: ctx.stmts,
