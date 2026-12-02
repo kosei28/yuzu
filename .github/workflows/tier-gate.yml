@@ -56,14 +56,17 @@ jobs:
           if re.match(r"^[a-z]+(\([^)]+\))?!:", title):
               tier3_reasons.append("breaking change (`!`) in PR title")
 
-          protected_prefixes = (
+          protected_exact = (
               "docs/spec/language-spec.md",
-              ".github/workflows/",
+              "Cargo.toml",
               "deny.toml",
               "clippy.toml",
           )
+          protected_prefixes = (
+              ".github/",
+          )
           for path in changed:
-              if any(path == p or path.startswith(p) for p in protected_prefixes):
+              if path in protected_exact or any(path.startswith(p) for p in protected_prefixes):
                   tier3_reasons.append(f"protected path modified: {path}")
 
           if tier3_reasons:

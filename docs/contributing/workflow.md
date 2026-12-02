@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- |
 | **Tier 1** | 既定仕様・既存設計に沿う実装（`feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `style`, `chore`）、通常バグ修正 | CI 全ゲート通過 ＋ 実装 AI セルフチェック | Squash & Merge |
 | **Tier 2** | 複数クレート横断変更、クレート間公開 API 変更、`std:*` 変更、既存スナップショットの意味差分、依存のマイナー/メジャー更新 | CI 全ゲート通過 ＋ **独立コンテキストの Reviewer AI 承認** | Squash & Merge |
-| **Tier 3** | 1. [`docs/spec/language-spec.md`](../spec/language-spec.md) の仕様変更・破壊的変更（`!` / `BREAKING CHANGE:`）<br>2. CI 品質ゲート・`.github/workflows/`・`Cargo.toml`・`deny.toml`・`clippy.toml` の変更、既存テスト削除・`#[ignore]` 追加<br>3. 公開リリース（`vX.Y.Z` タグ発行）<br>4. CI 失敗または Reviewer AI 指摘が 3 ラウンド以内に収束しない場合 | CI 全ゲート通過 ＋ 独立 Reviewer AI 確認 ＋ **人間の承認** | 人間承認後に Squash & Merge |
+| **Tier 3** | 1. [`docs/spec/language-spec.md`](../spec/language-spec.md) の仕様変更・破壊的変更（`!` / `BREAKING CHANGE:`）<br>2. CI 品質ゲート・`.github/`・`Cargo.toml`・`deny.toml`・`clippy.toml` の変更、既存テスト削除・`#[ignore]` 追加<br>3. 公開リリース（`vX.Y.Z` タグ発行）<br>4. CI 失敗または Reviewer AI 指摘が 3 ラウンド以内に収束しない場合 | CI 全ゲート通過 ＋ 独立 Reviewer AI 確認 ＋ **人間の承認** | 人間承認後に Squash & Merge |
 
 `.github/CODEOWNERS` および `.github/workflows/tier-gate.yml` により、Tier 3 保護パスや `!` 付き PR タイトルは機械的に検知されます。
 

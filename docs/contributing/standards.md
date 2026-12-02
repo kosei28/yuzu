@@ -31,7 +31,7 @@
 - 既存テストの削除・弱体化・`#[ignore]` の無断追加
 - 正当な理由コメントのない `#[allow(...)]` の追加
 - エラーの握り潰しやハードコードによるテスト回避
-- Tier 3 保護パス（`docs/spec/language-spec.md`, `.github/workflows/`, `Cargo.toml`, `deny.toml`, `clippy.toml`）の無承認緩和
+- Tier 3 保護パス（`docs/spec/language-spec.md`, `.github/`, `Cargo.toml`, `deny.toml`, `clippy.toml`）の無承認緩和
 
 ### 1.4 モジュール分割の目安
 - 1 ファイル 1 責務を基本とし、新規作成・リファクタリング対象のファイルは目安 400〜600 行以内に収まるよう機能単位でモジュール分割する。

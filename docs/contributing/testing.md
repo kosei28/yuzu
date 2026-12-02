@@ -45,7 +45,7 @@ flowchart TD
 ### Layer 4: Node.js E2E ＆ CLI 統合テスト
 生成された `.mjs` を **Node.js LTS（`node --unhandled-rejections=throw`）** で実実行し、実行時意味論を検証する。
 - `crates/yuzu_driver/tests/e2e*`: プリミティブ・行多相・バリアント・不透明型・`Ask`/`Throw`/`provide`/`try-catch`・`async`/`Task`/Thenable ボックス化・`extern` FFI・CTFE/`std:json`・複数ファイルプロジェクト（`tests/projects/{order_api,opaque_boundary,cycle_error}`）。
-- `crates/yuzu_cli/tests/cli.rs`: `yuzu check` / `build` / `run` / `explain`、マルチバイト UTF-8 診断表示、`yuzu.json` の `outDir` 解決、相対 `extern` アセットコピー。
+- `crates/yuzu_cli/tests/cli.rs`: `yuzu check` / `build` / `run`、マルチバイト UTF-8 診断表示、`yuzu.json` の `outDir` 解決、相対 `extern` アセットコピー。
 
 ---
 
