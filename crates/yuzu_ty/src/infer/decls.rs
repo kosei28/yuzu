@@ -63,7 +63,52 @@ impl Checker<'_> {
     /// Detect unguarded cyclic `type` / `opaque type` declarations (`E0330`) and mark guarded
     /// recursive `type` aliases (such as `Json::Value`) for lazy `TyKind::Alias` representation.
     pub(super) fn check_guarded_recursion(&mut self) {
-        // 1. Build unguarded adjacency (direct TypeExpr::Path without crossing constructors)
+        // 1. Solve per-parameter unguardedness to a monotone fixpoint across all `type` / `opaque type`
+        // definitions so generic constructor-guarded wrappers (e.g. `type Box<T> = { value: T }`)
+        // act as guards for `type Node = Box<Node>` while pass-through aliases (`type Id<T> = T`) do not.
+        let mut local_unguarded_params: FxIndexMap<DefId, FxIndexSet<usize>> = fx_index_map();
+        let type_def_exprs: Vec<(DefId, TypeExprId)> = self
+            .decls
+            .alias_exprs
+            .iter()
+            .chain(self.decls.opaque_exprs.iter())
+            .map(|(&def_id, &(ty_id, _))| (def_id, ty_id))
+            .collect();
+        for &(def_id, _) in &type_def_exprs {
+            local_unguarded_params.insert(def_id, fx_index_set());
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(def_id, ty_id) in &type_def_exprs {
+                let Some(owner_params) = self.resolved.item_type_params.get(&def_id) else {
+                    continue;
+                };
+                if owner_params.is_empty() {
+                    continue;
+                }
+                let mut found = fx_index_set();
+                self.collect_unguarded_params_in_expr(
+                    ty_id,
+                    owner_params,
+                    &local_unguarded_params,
+                    &mut found,
+                );
+                let entry = local_unguarded_params.entry(def_id).or_default();
+                for idx in found {
+                    if entry.insert(idx) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for (def_id, indices) in &local_unguarded_params {
+            self.state
+                .type_unguarded_params
+                .insert(*def_id, indices.clone());
+        }
+
+        // 2. Build unguarded adjacency (direct TypeExpr::Path without crossing constructors)
         let mut unguarded_edges: FxIndexMap<DefId, Vec<DefId>> = fx_index_map();
         let mut all_alias_edges: FxIndexMap<DefId, Vec<DefId>> = fx_index_map();
 
@@ -139,6 +184,44 @@ impl Checker<'_> {
         }
     }
 
+    fn collect_unguarded_params_in_expr(
+        &self,
+        ty_id: TypeExprId,
+        owner_params: &[TypeParamId],
+        local_unguarded: &FxIndexMap<DefId, FxIndexSet<usize>>,
+        out: &mut FxIndexSet<usize>,
+    ) {
+        if let TypeExpr::Path { args, .. } = &self.hir.types[ty_id] {
+            match self.rf.type_res.get(&ty_id) {
+                Some(&Res::TypeParam(tp)) => {
+                    if let Some(idx) = owner_params.iter().position(|&p| p == tp) {
+                        out.insert(idx);
+                    }
+                }
+                Some(&Res::Def(DefKind::TypeAlias | DefKind::OpaqueType, target)) => {
+                    let target_unguarded = local_unguarded
+                        .get(&target)
+                        .or_else(|| self.state.type_unguarded_params.get(&target));
+                    if let Some(indices) = target_unguarded {
+                        for (idx, arg) in args.iter().enumerate() {
+                            if indices.contains(&idx)
+                                && let TypeArg::Type(t) = arg
+                            {
+                                self.collect_unguarded_params_in_expr(
+                                    *t,
+                                    owner_params,
+                                    local_unguarded,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn collect_type_deps(
         &self,
         ty_id: TypeExprId,
@@ -157,9 +240,15 @@ impl Checker<'_> {
                             all_out.push(target);
                         }
                     }
-                    let arg_guarded = guarded || matches!(kind, DefKind::ExternType);
-                    for arg in args {
+                    let target_unguarded = matches!(kind, DefKind::TypeAlias | DefKind::OpaqueType)
+                        .then(|| self.state.type_unguarded_params.get(&target))
+                        .flatten();
+                    for (idx, arg) in args.iter().enumerate() {
                         if let TypeArg::Type(t) = arg {
+                            let arg_guarded = guarded
+                                || matches!(kind, DefKind::ExternType)
+                                || (matches!(kind, DefKind::TypeAlias | DefKind::OpaqueType)
+                                    && target_unguarded.is_some_and(|s| !s.contains(&idx)));
                             self.collect_type_deps(*t, arg_guarded, unguarded_out, all_out);
                         }
                     }

@@ -444,3 +444,267 @@ pub async fn main() -> {
     assert_eq!(res["invokeRunThunkPure"], 99);
     Ok(())
 }
+
+#[test]
+fn e2e_ask_projection_try_capture_guarded_wrapper_and_effect_join()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:json" use Json;
+
+// Forward-declared opaque and recursive aliases referenced before their declarations
+fn readForward(x: ForwardBox, list: ForwardList) -> Int {
+  let base = ForwardMod::unwrap(x);
+  match list {
+    #Nil => base,
+    #Cons((h, _)) => base + h,
+  }
+}
+
+pub mod ForwardMod {
+  pub opaque type Inner = Int;
+  pub fn make(n: Int) -> Inner { n }
+  pub fn unwrap(v: Inner) -> Int { v }
+}
+type ForwardBox = ForwardMod::Inner;
+type ForwardList = [#Nil | #Cons((Int, ForwardList))];
+
+// Constructor-guarded generic alias & opaque wrappers directly guard recursion without Option
+type OptBox<T> = [#Empty | #Full({ value: T })];
+type Node = OptBox<Node>;
+
+pub mod GuardedOpaque {
+  pub opaque type OList<T> = [#Nil | #Cons((Int, T))];
+  pub type IntList = OList<IntList>;
+  pub fn nil() -> IntList { #Nil }
+  pub fn cons(head: Int, tail: IntList) -> IntList { #Cons((head, tail)) }
+  pub fn sum(xs: IntList) -> Int {
+    match xs {
+      #Nil => 0,
+      #Cons((h, t)) => h + sum(t),
+    }
+  }
+}
+
+// Transparent opaque row wrappers propagate lacks constraints cleanly
+pub mod OpaqueRows {
+  pub opaque type WithId<..R> = { id: Int, ..R };
+  pub fn make<..R>(r: { ..R }) -> WithId<..R> { { ...r, id: 7 } }
+  pub fn getId<..R>(w: WithId<..R>) -> Int { w.id }
+}
+
+// Non-greedy effect join across pure and effectful sibling arguments
+fn runBoth<..E>(f: () -> Int ! { ..E }, g: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f() + g()
+}
+
+async fn runBothAsync<..E>(f: () -> Int ! { ..E }, g: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f() + g()
+}
+
+fn pureTen() -> Int { 10 }
+fn askA() -> Int ! { Ask<{ a: Int }> } { (perform Ask()).a }
+fn askB() -> Int ! { Ask<{ b: Int }> } { (perform Ask()).b }
+fn throwA() -> Int ! { Throw<[#ErrA(Int)]> } { throw #ErrA(5); }
+fn throwB() -> Int ! { Throw<[#ErrB(Int)]> } { throw #ErrB(6); }
+
+fn stub<..E>() -> () -> Int ! { ..E } { () => 0 }
+fn idVal<T>(x: T) -> T { x }
+fn invokeGeneric2<A, B, C, ..E>(f: (A, B) -> C ! { ..E }, x: A, y: B) -> C ! { ..E } {
+  f(x, y)
+}
+fn withRunner<..E>(
+  useRunner: ((() -> Int ! { ..E }) -> Int ! { ..E }) -> Int ! { ..E },
+  extra: () -> Int ! { ..E },
+) -> Int ! { ..E } {
+  useRunner((f) => f()) + extra()
+}
+fn withCb<..E>(useCb: (() -> Int ! { ..E }) -> Int ! { ..E }) -> Int ! { ..E } {
+  useCb(() => 0)
+}
+
+fn ifProvideNoLeak(cond: Bool) -> Int {
+  let g = if cond { stub() } else { askA };
+  provide { a: 42 } { g() }
+}
+
+fn ifTryNoLeak(cond: Bool) -> Int {
+  let g = if cond { stub() } else { throwA };
+  try { g() } catch _ { #ErrA(n) => n }
+}
+
+// `try` catching inferred throw capture vars without leaking handled tags
+fn catchInferredPure(flag: Bool) -> Int {
+  let thrower = (e) => { throw e; };
+  try {
+    if flag {
+      thrower(#Boom(19));
+    }
+    1
+  } catch _ {
+    #Boom(n) => n,
+  }
+}
+
+fn catchInferredPartial(flag: Bool) -> Int ! { Throw<[#Escape(Int)]> } {
+  let thrower = (e) => { throw e; };
+  try {
+    if flag {
+      thrower(#Handled(3));
+    } else {
+      thrower(#Escape(88));
+    }
+    0
+  } catch _ {
+    #Handled(n) => n,
+  }
+}
+
+pub async fn main() -> {
+  emptyEq: Bool,
+  emptyJson: String,
+  subEq: Bool,
+  subJson: String,
+  directAsk: Int,
+  forwardVal: Int,
+  nodeDepth: Int,
+  opaqueSum: Int,
+  opaqueRowId: Int,
+  pureClosureVal: Int,
+  joinPureAsk: Int,
+  joinAskPure: Int,
+  joinAskAB: Int,
+  joinPurePure: Int,
+  joinThrowCaught: Int,
+  joinAsyncPureAsk: Int,
+  ifProvideVal: Int,
+  ifTryVal: Int,
+  nestedRunnerPureAsk: Int,
+  nestedRunnerAB: Int,
+  nestedCbVal: Int,
+  invokeGeneric2Val: Int,
+  inferredCaught: Int,
+  partialEscaped: Int,
+} {
+  let (emptyEq, emptyJson, subEq, subJson, directAsk) = provide { secret: 999, ok: 7 } {
+    let empty: {} = perform Ask();
+    let sub: { ok: Int } = perform Ask();
+    let { ok } = perform Ask();
+    (
+      empty == {},
+      Json::encode<{}>(empty),
+      sub == { ok: 7 },
+      Json::encode<{ ok: Int }>(sub),
+      ok + (perform Ask()).ok,
+    )
+  };
+
+  let forwardVal = readForward(ForwardMod::make(30), #Cons((12, #Nil)));
+
+  let n1: Node = #Full({ value: #Empty });
+  let n2: Node = #Full({ value: n1 });
+  let nodeDepth = match n2 {
+    #Empty => 0,
+    #Full(r) => match r.value {
+      #Empty => 1,
+      #Full(_) => 2,
+    },
+  };
+  let opaqueSum = GuardedOpaque::sum(
+    GuardedOpaque::cons(10, GuardedOpaque::cons(32, GuardedOpaque::nil())),
+  );
+  let opaqueRowId = OpaqueRows::getId(OpaqueRows::make({ label: "ok" }));
+
+  let explicitPure = () -> Int ! {} => 42;
+  let pureClosureVal = explicitPure();
+
+  let joinPureAsk = provide { a: 3 } { runBoth(pureTen, askA) };
+  let joinAskPure = provide { a: 4 } { runBoth(askA, pureTen) };
+  let joinAskAB = provide { a: 20, b: 22 } { runBoth(askA, askB) };
+  let joinPurePure = runBoth(pureTen, pureTen);
+  let joinThrowCaught = try {
+    runBoth(throwA, throwB)
+  } catch _ {
+    #ErrA(v) => v,
+    #ErrB(v) => v,
+  };
+  let joinAsyncPureAsk = provide { a: 5 } { await runBothAsync(pureTen, askA) };
+  let ifProvideVal = ifProvideNoLeak(false);
+  let ifTryVal = ifTryNoLeak(false);
+  let nestedRunnerPureAsk = provide { a: 9 } {
+    withRunner((run) => run(pureTen), askA)
+  };
+  let nestedRunnerAB = provide { a: 11, b: 22 } {
+    withRunner((run) => run(askA) + run(askB), pureTen)
+  };
+  let nestedCbVal = provide { a: 15 } {
+    withCb((cb) => {
+      let g = idVal(if false { cb } else { askA });
+      g()
+    })
+  };
+  let invokeGeneric2Val = provide { a: 7 } {
+    invokeGeneric2(runBoth, pureTen, askA)
+  };
+
+  let inferredCaught = catchInferredPure(true);
+  let partialEscaped = try {
+    catchInferredPartial(false)
+  } catch _ {
+    #Escape(v) => v,
+  };
+
+  {
+    emptyEq,
+    emptyJson,
+    subEq,
+    subJson,
+    directAsk,
+    forwardVal,
+    nodeDepth,
+    opaqueSum,
+    opaqueRowId,
+    pureClosureVal,
+    joinPureAsk,
+    joinAskPure,
+    joinAskAB,
+    joinPurePure,
+    joinThrowCaught,
+    joinAsyncPureAsk,
+    ifProvideVal,
+    ifTryVal,
+    nestedRunnerPureAsk,
+    nestedRunnerAB,
+    nestedCbVal,
+    invokeGeneric2Val,
+    inferredCaught,
+    partialEscaped,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("ask_projection_and_inference", src)?;
+    assert_eq!(res["emptyEq"], true);
+    assert_eq!(res["emptyJson"], "{}");
+    assert_eq!(res["subEq"], true);
+    assert_eq!(res["subJson"], r#"{"ok":7}"#);
+    assert_eq!(res["directAsk"], 14);
+    assert_eq!(res["forwardVal"], 42);
+    assert_eq!(res["nodeDepth"], 2);
+    assert_eq!(res["opaqueSum"], 42);
+    assert_eq!(res["opaqueRowId"], 7);
+    assert_eq!(res["pureClosureVal"], 42);
+    assert_eq!(res["joinPureAsk"], 13);
+    assert_eq!(res["joinAskPure"], 14);
+    assert_eq!(res["joinAskAB"], 42);
+    assert_eq!(res["joinPurePure"], 20);
+    assert_eq!(res["joinThrowCaught"], 5);
+    assert_eq!(res["joinAsyncPureAsk"], 15);
+    assert_eq!(res["ifProvideVal"], 42);
+    assert_eq!(res["ifTryVal"], 5);
+    assert_eq!(res["nestedRunnerPureAsk"], 19);
+    assert_eq!(res["nestedRunnerAB"], 43);
+    assert_eq!(res["nestedCbVal"], 15);
+    assert_eq!(res["invokeGeneric2Val"], 17);
+    assert_eq!(res["inferredCaught"], 19);
+    assert_eq!(res["partialEscaped"], 88);
+    Ok(())
+}

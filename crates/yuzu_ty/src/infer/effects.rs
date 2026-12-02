@@ -11,32 +11,58 @@ use crate::ty::{
 };
 use crate::unify::{RowLacksConflict, UnifyCtx};
 
-use super::{AmbientEffects, Checker};
+use super::{AmbientEffects, AskCapture, Checker};
 
 impl Checker<'_> {
-    pub(super) fn flush_ask_captures(&mut self, close_tails: bool) -> Vec<(RowVarId, Span)> {
+    pub(super) fn flush_ask_captures(&mut self, close_tails: bool) -> Vec<AskCapture> {
         self.resolve_known_ask_captures();
         let captures = std::mem::take(&mut self.body.ambient.ask_capture_vars);
         let mut still_open = Vec::new();
-        for (rv, span) in captures {
+        for cap in captures {
             let flat = self
                 .unify
-                .normalize_record_row(&RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
+                .normalize_record_row(&RecordRow::open(fx_index_map(), RowTail::Infer(cap.rv)));
             for (field, fty) in flat.fields {
-                self.record_ask_field(field, fty, span);
+                self.record_ask_field(field, fty, cap.span);
             }
             match flat.tail {
                 RowTail::Param(tp) => {
-                    self.body
-                        .ambient
-                        .ask_open_tails
-                        .push((RowTail::Param(tp), span));
+                    if cap.from_perform_ask {
+                        let tp_name = self
+                            .interner
+                            .resolve(self.resolved.type_params[tp.0 as usize].name)
+                            .to_owned();
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0401,
+                                format!(
+                                    "cannot reify `perform Ask()` with polymorphic row tail `..{tp_name}`"
+                                ),
+                            )
+                            .with_primary_label(
+                                cap.span,
+                                "cannot materialize open polymorphic `Ask` row as a record value",
+                            )
+                            .with_note(
+                                "project known fields directly (e.g. `let { field } = perform Ask();`)",
+                            ),
+                        );
+                    } else {
+                        self.body
+                            .ambient
+                            .ask_open_tails
+                            .push((RowTail::Param(tp), cap.span));
+                    }
                 }
                 RowTail::Infer(rem_rv) => {
                     if close_tails {
                         self.unify.close_record_row_var(rem_rv);
                     } else {
-                        still_open.push((rem_rv, span));
+                        still_open.push(AskCapture {
+                            rv: rem_rv,
+                            span: cap.span,
+                            from_perform_ask: cap.from_perform_ask,
+                        });
                     }
                 }
                 RowTail::Closed | RowTail::Error => {}
@@ -52,13 +78,13 @@ impl Checker<'_> {
             return;
         }
         let captures = self.body.ambient.ask_capture_vars.clone();
-        for (rv, span) in captures {
+        for cap in captures {
             let flat = self
                 .unify
-                .normalize_record_row(&RecordRow::open(fx_index_map(), RowTail::Infer(rv)));
+                .normalize_record_row(&RecordRow::open(fx_index_map(), RowTail::Infer(cap.rv)));
             for (field, fty) in flat.fields {
                 if let Some(&known_ty) = self.body.ambient.known_ask_fields.get(&field) {
-                    self.unify_in_container(fty, known_ty, span);
+                    self.unify_in_container(fty, known_ty, cap.span);
                 }
             }
         }
@@ -213,7 +239,11 @@ impl Checker<'_> {
                         .push((RowTail::Param(tp), span));
                 }
                 RowTail::Infer(rv) => {
-                    self.body.ambient.ask_capture_vars.push((rv, span));
+                    self.body.ambient.ask_capture_vars.push(AskCapture {
+                        rv,
+                        span,
+                        from_perform_ask: false,
+                    });
                 }
                 RowTail::Closed | RowTail::Error => {}
             }
@@ -692,7 +722,11 @@ impl Checker<'_> {
                         }
                         propagated_ask = true;
                         propagated_open_ask = true;
-                        self.body.ambient.ask_capture_vars.push((rv, pspan));
+                        self.body.ambient.ask_capture_vars.push(AskCapture {
+                            rv,
+                            span: pspan,
+                            from_perform_ask: false,
+                        });
                     }
                     RowTail::Closed | RowTail::Error => {}
                 }
@@ -871,7 +905,11 @@ impl Checker<'_> {
                             .push((RowTail::Param(tp), pspan));
                     }
                     RowTail::Infer(rv) => {
-                        self.body.ambient.ask_capture_vars.push((rv, pspan));
+                        self.body.ambient.ask_capture_vars.push(AskCapture {
+                            rv,
+                            span: pspan,
+                            from_perform_ask: false,
+                        });
                     }
                     RowTail::Closed | RowTail::Error => {}
                 }
@@ -1111,7 +1149,7 @@ impl Checker<'_> {
         let caught_all = if has_catch_all {
             true
         } else {
-            let mut all_caught = !body_has_open_tail;
+            let mut all_caught = !has_opaque_poly_throw && inner_throw_open_tails.is_empty();
             for (tag, (payload, tspan)) in inner_throw_cases {
                 if !handled_tags.contains(&tag) {
                     all_caught = false;
@@ -1122,10 +1160,40 @@ impl Checker<'_> {
                 .ambient
                 .throw_open_tails
                 .extend(inner_throw_open_tails);
-            self.body
-                .ambient
-                .throw_capture_vars
-                .extend(inner_throw_capture_vars);
+            // Subtract `handled_tags` from each normalized throw capture var before propagating
+            // so tags unified by the `catch` arms themselves do not leak as uncaught outer throws.
+            for (rv, rspan) in inner_throw_capture_vars {
+                let flat = self
+                    .unify
+                    .normalize_variant_row(&VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
+                for (tag, payload) in flat.cases {
+                    if !handled_tags.contains(&tag) {
+                        all_caught = false;
+                        self.record_throw_case(tag, payload, rspan);
+                    }
+                }
+                match flat.tail {
+                    RowTail::Param(tp) => {
+                        all_caught = false;
+                        self.body
+                            .ambient
+                            .throw_open_tails
+                            .push((RowTail::Param(tp), rspan));
+                    }
+                    RowTail::Error => {
+                        all_caught = false;
+                        self.body
+                            .ambient
+                            .throw_open_tails
+                            .push((RowTail::Error, rspan));
+                    }
+                    RowTail::Infer(rem_rv) => {
+                        all_caught = false;
+                        self.body.ambient.throw_capture_vars.push((rem_rv, rspan));
+                    }
+                    RowTail::Closed => {}
+                }
+            }
             self.body
                 .ambient
                 .throw_ty_params

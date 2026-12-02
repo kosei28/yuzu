@@ -494,8 +494,10 @@ impl FileResolver<'_> {
                 if let Some(r_ty) = ret_ty {
                     self.resolve_type(*r_ty);
                 }
-                for eff in effects {
-                    self.resolve_effect_item(eff);
+                if let Some(effs) = effects {
+                    for eff in effs {
+                        self.resolve_effect_item(eff);
+                    }
                 }
                 self.with_local_scope(|r| {
                     let mut seen_params = fx_index_map();

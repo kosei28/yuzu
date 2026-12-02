@@ -262,10 +262,7 @@ impl LowerCtx<'_> {
                     })
                     .collect();
                 let ret_ty = c.ret_ty().map(|n| self.lower_type(&n));
-                let effects = c
-                    .effect_clause()
-                    .map(|ec| self.lower_effects(&ec))
-                    .unwrap_or_default();
+                let effects = c.effect_clause().map(|ec| self.lower_effects(&ec));
                 let body = c
                     .body()
                     .map(|n| self.lower_expr(&n))

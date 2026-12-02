@@ -31,7 +31,16 @@ impl FnLowerer<'_, '_, '_> {
                     self.lower_expr_into(value, &EmitTarget::Assign(name), out);
                     return;
                 }
-                let val = self.lower_expr_to_value(value, out);
+                // Direct record destructuring reads only the named keys from `$ctx`.
+                let val = if matches!(pat, TirPat::Record { .. })
+                    && matches!(value.kind, TirExprKind::PerformAsk)
+                {
+                    self.active_ctx
+                        .last()
+                        .map_or_else(|| JsExpr::Object(Vec::new()), |c| JsExpr::Ident(c.clone()))
+                } else {
+                    self.lower_expr_to_value(value, out)
+                };
                 let js_pat = self.lower_pat(pat);
                 out.push(JsStmt::VarDecl {
                     is_export: false,

@@ -82,6 +82,11 @@ impl VarStore {
         self.eff_vars = snap.eff_vars;
     }
 
+    #[must_use]
+    pub(super) fn eff_var_count(&self) -> u32 {
+        u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX)
+    }
+
     // ---- Type variables ----
 
     pub(super) fn fresh_ty_var(&mut self, tys: &mut TyInterner) -> TyId {

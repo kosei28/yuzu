@@ -337,7 +337,7 @@ pub enum Expr {
         is_async: bool,
         params: Vec<ClosureParam>,
         ret_ty: Option<TypeExprId>,
-        effects: Vec<EffectItem>,
+        effects: Option<Vec<EffectItem>>,
         body: ExprId,
     },
     Missing,
