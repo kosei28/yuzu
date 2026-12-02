@@ -11,11 +11,13 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod extern_abi;
 pub mod hygiene;
 pub mod lower;
 pub mod printer;
 
 pub use ast::{JsExpr, JsImport, JsImportKind, JsModule, JsStmt};
+pub use extern_abi::extern_returns_task;
 pub use hygiene::{HygieneScope, is_js_reserved, sanitize_ident};
 pub use lower::{
     EmitContext, EmitOutput, ExternalDefAccess, emit_module, emit_module_with_context,

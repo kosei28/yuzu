@@ -70,10 +70,6 @@ export function $yuzu_Json_dictEntries(map) {
   return Array.from(map.entries());
 }
 
-export function $yuzu_Json_dictFromEntries(entries) {
-  return new Map(entries);
-}
-
 export function $yuzu_Json_arrPush(arr, val) {
   arr.push(val);
   return undefined;

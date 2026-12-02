@@ -8,7 +8,7 @@ use yuzu_diagnostics::Diagnostic;
 use yuzu_hir::{Literal, Visibility};
 use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn};
 
-use crate::ty::{EffectAbi, TyId, TyInterner};
+use crate::ty::{EffectAbi, EffectRow, TyId, TyInterner};
 
 pub use builder::TirBuilder;
 pub use visit::{
@@ -62,24 +62,6 @@ pub struct TirExternBlock {
     pub fns: Vec<TirExternFn>,
 }
 
-/// Controls which `$yuzuThrow` payloads an `extern fn` wrapper may rethrow unwrapped
-/// when `wraps_js_error` is `true` (all other throws are wrapped into `#JsError(e)`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExternThrowPassThrough {
-    /// Open `Throw` row (`..V` / `..E`): any `$yuzuThrow` may match the declared effect.
-    AnyYuzuThrow,
-    /// Closed `Throw` row: only `$yuzuThrow` values whose `.type` is in this list may pass through.
-    DeclaredTags(Vec<Symbol>),
-}
-
-/// Callback parameter metadata for an `extern fn` so JS codegen adapts `WithCtx` and `async` callbacks.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ExternCallbackParam {
-    pub is_async: bool,
-    pub abi: EffectAbi,
-    pub param_count: usize,
-}
-
 #[derive(Clone, Debug)]
 pub struct TirExternFn {
     pub def_id: DefId,
@@ -87,19 +69,11 @@ pub struct TirExternFn {
     pub visibility: Visibility,
     pub is_async: bool,
     pub abi: EffectAbi,
-    pub param_count: usize,
-    /// Per-parameter callback adaptation metadata (same length as `param_count`).
-    pub param_callbacks: Vec<Option<ExternCallbackParam>>,
-    /// `true` iff `#JsError` is declared in this `extern fn`'s `Throw` row.
-    pub wraps_js_error: bool,
-    /// Which `$yuzuThrow` tags are permitted to pass through unwrapped.
-    pub throw_pass_through: ExternThrowPassThrough,
-    /// `true` when a non-`async` `extern fn` returns `Task<T, E>` (requires Promise wrapping).
-    pub returns_task: bool,
-    /// `true` iff `#JsError` is declared in the returned `Task`'s error variant row.
-    pub task_wraps_js_error: bool,
-    /// Pass-through tags for the returned `Task`'s rejection handler.
-    pub task_throw_pass_through: ExternThrowPassThrough,
+    pub params: Vec<TyId>,
+    pub ret_ty: TyId,
+    pub effects: EffectRow,
+    /// Transparent scopes active at the `extern` declaration site for opaque-type unwrapping.
+    pub transparent_scopes: Vec<ScopeOwner>,
 }
 
 #[derive(Clone, Debug)]

@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod abi;
 pub mod comptime_api;
 pub mod const_order;
 pub mod infer;

@@ -152,7 +152,6 @@ pub enum StdBuiltinFn {
     JsonStringifyRaw,
     JsonIsSafeInt,
     JsonDictEntries,
-    JsonDictFromEntries,
     JsonArrPush,
     JsonDictPut,
 }
@@ -287,8 +286,7 @@ impl StdBuiltinFn {
             Self::JsonParseRaw
             | Self::JsonStringifyRaw
             | Self::JsonIsSafeInt
-            | Self::JsonDictEntries
-            | Self::JsonDictFromEntries => StdBuiltinMeta {
+            | Self::JsonDictEntries => StdBuiltinMeta {
                 arity: BuiltinArity::Exact(1),
                 is_comptime_only: false,
                 is_ctfe_pure: false,
@@ -317,7 +315,6 @@ impl StdBuiltinFn {
             | Self::JsonStringifyRaw
             | Self::JsonIsSafeInt
             | Self::JsonDictEntries
-            | Self::JsonDictFromEntries
             | Self::JsonArrPush
             | Self::JsonDictPut => StdRuntimeFile::Json,
             _ => StdRuntimeFile::Core,
@@ -342,7 +339,6 @@ impl StdBuiltinFn {
             Self::JsonStringifyRaw => "$yuzu_Json_stringifyRaw",
             Self::JsonIsSafeInt => "$yuzu_Json_isSafeInt",
             Self::JsonDictEntries => "$yuzu_Json_dictEntries",
-            Self::JsonDictFromEntries => "$yuzu_Json_dictFromEntries",
             Self::JsonArrPush => "$yuzu_Json_arrPush",
             Self::JsonDictPut => "$yuzu_Json_dictPut",
             _ => "$yuzu_comptime_only",
