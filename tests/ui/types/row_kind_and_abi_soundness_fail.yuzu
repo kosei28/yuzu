@@ -21,7 +21,7 @@ fn passVarToRec<..V>(v: [#Tag | ..V]) -> Int {
   takeRec<..V>({ a: 1 }) //~ ERROR E0300
 }
 
-// 2. Awaiting Task with non-variant (or non-transparent opaque) error type must fail E0402.
+// 2. Inspecting external opaque Task errors must fail E0402, and non-variant Task error types fail eagerly (E0300).
 pub mod ErrMod {
   pub opaque type HiddenErr = [#Boom(String)];
 
@@ -35,16 +35,16 @@ pub mod ErrMod {
 }
 
 pub async fn magicOpaque<T>() -> T {
-  try {
-    let _ = await ErrMod::makeTask(); //~ ERROR E0402
+  try { //~ ERROR E0402
+    let _ = await ErrMod::makeTask();
     await magicOpaque()
   } catch e {
     _ => e,
   }
 }
 
-pub async fn dropStringErr(t: Task<Int, String>) -> Int {
-  await t //~ ERROR E0402
+pub async fn dropStringErr(t: Task<Int, String>) -> Int { //~ ERROR E0300
+  await t
 }
 
 // 3. Late-linked chained `poly_tails` must validate conflicting `Ask` field types.

@@ -141,10 +141,19 @@ impl Checker<'_> {
         }
     }
 
-    pub(crate) fn adapt_fn_expr(&mut self, mut expr: TirExpr, target: &FnRuntimeAbi) -> TirExpr {
+    pub(crate) fn adapt_fn_expr(&mut self, expr: TirExpr, target: &FnRuntimeAbi) -> TirExpr {
         let Some(actual) = self.expr_runtime_abi(&expr) else {
             return expr;
         };
+        self.adapt_fn_expr_from_abi(expr, &actual, target)
+    }
+
+    pub(crate) fn adapt_fn_expr_from_abi(
+        &mut self,
+        mut expr: TirExpr,
+        actual: &FnRuntimeAbi,
+        target: &FnRuntimeAbi,
+    ) -> TirExpr {
         let outer_abi = target.abi;
         let inner_abi = actual.abi;
         let param_adapts: Vec<FnParamAdapt> = target

@@ -13,7 +13,89 @@ use crate::ty::{
 
 use super::{Checker, CollectedRowConstraints, RowConstraintAcc};
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum TaskErrKind {
+    Never,
+    Variant,
+    DynamicOrError,
+    Invalid,
+}
+
 impl Checker<'_> {
+    /// Classify whether `ty` is a valid `Task<T, E>` error type (`Never`, a variant, or a
+    /// type parameter/inference variable), unfolding `Alias` and `Opaque` definitions without
+    /// exposing opaque tags to the caller.
+    pub(super) fn classify_task_err_ty(&mut self, ty: TyId) -> TaskErrKind {
+        let mut visited_defs = fx_index_set();
+        self.classify_task_err_ty_inner(ty, &mut visited_defs, 0)
+    }
+
+    fn classify_task_err_ty_inner(
+        &mut self,
+        ty: TyId,
+        visited_defs: &mut FxIndexSet<DefId>,
+        depth: u32,
+    ) -> TaskErrKind {
+        if depth >= 64 {
+            return TaskErrKind::DynamicOrError;
+        }
+        let r = self.unify.resolve(&self.state.tys, ty);
+        match self.state.tys.get(r).clone() {
+            TyKind::Never => TaskErrKind::Never,
+            TyKind::Variant(_) => TaskErrKind::Variant,
+            TyKind::Param(_) | TyKind::Infer(_) | TyKind::Error => TaskErrKind::DynamicOrError,
+            TyKind::Alias { def_id, args } => {
+                if !visited_defs.insert(def_id) {
+                    return TaskErrKind::DynamicOrError;
+                }
+                let res = if let Some(info) = self.state.tys.alias_defs.get(&def_id).cloned() {
+                    let expanded = self
+                        .state
+                        .tys
+                        .substitute(info.target, &info.type_params, &args);
+                    self.classify_task_err_ty_inner(expanded, visited_defs, depth + 1)
+                } else {
+                    TaskErrKind::DynamicOrError
+                };
+                visited_defs.shift_remove(&def_id);
+                res
+            }
+            TyKind::Opaque { def_id, args } => {
+                if !visited_defs.insert(def_id) {
+                    return TaskErrKind::DynamicOrError;
+                }
+                let res = if let Some(info) = self.state.tys.opaque_defs.get(&def_id).cloned() {
+                    let expanded =
+                        self.state
+                            .tys
+                            .substitute(info.underlying, &info.type_params, &args);
+                    self.classify_task_err_ty_inner(expanded, visited_defs, depth + 1)
+                } else {
+                    TaskErrKind::DynamicOrError
+                };
+                visited_defs.shift_remove(&def_id);
+                res
+            }
+            _ => TaskErrKind::Invalid,
+        }
+    }
+
+    pub(super) fn validate_task_err_ty(&mut self, err: TyId, span: Span) -> bool {
+        if self.classify_task_err_ty(err) == TaskErrKind::Invalid {
+            let norm = self.unify.normalize(&mut self.state.tys, err);
+            let found = self.state.tys.display(norm, self.interner);
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0300,
+                    format!("`Task` error type must be `Never` or a variant type, found `{found}`"),
+                )
+                .with_primary_label(span, "non-variant `Task` error type"),
+            );
+            false
+        } else {
+            true
+        }
+    }
     pub(super) fn lower_effects(&mut self, items: &[EffectItem], span: Span) -> EffectRow {
         let mut ask: Option<RecordRow> = None;
         let mut throw: Option<VariantRow> = None;
@@ -861,7 +943,22 @@ impl Checker<'_> {
                         self.check_type_arg_count(args, "Task", 2, span);
                         let ok = self.require_type_arg(args, 0, "Task", 2, span);
                         let err = self.require_type_arg(args, 1, "Task", 2, span);
-                        self.state.tys.alloc(TyKind::Task { ok, err })
+                        let err_span = match args.get(1) {
+                            Some(TypeArg::Type(t)) => self.hir.source_map.type_span(*t),
+                            _ => span,
+                        };
+                        let checked_err = if self.decls.in_type_def_pass {
+                            self.decls.pending_task_err_checks.push((err, err_span));
+                            err
+                        } else if self.validate_task_err_ty(err, err_span) {
+                            err
+                        } else {
+                            self.state.tys.error
+                        };
+                        self.state.tys.alloc(TyKind::Task {
+                            ok,
+                            err: checked_err,
+                        })
                     }
                     Res::Def(DefKind::TypeAlias, def_id) => {
                         if self.decls.unguarded_bad.contains(&def_id) {

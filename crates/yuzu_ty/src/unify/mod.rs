@@ -34,11 +34,14 @@ pub struct UnifyCtx<'a> {
 /// so a coinductive assumption entered before strict ABI checking never bypasses deeper `E0401` checks.
 pub(super) type ActivePairKey = (CanonTy, CanonTy, bool, u8);
 
-/// Per-call scope for joining multiple closed/pure arguments into a shared effect inference var.
+/// Per-expression scope for order-independent effect joining across call arguments, array elements,
+/// `if` branches, `match` arms, and `try` body/arms.
 #[derive(Clone, Debug, Default)]
-struct CallEffectJoinFrame {
-    watermark: u32,
-    owned: FxIndexSet<EffVarId>,
+struct EffectJoinFrame {
+    ty_watermark: u32,
+    owned_ty: FxIndexSet<TyVarId>,
+    eff_watermark: u32,
+    owned_eff: FxIndexSet<EffVarId>,
     deferred_close: Vec<EffVarId>,
 }
 
@@ -54,7 +57,7 @@ pub struct UnifyTable {
     /// Nesting depth of `TyKind::Fn` currently being unified (`0` = top-level fn, `1` = direct
     /// param/return fn adaptable via `EffectAdapt`, `>= 2` = deeply nested fn not adaptable).
     fn_depth: u32,
-    call_effect_join_stack: Vec<CallEffectJoinFrame>,
+    effect_join_stack: Vec<EffectJoinFrame>,
 }
 
 impl TyResolver for UnifyTable {
@@ -335,7 +338,7 @@ impl UnifyTable {
                         .with_primary_label(span, "cyclic type inference"),
                 );
             } else {
-                self.vars.link_ty_var(v, b);
+                self.link_expected_ty_var(tys, v, b);
             }
             return;
         }

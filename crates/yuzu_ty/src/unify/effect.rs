@@ -7,12 +7,12 @@ use yuzu_diagnostics::{Diagnostic, ErrorCode};
 
 use crate::ty::{
     EffVarId, EffectAbi, EffectRow, EffectTail, GenericArg, RecordRow, RowTail, RowVarId, TyId,
-    TyInterner, TyVisitor, VariantRow, walk_effect_row, walk_generic_arg, walk_record_row, walk_ty,
-    walk_variant_row,
+    TyInterner, TyKind, TyVarId, TyVisitor, VariantRow, walk_effect_row, walk_generic_arg,
+    walk_record_row, walk_ty, walk_variant_row,
 };
 use crate::unify::row::{RecordRowSpec, VariantRowSpec};
 use crate::unify::vars::EffVarState;
-use crate::unify::{CallEffectJoinFrame, UnifyCtx, UnifyTable};
+use crate::unify::{EffectJoinFrame, UnifyCtx, UnifyTable};
 
 struct EffVarCollector<'a> {
     table: &'a UnifyTable,
@@ -61,34 +61,43 @@ impl TyVisitor for EffVarCollector<'_> {
 }
 
 impl UnifyTable {
-    /// Begin a call-argument effect join scope covering unbound effect variables reachable from
-    /// `param_tys` that are not already owned by an enclosing call frame.
-    pub fn enter_call_effect_join(&mut self, tys: &TyInterner, param_tys: &[TyId]) {
+    /// Begin an order-independent effect join scope covering unbound top-level type inference
+    /// variables and reachable effect variables in `roots` not already owned by an enclosing frame.
+    pub fn enter_effect_join(&mut self, tys: &TyInterner, roots: &[TyId]) {
+        let mut owned_ty = fx_index_set();
         let mut collector = EffVarCollector {
             table: self,
             seen_tys: fx_index_set(),
             out: fx_index_set(),
         };
-        for &pty in param_tys {
-            let _ = collector.visit_ty(tys, pty);
+        for &rty in roots {
+            let resolved = self.resolve(tys, rty);
+            if let TyKind::Infer(tv) = tys.get(resolved)
+                && self.find_owning_ty_join_frame(*tv).is_none()
+            {
+                owned_ty.insert(*tv);
+            }
+            let _ = collector.visit_ty(tys, rty);
         }
-        let mut owned = fx_index_set();
+        let mut owned_eff = fx_index_set();
         for ev in collector.out {
-            if self.find_owning_call_join_frame(ev).is_none() {
-                owned.insert(ev);
+            if self.find_owning_eff_join_frame(ev).is_none() {
+                owned_eff.insert(ev);
             }
         }
-        self.call_effect_join_stack.push(CallEffectJoinFrame {
-            watermark: self.vars.eff_var_count(),
-            owned,
+        self.effect_join_stack.push(EffectJoinFrame {
+            ty_watermark: self.vars.ty_var_count(),
+            owned_ty,
+            eff_watermark: self.vars.eff_var_count(),
+            owned_eff,
             deferred_close: Vec::new(),
         });
     }
 
-    /// Finalize the active call-argument effect join scope, closing any call-owned effect variable
-    /// that remained unbound after absorbing closed/pure arguments.
-    pub fn exit_call_effect_join(&mut self) {
-        let Some(frame) = self.call_effect_join_stack.pop() else {
+    /// Finalize the active effect join scope, closing any frame-owned effect variable that remained
+    /// unbound after absorbing closed/pure branches, elements, or arguments.
+    pub fn exit_effect_join(&mut self) {
+        let Some(frame) = self.effect_join_stack.pop() else {
             return;
         };
         for ev in frame.deferred_close {
@@ -101,34 +110,110 @@ impl UnifyTable {
         }
     }
 
-    fn find_owning_call_join_frame(&self, ev: EffVarId) -> Option<usize> {
-        self.call_effect_join_stack
+    fn find_owning_eff_join_frame(&self, ev: EffVarId) -> Option<usize> {
+        self.effect_join_stack
             .iter()
-            .rposition(|frame| frame.owned.contains(&ev))
+            .rposition(|frame| frame.owned_eff.contains(&ev))
     }
 
-    fn record_call_join_open(&mut self, frame_idx: usize, ev: EffVarId, next_ev: Option<EffVarId>) {
-        if let Some(frame) = self.call_effect_join_stack.get_mut(frame_idx) {
+    fn find_owning_ty_join_frame(&self, tv: TyVarId) -> Option<usize> {
+        self.effect_join_stack
+            .iter()
+            .rposition(|frame| frame.owned_ty.contains(&tv))
+    }
+
+    fn record_effect_join_open(
+        &mut self,
+        frame_idx: usize,
+        ev: EffVarId,
+        next_ev: Option<EffVarId>,
+    ) {
+        if let Some(frame) = self.effect_join_stack.get_mut(frame_idx) {
             let target = if let Some(next) = next_ev {
-                frame.owned.insert(next);
+                frame.owned_eff.insert(next);
                 next
             } else {
+                frame.owned_eff.insert(ev);
                 ev
             };
             frame.deferred_close.push(target);
         }
     }
 
-    fn transfer_call_join_ownership(&mut self, from_ev: EffVarId, to_ev: EffVarId) {
-        if from_ev == to_ev || self.find_owning_call_join_frame(to_ev).is_some() {
+    fn transfer_eff_join_ownership(&mut self, from_ev: EffVarId, to_ev: EffVarId) {
+        if from_ev == to_ev || self.find_owning_eff_join_frame(to_ev).is_some() {
             return;
         }
-        if let Some(frame_idx) = self.find_owning_call_join_frame(from_ev) {
-            let frame = &mut self.call_effect_join_stack[frame_idx];
-            if to_ev.0 >= frame.watermark {
-                frame.owned.insert(to_ev);
+        if let Some(frame_idx) = self.find_owning_eff_join_frame(from_ev) {
+            let frame = &mut self.effect_join_stack[frame_idx];
+            if to_ev.0 >= frame.eff_watermark {
+                frame.owned_eff.insert(to_ev);
             }
         }
+    }
+
+    /// Link expected-position type variable `v` to `actual`, opening top-level closed function
+    /// effect rows inside an active `EffectJoinFrame` so sibling branches/elements/arguments join
+    /// order-independently without violating container ABI strictness.
+    pub(super) fn link_expected_ty_var(&mut self, tys: &mut TyInterner, v: TyVarId, actual: TyId) {
+        if self.container_depth == 0
+            && self.fn_depth == 0
+            && let Some(frame_idx) = self.find_owning_ty_join_frame(v)
+        {
+            match tys.get(actual).clone() {
+                TyKind::Fn {
+                    is_async,
+                    params,
+                    ret,
+                    effects,
+                } => {
+                    let norm = self.normalize_effect_row(&effects);
+                    match norm.tail {
+                        EffectTail::Closed => {
+                            let next_ev = self.vars.fresh_eff_var(norm.pinned_with_ctx, false);
+                            let open_eff = EffectRow {
+                                ask: norm.ask,
+                                throw: norm.throw,
+                                tail: EffectTail::Infer(next_ev),
+                                pinned_with_ctx: norm.pinned_with_ctx,
+                            };
+                            let open_fn = tys.alloc(TyKind::Fn {
+                                is_async,
+                                params,
+                                ret,
+                                effects: open_eff,
+                            });
+                            self.vars.link_ty_var(v, open_fn);
+                            self.record_effect_join_open(frame_idx, next_ev, None);
+                            return;
+                        }
+                        EffectTail::Infer(other_ev) => {
+                            self.vars.link_ty_var(v, actual);
+                            if self.find_owning_eff_join_frame(other_ev).is_none() {
+                                let frame = &mut self.effect_join_stack[frame_idx];
+                                if other_ev.0 >= frame.eff_watermark {
+                                    frame.owned_eff.insert(other_ev);
+                                }
+                            }
+                            return;
+                        }
+                        EffectTail::Param(_) | EffectTail::Error => {}
+                    }
+                }
+                TyKind::Infer(other_v) => {
+                    self.vars.link_ty_var(v, actual);
+                    if other_v != v && self.find_owning_ty_join_frame(other_v).is_none() {
+                        let frame = &mut self.effect_join_stack[frame_idx];
+                        if other_v.0 >= frame.ty_watermark {
+                            frame.owned_ty.insert(other_v);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.vars.link_ty_var(v, actual);
     }
     /// Pin an existing effect inference variable (and its link chain) to `WithCtx` ABI.
     pub fn pin_eff_var_with_ctx(&mut self, ev: EffVarId) {
@@ -404,11 +489,11 @@ impl UnifyTable {
         {
             if act.tail != EffectTail::Infer(ev) {
                 let owner_frame = (!strict_abi && act.tail == EffectTail::Closed)
-                    .then(|| self.find_owning_call_join_frame(ev))
+                    .then(|| self.find_owning_eff_join_frame(ev))
                     .flatten();
                 if let Some(frame_idx) = owner_frame {
-                    // In adaptable call-argument positions (`actual ⊆ ?ev`), do not close `?ev`
-                    // on a closed/pure argument so sibling arguments sharing `?ev` can join.
+                    // In adaptable join positions (`actual ⊆ ?ev`), do not close `?ev` on a
+                    // closed/pure sibling so remaining siblings sharing `?ev` can join.
                     if act.ask.is_some() || act.throw.is_some() || act.pinned_with_ctx {
                         let next_ev = self.vars.fresh_eff_var(
                             act.pinned_with_ctx || self.is_eff_var_pinned_with_ctx(ev),
@@ -430,10 +515,10 @@ impl UnifyTable {
                             );
                         } else {
                             self.link_eff_var(ev, open_act);
-                            self.record_call_join_open(frame_idx, ev, Some(next_ev));
+                            self.record_effect_join_open(frame_idx, ev, Some(next_ev));
                         }
                     } else {
-                        self.record_call_join_open(frame_idx, ev, None);
+                        self.record_effect_join_open(frame_idx, ev, None);
                     }
                 } else if self.occurs_eff_in_row(tys, ev, &act) {
                     diagnostics.push(
@@ -447,7 +532,7 @@ impl UnifyTable {
                     let act_tail = act.tail;
                     self.link_eff_var(ev, act);
                     if let EffectTail::Infer(other_ev) = act_tail {
-                        self.transfer_call_join_ownership(ev, other_ev);
+                        self.transfer_eff_join_ownership(ev, other_ev);
                     }
                 }
             }
@@ -471,7 +556,7 @@ impl UnifyTable {
                     let exp_tail = exp.tail;
                     self.link_eff_var(ev, exp);
                     if let EffectTail::Infer(other_ev) = exp_tail {
-                        self.transfer_call_join_ownership(ev, other_ev);
+                        self.transfer_eff_join_ownership(ev, other_ev);
                     }
                 }
             }
@@ -537,7 +622,7 @@ impl UnifyTable {
                 }
                 if other != EffectTail::Infer(ev) || extra_ask.is_some() || extra_throw.is_some() {
                     let owner_frame = (!strict_abi && other == EffectTail::Closed)
-                        .then(|| self.find_owning_call_join_frame(ev))
+                        .then(|| self.find_owning_eff_join_frame(ev))
                         .flatten();
                     if owner_frame.is_none()
                         || extra_ask.is_some()
@@ -572,13 +657,13 @@ impl UnifyTable {
                         } else {
                             self.link_eff_var(ev, linked_row);
                             if let Some(frame_idx) = owner_frame {
-                                self.record_call_join_open(frame_idx, ev, next_ev);
+                                self.record_effect_join_open(frame_idx, ev, next_ev);
                             } else if let EffectTail::Infer(other_ev) = next_tail {
-                                self.transfer_call_join_ownership(ev, other_ev);
+                                self.transfer_eff_join_ownership(ev, other_ev);
                             }
                         }
                     } else if let Some(frame_idx) = owner_frame {
-                        self.record_call_join_open(frame_idx, ev, None);
+                        self.record_effect_join_open(frame_idx, ev, None);
                     }
                 }
             }

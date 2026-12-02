@@ -17,11 +17,12 @@ pub(super) struct AmbientEffects {
     ask_open_tails: Vec<(RowTail, Span)>,
     ask_capture_vars: Vec<AskCapture>,
     performed_ask_span: Option<Span>,
-    /// 現在のスコープ内で蓄積されている Throw 送出バリアントタグ・開行・汎用エラー型パラメータ
+    /// 現在のスコープ内で蓄積されている Throw 送出バリアントタグ・開行・汎用/外部不透明エラー型
     throw_cases: FxIndexMap<Symbol, (Option<TyId>, Span)>,
     throw_open_tails: Vec<(RowTail, Span)>,
     throw_capture_vars: Vec<(RowVarId, Span)>,
     throw_ty_params: Vec<(TypeParamId, Span)>,
+    throw_opaque_tys: Vec<(TyId, Span)>,
     /// エフェクト行変数 `..E` / `..?e` 経由で伝播される抽象エフェクト
     poly_tails: Vec<(EffectTail, Span)>,
     /// `await` が許可されるコンテキストか（async fn / async クロージャ / ファイル直下トップレベル文）

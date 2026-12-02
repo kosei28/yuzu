@@ -708,3 +708,260 @@ pub async fn main() -> {
     assert_eq!(res["partialEscaped"], 88);
     Ok(())
 }
+
+#[test]
+fn e2e_order_independent_effect_join_std_type_args_and_opaque_task()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:async" use Async;
+
+fn pureInc(n: Int) -> Int {
+  n + 1
+}
+
+fn askInc(n: Int) -> Int ! { Ask<{ x: Int }> } {
+  n + (perform Ask()).x
+}
+
+fn askA(n: Int) -> Int ! { Ask<{ a: Int }> } {
+  n + (perform Ask()).a
+}
+
+fn askB(n: Int) -> Int ! { Ask<{ b: Int }> } {
+  n + (perform Ask()).b
+}
+
+fn first<T>(a: T, _b: T) -> T { a }
+fn second<T>(_a: T, b: T) -> T { b }
+fn makePure() -> (Int) -> Int { pureInc }
+fn specFirst<comptime _Tag: type, T>(a: T, _b: T) -> T { a }
+fn specHof<comptime T: type, ..E>(_x: T, f: (Int) -> Int ! { ..E }) -> Int ! { ..E } {
+  f(5)
+}
+
+pub mod OpaqueErrMod {
+  pub opaque type Err = [#Fail(String)];
+
+  pub async fn fail() -> Int ! { Throw<[#Fail(String)]> } {
+    throw #Fail("opaque-boom");
+  }
+
+  pub fn makeTask() -> Task<Int, Err> {
+    fail()
+  }
+}
+
+async fn okTask(n: Int) -> Int {
+  n * 2
+}
+
+pub async fn main() -> {
+  arrPureFirst: Int,
+  arrAskFirst: Int,
+  arrAB: Int,
+  arrBA: Int,
+  ifPureFirstTrue: Int,
+  ifPureFirstFalse: Int,
+  ifAskFirstTrue: Int,
+  ifAskFirstFalse: Int,
+  ifAB: Int,
+  matchPureFirst: Int,
+  matchAskFirst: Int,
+  tryPureFirst: Int,
+  tryAskFirst: Int,
+  genericFirstPureAsk: Int,
+  genericSecondPureAsk: Int,
+  genericFirstAskPure: Int,
+  genericSecondAskPure: Int,
+  genericFirstAB: Int,
+  arrWithCallAndField: Int,
+  nestedIfJoin: Int,
+  arrWithNestedIf: Int,
+  genericNestedIf: Int,
+  matchNestedIf: Int,
+  specNestedIf: Int,
+  specHofClosureVal: Int,
+  stdTypeArgsSum: Int,
+  caughtOpaqueTask: Int,
+} {
+  provide { x: 10, a: 3, b: 4 } {
+    let fns1 = [pureInc, askInc];
+    let fns2 = [askInc, pureInc];
+    let fnsAB = [askA, askB];
+    let fnsBA = [askB, askA];
+
+    let callAll = (xs: Array<(Int) -> Int ! { Ask<{ x: Int }> }>, v: Int) => {
+      let mut sum = 0;
+      for f in xs {
+        sum = sum + f(v);
+      }
+      sum
+    };
+    let callAllAB = (xs: Array<(Int) -> Int ! { Ask<{ a: Int, b: Int }> }>, v: Int) => {
+      let mut sum = 0;
+      for f in xs {
+        sum = sum + f(v);
+      }
+      sum
+    };
+
+    let arrPureFirst = callAll(fns1, 5);
+    let arrAskFirst = callAll(fns2, 5);
+    let arrAB = callAllAB(fnsAB, 5);
+    let arrBA = callAllAB(fnsBA, 5);
+
+    let pickIf1 = (c: Bool) => if c { pureInc } else { askInc };
+    let pickIf2 = (c: Bool) => if c { askInc } else { pureInc };
+    let pickIfAB = (c: Bool) => if c { askA } else { askB };
+
+    let ifPureFirstTrue = pickIf1(true)(5);
+    let ifPureFirstFalse = pickIf1(false)(5);
+    let ifAskFirstTrue = pickIf2(true)(5);
+    let ifAskFirstFalse = pickIf2(false)(5);
+    let ifAB = pickIfAB(true)(5) + pickIfAB(false)(5);
+
+    let pickMatch1 = (v: [#A | #B]) => match v {
+      #A => pureInc,
+      #B => askInc,
+    };
+    let pickMatch2 = (v: [#A | #B]) => match v {
+      #A => askInc,
+      #B => pureInc,
+    };
+    let matchPureFirst = pickMatch1(#A)(5) + pickMatch1(#B)(5);
+    let matchAskFirst = pickMatch2(#A)(5) + pickMatch2(#B)(5);
+
+    let pickTry1 = (boom: Bool) => try {
+      if boom { throw #Boom; }
+      pureInc
+    } catch _ {
+      #Boom => askInc,
+    };
+    let pickTry2 = (boom: Bool) => try {
+      if boom { throw #Boom; }
+      askInc
+    } catch _ {
+      #Boom => pureInc,
+    };
+    let tryPureFirst = pickTry1(false)(5) + pickTry1(true)(5);
+    let tryAskFirst = pickTry2(false)(5) + pickTry2(true)(5);
+
+    let genericFirstPureAsk = first(pureInc, askInc)(5);
+    let genericSecondPureAsk = second(pureInc, askInc)(5);
+    let genericFirstAskPure = first(askInc, pureInc)(5);
+    let genericSecondAskPure = second(askInc, pureInc)(5);
+    let genericFirstAB = first(askA, askB)(5) + second(askA, askB)(5);
+
+    // Compound/indirect siblings (`Call`, `FieldAccess`, nested `If`, `fn<comptime T: type>`) must
+    // preserve their snapshotted pre-join runtime ABI and emit `EffectAdapt` on `Pure -> WithCtx`.
+    let recHolder = { f: pureInc };
+    let arrWithCallAndField = callAll([pureInc, makePure(), recHolder.f, askInc], 5);
+    let pickNestedIf = (c1: Bool, c2: Bool) => if c1 {
+      if c2 { pureInc } else { makePure() }
+    } else {
+      askInc
+    };
+    let nestedIfJoin = pickNestedIf(true, true)(5) + pickNestedIf(true, false)(5) + pickNestedIf(false, true)(5);
+    let arrWithNestedIf = callAll([if true { pureInc } else { pureInc }, askInc], 5);
+    let genericNestedIf = first(if true { pureInc } else { pureInc }, askInc)(5);
+    let pickMatchNested = (v: [#A | #B]) => match v {
+      #A => if true { pureInc } else { pureInc },
+      #B => askInc,
+    };
+    let matchNestedIf = pickMatchNested(#A)(5) + pickMatchNested(#B)(5);
+    let specNestedIf = specFirst<Int>(if true { pureInc } else { pureInc }, askInc)(5);
+    let runSpecHof = (cb) => specHof(1, cb);
+    let specHofClosureVal = runSpecHof(askInc) + runSpecHof(pureInc);
+
+    // Explicit type arguments on polymorphic standard library builtins.
+    let arrLen = Array::len<Int>([10, 20, 30]);
+    let arrElem = match Array::get<Int>([10, 20], 1) {
+      #Some(v) => v,
+      #None => 0,
+    };
+    let d0 = Dict::empty<String, Int>();
+    let d1 = Dict::set<String, Int>(d0, "k", 7);
+    let dVal = match Dict::get<String, Int>(d1, "k") {
+      #Some(v) => v,
+      #None => 0,
+    };
+    let allRes = await Async::all<Int, Never>([okTask(3), okTask(4)]);
+    let all0 = match Array::get<Int>(allRes, 0) {
+      #Some(v) => v,
+      #None => 0,
+    };
+    let all1 = match Array::get<Int>(allRes, 1) {
+      #Some(v) => v,
+      #None => 0,
+    };
+    let stdTypeArgsSum = arrLen + arrElem + dVal + all0 + all1;
+
+    // External opaque variant Task error handled with catch-all.
+    let caughtOpaqueTask = try {
+      await OpaqueErrMod::makeTask()
+    } catch _ {
+      _ => 99,
+    };
+
+    {
+      arrPureFirst,
+      arrAskFirst,
+      arrAB,
+      arrBA,
+      ifPureFirstTrue,
+      ifPureFirstFalse,
+      ifAskFirstTrue,
+      ifAskFirstFalse,
+      ifAB,
+      matchPureFirst,
+      matchAskFirst,
+      tryPureFirst,
+      tryAskFirst,
+      genericFirstPureAsk,
+      genericSecondPureAsk,
+      genericFirstAskPure,
+      genericSecondAskPure,
+      genericFirstAB,
+      arrWithCallAndField,
+      nestedIfJoin,
+      arrWithNestedIf,
+      genericNestedIf,
+      matchNestedIf,
+      specNestedIf,
+      specHofClosureVal,
+      stdTypeArgsSum,
+      caughtOpaqueTask,
+    }
+  }
+}
+"#;
+    let res = run_yuzu_e2e("coherence_effect_join_std_args_opaque_task", src)?;
+    assert_eq!(res["arrPureFirst"], 21);
+    assert_eq!(res["arrAskFirst"], 21);
+    assert_eq!(res["arrAB"], 17);
+    assert_eq!(res["arrBA"], 17);
+    assert_eq!(res["ifPureFirstTrue"], 6);
+    assert_eq!(res["ifPureFirstFalse"], 15);
+    assert_eq!(res["ifAskFirstTrue"], 15);
+    assert_eq!(res["ifAskFirstFalse"], 6);
+    assert_eq!(res["ifAB"], 17);
+    assert_eq!(res["matchPureFirst"], 21);
+    assert_eq!(res["matchAskFirst"], 21);
+    assert_eq!(res["tryPureFirst"], 21);
+    assert_eq!(res["tryAskFirst"], 21);
+    assert_eq!(res["genericFirstPureAsk"], 6);
+    assert_eq!(res["genericSecondPureAsk"], 15);
+    assert_eq!(res["genericFirstAskPure"], 15);
+    assert_eq!(res["genericSecondAskPure"], 6);
+    assert_eq!(res["genericFirstAB"], 17);
+    assert_eq!(res["arrWithCallAndField"], 33);
+    assert_eq!(res["nestedIfJoin"], 27);
+    assert_eq!(res["arrWithNestedIf"], 21);
+    assert_eq!(res["genericNestedIf"], 6);
+    assert_eq!(res["matchNestedIf"], 21);
+    assert_eq!(res["specNestedIf"], 6);
+    assert_eq!(res["specHofClosureVal"], 21);
+    assert_eq!(res["stdTypeArgsSum"], 44);
+    assert_eq!(res["caughtOpaqueTask"], 99);
+    Ok(())
+}

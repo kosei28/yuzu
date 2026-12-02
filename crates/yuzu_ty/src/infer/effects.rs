@@ -11,6 +11,7 @@ use crate::ty::{
 };
 use crate::unify::{RowLacksConflict, UnifyCtx};
 
+use super::lower_ty::TaskErrKind;
 use super::{AmbientEffects, AskCapture, Checker};
 
 impl Checker<'_> {
@@ -197,6 +198,29 @@ impl Checker<'_> {
             TyKind::Param(tp) => {
                 self.body.ambient.throw_ty_params.push((tp, span));
             }
+            TyKind::Opaque { .. } => match self.classify_task_err_ty(head) {
+                TaskErrKind::Never => {}
+                TaskErrKind::Variant | TaskErrKind::DynamicOrError => {
+                    self.body.ambient.throw_opaque_tys.push((head, span));
+                }
+                TaskErrKind::Invalid => {
+                    let ty_str = self.state.tys.display(head, self.interner);
+                    self.state.diagnostics.push(
+                        Diagnostic::error(
+                            ErrorCode::E0402,
+                            format!("cannot await `Task` with non-variant error type `{ty_str}`"),
+                        )
+                        .with_primary_label(span, "non-variant `Task` error type")
+                        .with_note(
+                            "`Task<T, E>` error type `E` must be `Never` or a variant type `[#Tag | ...]`",
+                        ),
+                    );
+                    self.body
+                        .ambient
+                        .throw_open_tails
+                        .push((RowTail::Error, span));
+                }
+            },
             _ => {
                 let ty_str = self.state.tys.display(head, self.interner);
                 self.state.diagnostics.push(
@@ -516,6 +540,19 @@ impl Checker<'_> {
                     .with_note("use a variant row parameter `Task<T, [..E]>` with `Throw<[..E]>`, or catch all errors with `try ... catch`"),
                 );
             }
+            for &(oty, tspan) in &ambient.throw_opaque_tys {
+                let ty_str = self.state.tys.display(oty, self.interner);
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0402,
+                        format!(
+                            "cannot propagate opaque `Task` error type `{ty_str}` outside its defining module in `{fn_name}`"
+                        ),
+                    )
+                    .with_primary_label(tspan, "opaque `Task` error awaited here")
+                    .with_note("handle opaque `Task` errors with catch-all `try ... catch _ { _ => ... }`"),
+                );
+            }
         }
         if emit_unused_warnings
             && decl.tail == EffectTail::Closed
@@ -595,7 +632,7 @@ impl Checker<'_> {
             inner_ambient.known_ask_fields.insert(k, v);
         }
         let (body_expr, inner) = self.with_ambient(inner_ambient, |this| {
-            let expr = this.with_effect_barrier(span, Some(body), |this| match expected {
+            let expr = this.with_effect_barrier(span, |this| match expected {
                 Some(exp) => this.check_expr(body, exp),
                 None => this.synth_expr(body),
             });
@@ -673,6 +710,10 @@ impl Checker<'_> {
             .ambient
             .throw_ty_params
             .extend(inner.throw_ty_params);
+        self.body
+            .ambient
+            .throw_opaque_tys
+            .extend(inner.throw_opaque_tys);
         for (pt, pspan) in inner.poly_tails {
             let resolved =
                 self.normalize_and_validate_effect_row(&EffectRow::new(None, None, pt), pspan);
@@ -853,18 +894,19 @@ impl Checker<'_> {
         let catch_sym = *catch_binder;
         let arms_clone = arms.clone();
 
+        let join_ty = expected.unwrap_or_else(|| self.unify.fresh_var(&mut self.state.tys));
+        self.unify.enter_effect_join(&self.state.tys, &[join_ty]);
+
         let outer_is_async = self.body.ambient.is_async_ctx;
         let outer_has_ctx = self.body.ambient.has_runtime_ctx;
         let mut try_ambient = AmbientEffects::new(outer_is_async, outer_has_ctx);
         try_ambient.known_ask_fields = self.body.ambient.known_ask_fields.clone();
-        let ((tir_body, open_asks), inner) = self.with_ambient(try_ambient, |this| {
-            let expr = this.with_effect_barrier(span, Some(body_id), |this| match expected {
-                Some(exp) => this.check_expr(body_id, exp),
-                None => this.synth_expr(body_id),
-            });
+        let ((mut tir_body, body_abi, open_asks), inner) = self.with_ambient(try_ambient, |this| {
+            let expr = this.with_effect_barrier(span, |this| this.check_expr(body_id, join_ty));
+            let abi = this.expr_runtime_abi(&expr);
             let open_asks = this.flush_ask_captures(false);
             this.flush_throw_captures(false);
-            (expr, open_asks)
+            (expr, abi, open_asks)
         });
 
         // Propagate all `Ask` requirements (and still-open captures) from `try` body to outer scope
@@ -953,8 +995,9 @@ impl Checker<'_> {
             }
         }
 
-        let has_opaque_poly_throw =
-            !remaining_poly_tails.is_empty() || !inner.throw_ty_params.is_empty();
+        let has_opaque_poly_throw = !remaining_poly_tails.is_empty()
+            || !inner.throw_ty_params.is_empty()
+            || !inner.throw_opaque_tys.is_empty();
         let body_has_open_tail = !inner_throw_open_tails.is_empty()
             || !inner_throw_capture_vars.is_empty()
             || has_opaque_poly_throw;
@@ -1085,18 +1128,15 @@ impl Checker<'_> {
                 catch_sym.map(|b| (lid, b.sym))
             });
 
-        let mut inferred_res: Option<TyId> = expected.or_else(|| {
+        let mut any_non_never = {
             let bhead = self.expand_head(tir_body.ty);
-            if matches!(self.state.tys.get(bhead), TyKind::Never) {
-                None
-            } else {
-                Some(tir_body.ty)
-            }
-        });
+            !matches!(self.state.tys.get(bhead), TyKind::Never)
+        };
 
         let mut handled_tags: FxIndexSet<Symbol> = fx_index_set();
         let mut has_catch_all = false;
         let mut tir_arms = Vec::with_capacity(arms_clone.len());
+        let mut arm_abis = Vec::with_capacity(arms_clone.len());
         let allow_unknown_tag_pat = !inner_throw_capture_vars.is_empty() && !invalid_inspect;
 
         for arm in &arms_clone {
@@ -1126,16 +1166,12 @@ impl Checker<'_> {
             }
 
             let tir_guard = arm.guard.map(|g| self.check_expr(g, self.state.tys.bool));
-            let tir_arm_body = if let Some(target_ty) = inferred_res {
-                self.check_expr(arm.body, target_ty)
-            } else {
-                let ab = self.synth_expr(arm.body);
-                let ab_head = self.expand_head(ab.ty);
-                if !matches!(self.state.tys.get(ab_head), TyKind::Never) {
-                    inferred_res = Some(ab.ty);
-                }
-                ab
-            };
+            let tir_arm_body = self.check_expr(arm.body, join_ty);
+            let arm_abi = self.expr_runtime_abi(&tir_arm_body);
+            let ab_head = self.expand_head(tir_arm_body.ty);
+            if !matches!(self.state.tys.get(ab_head), TyKind::Never) {
+                any_non_never = true;
+            }
 
             tir_arms.push(TirMatchArm {
                 pat: tir_pat,
@@ -1143,16 +1179,40 @@ impl Checker<'_> {
                 body: tir_arm_body,
                 span: arm_span,
             });
+            arm_abis.push(arm_abi);
+        }
+        self.unify.exit_effect_join();
+        if any_non_never && let Some(target_rabi) = self.fn_abi_from_ty(join_ty) {
+            let bhead = self.expand_head(tir_body.ty);
+            if !matches!(self.state.tys.get(bhead), TyKind::Never)
+                && let Some(actual) = body_abi
+            {
+                tir_body = self.adapt_fn_expr_from_abi(tir_body, &actual, &target_rabi);
+                tir_body.ty = join_ty;
+            }
+            for (arm, actual_opt) in tir_arms.iter_mut().zip(arm_abis) {
+                let ahead = self.expand_head(arm.body.ty);
+                if !matches!(self.state.tys.get(ahead), TyKind::Never)
+                    && let Some(actual) = actual_opt
+                {
+                    let prev = std::mem::replace(
+                        &mut arm.body,
+                        TirExpr {
+                            ty: self.state.tys.error,
+                            span: arm.span,
+                            kind: TirExprKind::Error,
+                        },
+                    );
+                    arm.body = self.adapt_fn_expr_from_abi(prev, &actual, &target_rabi);
+                    arm.body.ty = join_ty;
+                }
+            }
         }
 
         // Propagate uncaught errors to outer scope
-        let caught_all = if has_catch_all {
-            true
-        } else {
-            let mut all_caught = !has_opaque_poly_throw && inner_throw_open_tails.is_empty();
+        if !has_catch_all {
             for (tag, (payload, tspan)) in inner_throw_cases {
                 if !handled_tags.contains(&tag) {
-                    all_caught = false;
                     self.record_throw_case(tag, payload, tspan);
                 }
             }
@@ -1168,27 +1228,23 @@ impl Checker<'_> {
                     .normalize_variant_row(&VariantRow::open(fx_index_map(), RowTail::Infer(rv)));
                 for (tag, payload) in flat.cases {
                     if !handled_tags.contains(&tag) {
-                        all_caught = false;
                         self.record_throw_case(tag, payload, rspan);
                     }
                 }
                 match flat.tail {
                     RowTail::Param(tp) => {
-                        all_caught = false;
                         self.body
                             .ambient
                             .throw_open_tails
                             .push((RowTail::Param(tp), rspan));
                     }
                     RowTail::Error => {
-                        all_caught = false;
                         self.body
                             .ambient
                             .throw_open_tails
                             .push((RowTail::Error, rspan));
                     }
                     RowTail::Infer(rem_rv) => {
-                        all_caught = false;
                         self.body.ambient.throw_capture_vars.push((rem_rv, rspan));
                     }
                     RowTail::Closed => {}
@@ -1198,10 +1254,17 @@ impl Checker<'_> {
                 .ambient
                 .throw_ty_params
                 .extend(inner.throw_ty_params);
-            all_caught
-        };
+            self.body
+                .ambient
+                .throw_opaque_tys
+                .extend(inner.throw_opaque_tys);
+        }
 
-        let final_res = inferred_res.unwrap_or(tir_body.ty);
+        let final_res = if any_non_never || expected.is_some() {
+            join_ty
+        } else {
+            tir_body.ty
+        };
         let final_scrut = self.unify.normalize(&mut self.state.tys, thrown_ty);
         TirExpr {
             ty: self.unify.normalize(&mut self.state.tys, final_res),
@@ -1211,7 +1274,6 @@ impl Checker<'_> {
                 catch_binder: tir_catch_binder,
                 scrutinee_ty: final_scrut,
                 arms: tir_arms,
-                caught_all,
             },
         }
     }
@@ -1384,6 +1446,18 @@ impl Checker<'_> {
                     "specialized function cannot infer an unconstrained `Task` error type parameter; declare explicit effects",
                 )
                 .with_primary_label(tspan, "unconstrained error type parameter"),
+            );
+        }
+        for &(oty, tspan) in &ambient.throw_opaque_tys {
+            let ty_str = self.state.tys.display(oty, self.interner);
+            self.state.diagnostics.push(
+                Diagnostic::error(
+                    ErrorCode::E0402,
+                    format!(
+                        "specialized function cannot propagate opaque `Task` error type `{ty_str}` outside its defining module"
+                    ),
+                )
+                .with_primary_label(tspan, "opaque `Task` error awaited here"),
             );
         }
         let mut eff_tail = EffectTail::Closed;

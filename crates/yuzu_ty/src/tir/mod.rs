@@ -220,7 +220,6 @@ pub enum TirExprKind {
         catch_binder: Option<(LocalId, Symbol)>,
         scrutinee_ty: TyId,
         arms: Vec<TirMatchArm>,
-        caught_all: bool,
     },
     PerformAsk,
     Provide {

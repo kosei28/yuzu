@@ -13,18 +13,6 @@ use crate::ty::{EffectRow, RecordRow, RowTail, TyId, TyKind, VariantRow};
 use super::{BodyCtx, Checker};
 
 impl Checker<'_> {
-    pub(super) fn is_shorthand_record_candidate(&self, expr_id: ExprId) -> bool {
-        self.body.structural_body_expr != Some(expr_id)
-            && matches!(
-                &self.hir.exprs[expr_id],
-                Expr::Block {
-                    stmts,
-                    tail: Some(t),
-                } if stmts.is_empty()
-                    && matches!(&self.hir.exprs[*t], Expr::Path(segs) if segs.len() == 1)
-            )
-    }
-
     pub(super) fn eval_comptime_tir(
         &mut self,
         expr: &TirExpr,
@@ -655,8 +643,7 @@ impl Checker<'_> {
 
     /// Statically typecheck and evaluate a `comptime if` condition to a compile-time `bool`,
     /// preserving short-circuit semantics for `&&` / `||` (e.g. `Type::isArray(T) && ...`)
-    /// while strictly enforcing opaque boundaries, type soundness, purity, and 1-field shorthand
-    /// `{ x }` record disambiguation before CTFE evaluation.
+    /// while strictly enforcing opaque boundaries, type soundness, and purity before CTFE evaluation.
     pub(super) fn eval_typed_comptime_bool(
         &mut self,
         expr_id: ExprId,
@@ -743,15 +730,15 @@ impl Checker<'_> {
 
         // Branch pruning: ONLY check and emit the taken branch!
         if take_then {
-            self.with_structural_body(Some(then_branch), |this| match expected {
-                Some(exp) => this.check_expr(then_branch, exp),
-                None => this.synth_expr(then_branch),
-            })
+            match expected {
+                Some(exp) => self.check_expr(then_branch, exp),
+                None => self.synth_expr(then_branch),
+            }
         } else if let Some(else_id) = else_branch {
-            self.with_structural_body(Some(else_id), |this| match expected {
-                Some(exp) => this.check_expr(else_id, exp),
-                None => this.synth_expr(else_id),
-            })
+            match expected {
+                Some(exp) => self.check_expr(else_id, exp),
+                None => self.synth_expr(else_id),
+            }
         } else {
             if let Some(exp) = expected {
                 self.unify(exp, self.state.tys.unit, span);
@@ -934,9 +921,7 @@ impl Checker<'_> {
                     );
                 }
             }
-            let prev_sb = self.body.structural_body_expr.replace(body);
             let mut iter_body = self.check_expr(body, self.state.tys.unit);
-            self.body.structural_body_expr = prev_sb;
             self.remap_unrolled_tir_locals(&mut iter_body, None);
             unrolled.push(TirStmt::Expr(iter_body));
 

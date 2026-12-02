@@ -23,13 +23,7 @@ impl Checker<'_> {
 
         match &self.hir.exprs[expr_id] {
             Expr::Block { stmts, tail } => {
-                return self.check_block_expr(
-                    expr_id,
-                    stmts,
-                    *tail,
-                    Some((expected_norm, expected_head)),
-                    span,
-                );
+                return self.check_block_expr(stmts, *tail, Some(expected_norm), span);
             }
             Expr::If {
                 is_comptime,
@@ -212,9 +206,34 @@ impl Checker<'_> {
                 return adapted;
             }
             (Expr::Array(elems), TyKind::Array(exp_elem)) => {
+                self.unify.enter_effect_join(&self.state.tys, &[exp_elem]);
                 let mut tir_elems = Vec::with_capacity(elems.len());
+                let mut elem_abis = Vec::with_capacity(elems.len());
                 for &e in elems {
-                    tir_elems.push(self.check_expr(e, exp_elem));
+                    let elem = self.check_expr(e, exp_elem);
+                    let abi = self.expr_runtime_abi(&elem);
+                    tir_elems.push(elem);
+                    elem_abis.push(abi);
+                }
+                self.unify.exit_effect_join();
+                if let Some(target_rabi) = self.fn_abi_from_ty(exp_elem) {
+                    for (elem, actual_opt) in tir_elems.iter_mut().zip(elem_abis) {
+                        let ehead = self.expand_head(elem.ty);
+                        if !matches!(self.state.tys.get(ehead), TyKind::Never)
+                            && let Some(actual) = actual_opt
+                        {
+                            let prev = std::mem::replace(
+                                elem,
+                                TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                },
+                            );
+                            *elem = self.adapt_fn_expr_from_abi(prev, &actual, &target_rabi);
+                            elem.ty = exp_elem;
+                        }
+                    }
                 }
                 return TirExpr {
                     ty: expected_norm,
@@ -322,10 +341,13 @@ impl Checker<'_> {
     ) -> TirExpr {
         let scrutinee = self.synth_expr(scrutinee_id);
         let scrutinee_ty = self.unify.normalize(&mut self.state.tys, scrutinee.ty);
-        let mut inferred_res: Option<TyId> = expected;
+        let join_ty = expected.unwrap_or_else(|| self.unify.fresh_var(&mut self.state.tys));
+        self.unify.enter_effect_join(&self.state.tys, &[join_ty]);
+        let mut any_non_never = false;
 
         let mut handled_tags: FxIndexSet<Symbol> = fx_index_set();
         let mut tir_arms = Vec::with_capacity(arms.len());
+        let mut arm_abis = Vec::with_capacity(arms.len());
 
         for arm in arms {
             let arm_span = Span::new(self.hir.file, arm.range);
@@ -342,16 +364,12 @@ impl Checker<'_> {
             }
 
             let tir_guard = arm.guard.map(|g| self.check_expr(g, self.state.tys.bool));
-            let tir_body = if let Some(target_ty) = inferred_res {
-                self.check_expr(arm.body, target_ty)
-            } else {
-                let body = self.synth_expr(arm.body);
-                let body_head = self.expand_head(body.ty);
-                if !matches!(self.state.tys.get(body_head), TyKind::Never) {
-                    inferred_res = Some(body.ty);
-                }
-                body
-            };
+            let tir_body = self.check_expr(arm.body, join_ty);
+            let arm_abi = self.expr_runtime_abi(&tir_body);
+            let body_head = self.expand_head(tir_body.ty);
+            if !matches!(self.state.tys.get(body_head), TyKind::Never) {
+                any_non_never = true;
+            }
 
             tir_arms.push(TirMatchArm {
                 pat: tir_pat,
@@ -359,14 +377,37 @@ impl Checker<'_> {
                 body: tir_body,
                 span: arm_span,
             });
+            arm_abis.push(arm_abi);
+        }
+        self.unify.exit_effect_join();
+        if any_non_never && let Some(target_rabi) = self.fn_abi_from_ty(join_ty) {
+            for (arm, actual_opt) in tir_arms.iter_mut().zip(arm_abis) {
+                let bhead = self.expand_head(arm.body.ty);
+                if !matches!(self.state.tys.get(bhead), TyKind::Never)
+                    && let Some(actual) = actual_opt
+                {
+                    let prev = std::mem::replace(
+                        &mut arm.body,
+                        TirExpr {
+                            ty: self.state.tys.error,
+                            span: arm.span,
+                            kind: TirExprKind::Error,
+                        },
+                    );
+                    arm.body = self.adapt_fn_expr_from_abi(prev, &actual, &target_rabi);
+                    arm.body.ty = join_ty;
+                }
+            }
         }
 
         let final_scrut_ty = self.unify.normalize(&mut self.state.tys, scrutinee_ty);
-        let raw_res_ty = inferred_res.unwrap_or(if arms.is_empty() {
+        let raw_res_ty = if any_non_never || expected.is_some() {
+            join_ty
+        } else if arms.is_empty() {
             self.state.tys.unit
         } else {
             self.state.tys.never
-        });
+        };
         let final_res_ty = self.unify.normalize(&mut self.state.tys, raw_res_ty);
         TirExpr {
             ty: final_res_ty,
@@ -598,11 +639,36 @@ impl Checker<'_> {
             }
             Expr::Array(elems) => {
                 let elem_ty = self.unify.fresh_var(&mut self.state.tys);
+                self.unify.enter_effect_join(&self.state.tys, &[elem_ty]);
                 let mut tir_elems = Vec::with_capacity(elems.len());
+                let mut elem_abis = Vec::with_capacity(elems.len());
                 for &e in elems {
-                    tir_elems.push(self.check_expr(e, elem_ty));
+                    let elem = self.check_expr(e, elem_ty);
+                    let abi = self.expr_runtime_abi(&elem);
+                    tir_elems.push(elem);
+                    elem_abis.push(abi);
                 }
+                self.unify.exit_effect_join();
                 let resolved_elem = self.unify.normalize(&mut self.state.tys, elem_ty);
+                if let Some(target_rabi) = self.fn_abi_from_ty(resolved_elem) {
+                    for (elem, actual_opt) in tir_elems.iter_mut().zip(elem_abis) {
+                        let ehead = self.expand_head(elem.ty);
+                        if !matches!(self.state.tys.get(ehead), TyKind::Never)
+                            && let Some(actual) = actual_opt
+                        {
+                            let prev = std::mem::replace(
+                                elem,
+                                TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                },
+                            );
+                            *elem = self.adapt_fn_expr_from_abi(prev, &actual, &target_rabi);
+                            elem.ty = resolved_elem;
+                        }
+                    }
+                }
                 let ty = self.state.tys.alloc(TyKind::Array(resolved_elem));
                 TirExpr {
                     ty,
@@ -981,6 +1047,14 @@ impl Checker<'_> {
                             return self.check_json_encode_call(type_args, args, span);
                         }
                         Some(Res::StdFn(b)) if b.is_comptime_only() => {
+                            if !type_args.is_empty() {
+                                self.check_type_arg_count(
+                                    type_args,
+                                    Self::std_builtin_display_name(b),
+                                    0,
+                                    span,
+                                );
+                            }
                             return self.synth_comptime_builtin_call(expr_id, b, args, span);
                         }
                         Some(Res::Def(DefKind::Fn, def_id))
@@ -1013,25 +1087,64 @@ impl Checker<'_> {
                     }
                 }
 
-                // Directly instantiate generic `fn` / `extern fn` calls with any explicit `type_args`
-                let callee_expr = if matches!(self.hir.exprs[*callee], Expr::Path(_))
-                    && let Some(&Res::Def(DefKind::Fn | DefKind::ExternFn, def_id)) =
-                        self.rf.expr_res.get(callee)
-                {
-                    let cspan = self.hir.source_map.expr_span(*callee);
-                    let ty = self.instantiate_fn(def_id, Some((expr_id, type_args)), span);
-                    TirExpr {
-                        ty,
-                        span: cspan,
-                        kind: TirExprKind::DefRef(def_id),
+                // Directly instantiate generic `fn` / `extern fn` / polymorphic `StdFn` calls with explicit `type_args`
+                let callee_expr = if matches!(self.hir.exprs[*callee], Expr::Path(_)) {
+                    match self.rf.expr_res.get(callee).copied() {
+                        Some(Res::Def(DefKind::Fn | DefKind::ExternFn, def_id)) => {
+                            let cspan = self.hir.source_map.expr_span(*callee);
+                            let ty = self.instantiate_fn(def_id, Some((expr_id, type_args)), span);
+                            TirExpr {
+                                ty,
+                                span: cspan,
+                                kind: TirExprKind::DefRef(def_id),
+                            }
+                        }
+                        Some(Res::StdFn(builtin)) => {
+                            let cspan = self.hir.source_map.expr_span(*callee);
+                            let ty = self.instantiate_std_builtin(builtin, type_args, span);
+                            if matches!(
+                                builtin,
+                                StdBuiltinFn::DictEmpty
+                                    | StdBuiltinFn::DictGet
+                                    | StdBuiltinFn::DictSet
+                            ) {
+                                self.record_dict_key_check_from_builtin(builtin, ty, span);
+                            }
+                            TirExpr {
+                                ty,
+                                span: cspan,
+                                kind: TirExprKind::StdBuiltin(builtin),
+                            }
+                        }
+                        _ => {
+                            if !type_args.is_empty() {
+                                self.state.diagnostics.push(
+                                    Diagnostic::error(
+                                        ErrorCode::E0301,
+                                        "cannot supply type arguments to non-generic callee",
+                                    )
+                                    .with_primary_label(span, "unexpected type arguments"),
+                                );
+                            }
+                            self.synth_expr(*callee)
+                        }
                     }
                 } else {
+                    if !type_args.is_empty() {
+                        self.state.diagnostics.push(
+                            Diagnostic::error(
+                                ErrorCode::E0301,
+                                "cannot supply type arguments to non-generic callee",
+                            )
+                            .with_primary_label(span, "unexpected type arguments"),
+                        );
+                    }
                     self.synth_expr(*callee)
                 };
 
                 self.finish_call_expr(callee_expr, args, span)
             }
-            Expr::Block { stmts, tail } => self.check_block_expr(expr_id, stmts, *tail, None, span),
+            Expr::Block { stmts, tail } => self.check_block_expr(stmts, *tail, None, span),
             Expr::If {
                 is_comptime,
                 cond,
@@ -1131,62 +1244,11 @@ impl Checker<'_> {
 
     fn check_block_expr(
         &mut self,
-        expr_id: ExprId,
         stmts: &[StmtId],
         tail: Option<ExprId>,
-        expected: Option<(TyId, TyId)>,
+        expected: Option<TyId>,
         span: Span,
     ) -> TirExpr {
-        // Disambiguate 1-field shorthand record literal `{ ident }` when in value position and
-        // expected type is a 1-field closed record `{ ident: FieldTy }` whose field does not
-        // already hold a matching record.
-        if let Some((expected_norm, expected_head)) = expected
-            && self.body.structural_body_expr != Some(expr_id)
-            && stmts.is_empty()
-            && let Some(tail_id) = tail
-            && let Expr::Path(segs) = &self.hir.exprs[tail_id]
-            && segs.len() == 1
-            && let TyKind::Record(row) = self.state.tys.get(expected_head).clone()
-        {
-            let flat = self.unify.normalize_record_row(&row);
-            let field_sym = segs[0];
-            if flat.tail == RowTail::Closed
-                && flat.fields.len() == 1
-                && let Some(&exp_fty) = flat.fields.get(&field_sym)
-            {
-                let ident_already_matches_record = self
-                    .rf
-                    .expr_res
-                    .get(&tail_id)
-                    .and_then(|res| match res {
-                        Res::Local(lid) => self.local_tys.get(lid).copied(),
-                        Res::Def(_, did) => self.state.def_tys.get(did).copied(),
-                        _ => None,
-                    })
-                    .is_some_and(|t| {
-                        let h = self.expand_head(t);
-                        if let TyKind::Record(r) = self.state.tys.get(h).clone() {
-                            let rf_flat = self.unify.normalize_record_row(&r);
-                            rf_flat.tail == RowTail::Closed
-                                && rf_flat.fields.len() == 1
-                                && rf_flat.fields.contains_key(&field_sym)
-                        } else {
-                            false
-                        }
-                    });
-                if !ident_already_matches_record {
-                    let val = self.check_expr(tail_id, exp_fty);
-                    return TirExpr {
-                        ty: expected_norm,
-                        span,
-                        kind: TirExprKind::Record {
-                            spread: None,
-                            fields: vec![(field_sym, val)],
-                        },
-                    };
-                }
-            }
-        }
         let mut tir_stmts = Vec::with_capacity(stmts.len());
         let mut diverges = false;
         for &stmt_id in stmts {
@@ -1206,7 +1268,7 @@ impl Checker<'_> {
         }
         let (tir_tail, block_ty) = if let Some(t) = tail {
             let te = match expected {
-                Some((exp, _)) => self.check_expr(t, exp),
+                Some(exp) => self.check_expr(t, exp),
                 None => self.synth_expr(t),
             };
             let ty = te.ty;
@@ -1214,7 +1276,7 @@ impl Checker<'_> {
         } else if diverges {
             (None, self.state.tys.never)
         } else {
-            if let Some((exp, _)) = expected {
+            if let Some(exp) = expected {
                 self.unify(exp, self.state.tys.unit, span);
             }
             (None, self.state.tys.unit)
@@ -1243,9 +1305,7 @@ impl Checker<'_> {
         }
         let tir_cond = self.check_expr(cond, self.state.tys.bool);
         let Some(else_id) = else_branch else {
-            let tir_then = self.with_structural_body(Some(then_branch), |this| {
-                this.check_expr(then_branch, this.state.tys.unit)
-            });
+            let tir_then = self.check_expr(then_branch, self.state.tys.unit);
             if let Some(exp) = expected {
                 self.unify(exp, self.state.tys.unit, span);
             }
@@ -1260,28 +1320,33 @@ impl Checker<'_> {
             };
         };
 
-        let (tir_then, tir_else, ty) = if let Some(exp) = expected {
-            let tir_then = self
-                .with_structural_body(Some(then_branch), |this| this.check_expr(then_branch, exp));
-            let tir_else =
-                self.with_structural_body(Some(else_id), |this| this.check_expr(else_id, exp));
-            (tir_then, tir_else, exp)
+        let join_ty = expected.unwrap_or_else(|| self.unify.fresh_var(&mut self.state.tys));
+        self.unify.enter_effect_join(&self.state.tys, &[join_ty]);
+        let mut tir_then = self.check_expr(then_branch, join_ty);
+        let then_abi = self.expr_runtime_abi(&tir_then);
+        let mut tir_else = self.check_expr(else_id, join_ty);
+        let else_abi = self.expr_runtime_abi(&tir_else);
+        self.unify.exit_effect_join();
+
+        let then_head = self.expand_head(tir_then.ty);
+        let then_never = matches!(self.state.tys.get(then_head), TyKind::Never);
+        let else_head = self.expand_head(tir_else.ty);
+        let else_never = matches!(self.state.tys.get(else_head), TyKind::Never);
+        let any_non_never = !then_never || !else_never;
+        if any_non_never && let Some(target_rabi) = self.fn_abi_from_ty(join_ty) {
+            if !then_never && let Some(actual) = then_abi {
+                tir_then = self.adapt_fn_expr_from_abi(tir_then, &actual, &target_rabi);
+                tir_then.ty = join_ty;
+            }
+            if !else_never && let Some(actual) = else_abi {
+                tir_else = self.adapt_fn_expr_from_abi(tir_else, &actual, &target_rabi);
+                tir_else.ty = join_ty;
+            }
+        }
+        let ty = if any_non_never || expected.is_some() {
+            self.unify.normalize(&mut self.state.tys, join_ty)
         } else {
-            let tir_then =
-                self.with_structural_body(Some(then_branch), |this| this.synth_expr(then_branch));
-            let then_head = self.expand_head(tir_then.ty);
-            let (tir_else, ty) = self.with_structural_body(Some(else_id), |this| {
-                if matches!(this.state.tys.get(then_head), TyKind::Never) {
-                    let te = this.synth_expr(else_id);
-                    let res_ty = this.unify.resolve(&this.state.tys, te.ty);
-                    (te, res_ty)
-                } else {
-                    let te = this.check_expr(else_id, tir_then.ty);
-                    let res_ty = this.unify.resolve(&this.state.tys, tir_then.ty);
-                    (te, res_ty)
-                }
-            });
-            (tir_then, tir_else, ty)
+            self.state.tys.never
         };
         TirExpr {
             ty,
@@ -1321,7 +1386,7 @@ impl Checker<'_> {
         let prev_ret = self.body.current_ret_ty;
         let prev_loop = std::mem::replace(&mut self.body.loop_depth, 0);
         let (tir_body, closure_ambient) = self.with_ambient(closure_init_ambient, |this| {
-            let tb = this.with_effect_barrier(span, Some(body_id), |this| {
+            let tb = this.with_effect_barrier(span, |this| {
                 if let Some(r_ty) = expected_ret {
                     this.body.current_ret_ty = Some(r_ty);
                     this.check_expr(body_id, r_ty)
@@ -1378,6 +1443,19 @@ impl Checker<'_> {
                         ),
                     )
                     .with_primary_label(tspan, "unconstrained `Task` error awaited here"),
+                );
+            }
+            for &(oty, tspan) in &closure_ambient.throw_opaque_tys {
+                let ty_str = self.state.tys.display(oty, self.interner);
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0402,
+                        format!(
+                            "cannot propagate opaque `Task` error type `{ty_str}` outside its defining module in closure"
+                        ),
+                    )
+                    .with_primary_label(tspan, "opaque `Task` error awaited here")
+                    .with_note("handle opaque `Task` errors with catch-all `try ... catch _ { _ => ... }`"),
                 );
             }
             // Synthesize closure's actual EffectRow from its body's ambient effects
@@ -1606,26 +1684,8 @@ impl Checker<'_> {
         rhs_id: ExprId,
         span: Span,
     ) -> TirExpr {
-        let mut eq_anchor_is_rhs: Option<bool> = None;
-        let (lhs, rhs) = if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
-            let lhs_cand = self.is_shorthand_record_candidate(lhs_id);
-            let rhs_cand = self.is_shorthand_record_candidate(rhs_id);
-            if lhs_cand && !rhs_cand {
-                let rhs = self.synth_expr(rhs_id);
-                let lhs = self.check_expr(lhs_id, rhs.ty);
-                eq_anchor_is_rhs = Some(true);
-                (lhs, rhs)
-            } else if !lhs_cand && rhs_cand {
-                let lhs = self.synth_expr(lhs_id);
-                let rhs = self.check_expr(rhs_id, lhs.ty);
-                eq_anchor_is_rhs = Some(false);
-                (lhs, rhs)
-            } else {
-                (self.synth_expr(lhs_id), self.synth_expr(rhs_id))
-            }
-        } else {
-            (self.synth_expr(lhs_id), self.synth_expr(rhs_id))
-        };
+        let lhs = self.synth_expr(lhs_id);
+        let rhs = self.synth_expr(rhs_id);
         let lty = self.unify.resolve(&self.state.tys, lhs.ty);
         let rty = self.unify.resolve(&self.state.tys, rhs.ty);
 
@@ -1783,14 +1843,8 @@ impl Checker<'_> {
                 (rop, self.state.tys.bool)
             }
             BinaryOp::Eq | BinaryOp::Neq => {
-                if eq_anchor_is_rhs.is_none() {
-                    self.unify(lty, rty, span);
-                }
-                let anchor_ty = match eq_anchor_is_rhs {
-                    Some(true) => rty,
-                    Some(false) | None => lty,
-                };
-                let norm = self.expand_head(anchor_ty);
+                self.unify(lty, rty, span);
+                let norm = self.expand_head(lty);
                 if matches!(self.state.tys.get(norm), TyKind::Infer(_)) {
                     self.state.diagnostics.push(
                         Diagnostic::error(
@@ -2063,7 +2117,8 @@ impl Checker<'_> {
                     );
                 }
                 let mut tir_args = Vec::with_capacity(args.len());
-                self.unify.enter_call_effect_join(&self.state.tys, &params);
+                let mut arg_abis = Vec::with_capacity(args.len());
+                self.unify.enter_effect_join(&self.state.tys, &params);
                 for (idx, &arg_id) in args.iter().enumerate() {
                     if let Some(&exp_ty) = params.get(idx) {
                         let mut arg_expr = self.check_expr(arg_id, exp_ty);
@@ -2085,13 +2140,41 @@ impl Checker<'_> {
                             });
                             target.abi = req_abi;
                             arg_expr = self.adapt_fn_expr(arg_expr, &target);
+                            arg_abis.push(None);
+                        } else {
+                            let abi = self.expr_runtime_abi(&arg_expr);
+                            arg_abis.push(abi);
                         }
                         tir_args.push(arg_expr);
                     } else {
                         tir_args.push(self.synth_expr(arg_id));
+                        arg_abis.push(None);
                     }
                 }
-                self.unify.exit_call_effect_join();
+                self.unify.exit_effect_join();
+
+                // Adapt generic-parameter (`param_abis[idx] == None`) function arguments whose joined
+                // effect ABI upgraded after sibling arguments were checked.
+                for (idx, (arg_expr, actual_opt)) in tir_args.iter_mut().zip(arg_abis).enumerate() {
+                    if let Some(actual) = actual_opt
+                        && let Some(&exp_ty) = params.get(idx)
+                        && let Some(target_rabi) = self.fn_abi_from_ty(exp_ty)
+                    {
+                        let ahead = self.expand_head(arg_expr.ty);
+                        if !matches!(self.state.tys.get(ahead), TyKind::Never) {
+                            let prev = std::mem::replace(
+                                arg_expr,
+                                TirExpr {
+                                    ty: self.state.tys.error,
+                                    span,
+                                    kind: TirExprKind::Error,
+                                },
+                            );
+                            *arg_expr = self.adapt_fn_expr_from_abi(prev, &actual, &target_rabi);
+                            arg_expr.ty = self.unify.normalize(&mut self.state.tys, exp_ty);
+                        }
+                    }
+                }
 
                 // Merge effects AFTER checking arguments so polymorphic HOF `..?e` resolves first!
                 let norm_effects = self.normalize_and_validate_effect_row(&effects, span);

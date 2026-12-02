@@ -221,6 +221,7 @@ Yuzu はユーザー定義型クラスを持たない一方、標準演算子（
 | `Ordered` | `<`, `<=`, `>`, `>=` | `Int`, `Float`, `BigInt`, `String` |
 | `Concat` | `++` | `String`, `Array<T>` |
 | `Eq` | `==`, `!=` | `Unit`, `Bool`, `Int`, `Float`, `BigInt`, `String`, タプル/配列/レコード/バリアント/Dict（構成要素が再帰的に `Eq`）。`Fn`, `Task`, 外部 `Opaque`, `Extern` は不可 |
+| `DictKey` | `Dict<K, V>` キー | `Unit`, `Never`, `Bool`, `Int`, `BigInt`, `String`（定義モジュール内の透過 `Opaque` 含む）。`Float` は不可（`E0341`） |
 
 - 関数本体を双方向型推論（Top-down `check` + Bottom-up `synth`）で走査しながら制約を収集し、関数終端で全推論変数を解決して制約を検証・具体演算子（`ResolvedBinOp::IntAdd`, `ResolvedBinOp::StrConcat`, `ResolvedBinOp::ArrayConcat`, `ResolvedBinOp::StructEq` 等）へ確定させる。
 - 未確定の型変数が残って演算子種別を一意決定できない場合は、暗黙デフォルトを当てず「型注釈が必要です」エラー（`E0340`）を返す。

@@ -83,6 +83,11 @@ impl VarStore {
     }
 
     #[must_use]
+    pub(super) fn ty_var_count(&self) -> u32 {
+        u32::try_from(self.ty_vars.len()).unwrap_or(u32::MAX)
+    }
+
+    #[must_use]
     pub(super) fn eff_var_count(&self) -> u32 {
         u32::try_from(self.eff_vars.len()).unwrap_or(u32::MAX)
     }

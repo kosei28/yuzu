@@ -560,7 +560,7 @@ mod InlineOpaque {
   pub opaque type Getter = () -> Int ! { Ask<Env> };
 
   pub fn makeEnv(bonus: Int) -> Env {
-    { bonus }
+    { bonus, }
   }
 
   pub fn makeGetter() -> Getter {

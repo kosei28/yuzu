@@ -73,6 +73,8 @@ pub(super) struct AmbientEffects {
     throw_capture_vars: Vec<(RowVarId, Span)>,
     /// Unconstrained generic error type parameters propagated via `await Task<T, E>`.
     throw_ty_params: Vec<(TypeParamId, Span)>,
+    /// External opaque `Task` error types propagated via `await Task<T, OpaqueErr>`.
+    throw_opaque_tys: Vec<(TyId, Span)>,
     /// Abstract effect row tails (`..E` / `..?e`) propagated from called functions.
     poly_tails: Vec<(EffectTail, Span)>,
     /// Whether `await` is allowed in this scope (`async fn`, `async` closure, or file-root top-level statements).
@@ -93,6 +95,7 @@ impl AmbientEffects {
             throw_open_tails: Vec::new(),
             throw_capture_vars: Vec::new(),
             throw_ty_params: Vec::new(),
+            throw_opaque_tys: Vec::new(),
             poly_tails: Vec::new(),
             is_async_ctx,
             has_runtime_ctx,
@@ -350,7 +353,6 @@ pub(crate) struct BodyCtx {
     ambient: AmbientEffects,
     pub(crate) comptime_env: ComptimeEnv,
     in_comptime_fn_def: bool,
-    structural_body_expr: Option<ExprId>,
     /// Deferred `Dict<K, V>` key validity checks flushed at the end of each checked body while
     /// its `transparent_scopes` are still active.
     pending_dict_key_checks: Vec<(TyId, Span)>,
@@ -368,7 +370,6 @@ impl BodyCtx {
             ambient: AmbientEffects::new(false, false),
             comptime_env: ComptimeEnv::new(),
             in_comptime_fn_def: false,
-            structural_body_expr: None,
             pending_dict_key_checks: Vec::new(),
         })
     }
@@ -419,6 +420,8 @@ pub(crate) struct DeclTable {
     prechecked_fns: FxIndexMap<DefId, TirFn>,
     prechecked_local_tys: FxIndexMap<LocalId, TyId>,
     comptime_tir_fns: Vec<TirFn>,
+    in_type_def_pass: bool,
+    pending_task_err_checks: Vec<(TyId, Span)>,
 }
 
 impl DeclTable {
@@ -436,6 +439,8 @@ impl DeclTable {
             prechecked_fns: fx_index_map(),
             prechecked_local_tys: fx_index_map(),
             comptime_tir_fns: Vec::new(),
+            in_type_def_pass: false,
+            pending_task_err_checks: Vec::new(),
         }
     }
 }
@@ -627,17 +632,6 @@ impl<'a> Checker<'a> {
         res
     }
 
-    pub(super) fn with_structural_body<R>(
-        &mut self,
-        expr_id: Option<ExprId>,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        let prev = std::mem::replace(&mut self.body.structural_body_expr, expr_id);
-        let res = f(self);
-        self.body.structural_body_expr = prev;
-        res
-    }
-
     fn with_ambient<R>(
         &mut self,
         ambient: AmbientEffects,
@@ -652,16 +646,13 @@ impl<'a> Checker<'a> {
     pub(super) fn with_effect_barrier<R>(
         &mut self,
         span: Span,
-        structural_body: Option<ExprId>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        let prev_sb = std::mem::replace(&mut self.body.structural_body_expr, structural_body);
         self.spec.effect_barrier_depth += 1;
         self.push_scc_frame();
         let res = f(self);
         self.pop_and_finalize_scc_frame(span);
         self.spec.effect_barrier_depth -= 1;
-        self.body.structural_body_expr = prev_sb;
         res
     }
 
