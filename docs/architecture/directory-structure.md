@@ -48,7 +48,7 @@ yuzu/
 │   └── yuzu_test_harness/             # UI テスト共通ハーネス（非公開 dev クレート）
 ├── std/                               # 最小限の JS ランタイム補助（yuzu_js::runtime_assets から埋め込み）
 │   └── runtime/                       # `_std/*.mjs` 出力元
-│       ├── runtime.mjs                # $yuzuIntDiv, $yuzuBox, $yuzuTask, $yuzuFromPromise, $yuzuThrow, $yuzuDefine, $yuzuEq
+│       ├── runtime.mjs                # $yuzuIntDiv, $yuzuBox, $yuzuTask, $yuzuFromPromise, $yuzuToPromise, $yuzuPromise, $yuzuUnbox, $yuzuSpawn, $yuzuThrow, $yuzuDefine, $yuzuEq
 │       ├── core.mjs                   # Int::div, Int::rem, Array::get, String::contains, Dict 等
 │       ├── async.mjs                  # Async::all
 │       └── json_bridge.mjs            # JSON.parse / JSON.stringify との極小ブリッジ
@@ -162,7 +162,7 @@ flowchart BT
 - `file.rs`: `FileId`, `SourceFile`, `LineIndex`（UTF-8 バイトオフセット ↔ 行・列変換）
 - `symbol.rs`: `Symbol`, `Interner`
 - `span.rs`: `Span { file: FileId, range: TextRange }`
-- `collections.rs`: `FxIndexMap`, `FxIndexSet`, `FxHashMap`（決定性・高速性の統一エイリアス）
+- `collections.rs`: `FxBuildHasher`, `FxIndexMap`, `FxIndexSet`, `fx_index_map`, `fx_index_set`（決定性・高速性の統一エイリアス）
 - `ice.rs`: 内部コンパイラエラー（ICE）報告用マクロ `ice!`
 - `lib.rs`: `MAX_SAFE_INT` 等の共通定数と再エクスポート
 
@@ -233,7 +233,7 @@ flowchart BT
 - `lib.rs`: 単一ファイル・プロジェクト全体のコンパイル統括 API
 - `manifest.rs`: `yuzu.json` 探索・検証（`E0002`）
 - `graph.rs`: `ModuleGraph` による推移的インポート探索と統一パス正規化
-- `emit_fs.rs`: `_std/` 衝突検証（`E0003`）と `.mjs` / `extern` / `_std/*.mjs` 書き出し
+- `emit_fs.rs`: 出力パス境界検証（`outDir` 脱出・`_std/` 予約パス衝突・コンパイル済み `.mjs` 衝突の `E0003` 検出）と `.mjs` / `extern` / `_std/*.mjs` 書き出し
 
 ### `yuzu_cli`
 - `main.rs`: `clap` サブコマンド（`check`, `build`, `run`, `explain`）と Node.js 実行・終了コード伝播

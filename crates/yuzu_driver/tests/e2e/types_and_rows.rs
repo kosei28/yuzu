@@ -296,8 +296,8 @@ fn e2e_analysis_exhaustiveness_neg_zero_and_comptime_opaque()
     //    match consistently with JS `===`.
     // 3. `fn<comptime U: type>` matching its own module's `opaque type` (both inline `mod` and
     //    cross-file!) does not emit a false `E0410`.
-    // 4. Positive `Task` Must-Use flows (tuple/record carry preservation and valid inner `try`)
-    //    compile and run with zero false positives.
+    // 4. Higher-order `Task` flows (tuple/record/closure carry, nested `try`, and diverging
+    //    short-circuit `&&`) compile and run cleanly.
     let src = r#"
 type Nat = [#Succ(Nat) | #Zero];
 type IntList = Option<(Int, IntList)>;

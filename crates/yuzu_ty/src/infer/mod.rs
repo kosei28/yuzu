@@ -51,7 +51,7 @@ pub(super) struct AskCapture {
     pub from_perform_ask: bool,
 }
 
-/// Ambient effect & async context tracked per function / closure / `provide` / `try` scope.
+/// Ambient effect & async context tracked per function / closure / `provide` / `try` / top-level scope.
 #[derive(Clone, Debug)]
 pub(super) struct AmbientEffects {
     /// Required `Ask` record fields accumulated in the current scope.
@@ -75,7 +75,7 @@ pub(super) struct AmbientEffects {
     throw_ty_params: Vec<(TypeParamId, Span)>,
     /// Abstract effect row tails (`..E` / `..?e`) propagated from called functions.
     poly_tails: Vec<(EffectTail, Span)>,
-    /// Whether `await` is allowed in this scope (`async fn`, `async` closure).
+    /// Whether `await` is allowed in this scope (`async fn`, `async` closure, or file-root top-level statements).
     is_async_ctx: bool,
     /// Whether `$ctx` is bound at runtime in this scope.
     has_runtime_ctx: bool,

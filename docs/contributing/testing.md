@@ -59,7 +59,7 @@ flowchart TD
 | §3.3 多相バリアント | `#Tag` 推論、`Option`/`Result`、`match` Row Narrowing | `tests/ui/rows/`, E2E |
 | §3.4 不透明型 | モジュール内透過性、モジュール外不透明性、ゼロコスト消去 | `tests/ui/opaque/`, `tests/projects/opaque_boundary/` |
 | §4 式・演算子・制御構文 | 優先順位、`Int` 除算 `/`・`Int::div`/`Int::rem`、`|>`、`++`、`==`、網羅性検査 | `tests/ui/types/`, `tests/ui/rows/`, E2E |
-| §5.1 透過エフェクト | `Ask` 合流、`provide` 消去、`Throw` 部分捕捉、`..E` 伝播、`main` 境界 | `tests/ui/effects/`, E2E |
+| §5.1 透過エフェクト | `Ask` 合流、`provide` 消去、`Throw` 部分捕捉、`..E` 伝播、トップレベル実行 | `tests/ui/effects/`, E2E |
 | §5.2 非同期・`Task` | `async`/`await`、並行 `Task`、Thenable ボックス化、`Async::all` | `tests/ui/async/`, E2E |
 | §6 モジュール・名前解決 | インライン `mod`、`pub`/`pub use`、`from` 指定子、`srcDir`、循環禁止 | `tests/ui/resolve/`, `tests/projects/cycle_error/` |
 | §7 `comptime` | `comptime fn`、`Compile::error`、燃料上限、`std:type` 特殊化、再帰型 | `tests/ui/comptime/`, E2E |

@@ -61,8 +61,8 @@ pub enum ComptimeValue {
 
 `yuzu_comptime` は HIR を再解釈せず、型検査済みの **TIR（`TirExpr` / `TirStmt` / `TirPat` / `TirFn` / `TirConst`）を直接評価**します。これにより演算子オーバーロード解決・レコード shorthand 展開・`Int`/`Float`/`BigInt` 数値型判別・`ComptimeValue` への型整合性検証がすべて `yuzu_ty` に一元化されます。
 
-- `budget.rs`: `FuelBudget`、値ノード割り当て上限、呼び出しスタック追跡、構造化エラー `ComptimeError`、および RAII ガード（`CallFrameGuard` / `ConstEvalGuard` / `SpeculativeGuard`）
-- `eval.rs`: ゼロコピー TIR インタプリタ（式・文・パターン照合・`comptime fn` 呼び出し）と `LocalBindingsGuard`
+- `budget.rs`: `EvalBudget`、値ノード割り当て上限、呼び出しスタック追跡、構造化エラー `ComptimeError`、および RAII ガード（`CallFrameGuard` / `ConstEvalGuard` / `SpeculativeGuard`）
+- `eval.rs`: ゼロコピー TIR インタプリタ（式・文・ガード付き OR パターン遅延 DFS バックトラック照合・`comptime fn` 呼び出し）と `LocalBindingsGuard`
 - `ops.rs`: `ResolvedUnaryOp` / `ResolvedBinOp` の決定論的評価（安全整数範囲検査、Gleam 風整数除算 `b == 0 => 0`、`BigInt` 65,536-bit 上限、UTF-16 文字列比較）
 - `builtins.rs`: `Compile::error`・`Int::div`/`rem`・`String::len`/`contains`・`Array::len`/`get`・`Type::*` 組み込み関数評価
 - `reflect.rs`: `yuzu_ty::reflect` への委譲と `FieldMeta` / `VariantMeta` フィールドアクセス
@@ -127,7 +127,10 @@ sequenceDiagram
 2. **`comptime for item in iter_expr { body }`**:
    - `iter_expr` をコンパイル時評価し、`ComptimeValue::Array(elements)`（例：`Type::fields(T)` の結果配列）を得る。
    - 各要素 `elem` に対して `item` をコンパイル時定数環境へ束縛し、`body` を複製・展開（ループアンロール）して連結する。
-   - アンロール中に `elem.name`（`String`）はレコードフィールド参照やキー比較のリテラルへ、`elem.ty`（`TypeVal`）は再帰呼び出し `decodeValue<elem.ty>(...)` の型引数へ直接埋め込まれる！
+   - アンロール中に `elem.name`（`String`）はレコードフィールド参照やキー比較のリテラルへ、`elem.ty`（`TypeVal`）は再帰呼び出し `decodeValue<elem.ty>(...)` の型引数へ直接埋め込まれる。
+3. **混合ジェネリクス（`fn<comptime T: type, U, ..R>`）の特殊化**:
+   - `comptime T: type` パラメータと通常の型／行パラメータを併せ持つ関数では、呼び出し箇所で `comptime` 型引数を確定したうえで残りの型／行パラメータを単一化・推論して特殊化する（先頭プレフィックスの `comptime` 型引数のみ明示して後続の通常型引数を省略することも可能）。
+   - 明示的エフェクト節を持たない再帰的特殊化が `async` やエフェクト境界を跨ぐ場合は `E0503` で拒否する。
 
 ### 3.2 `std:type` リフレクション API と不透明型セキュリティ境界
 
@@ -138,21 +141,21 @@ sequenceDiagram
 | `Type::fields(T)` | `Array<{ name: String, ty: type }>` を返す | レコード以外（外部不透明型含む）はコンパイルエラー `E0510` |
 | `Type::isVariant(T)` | 多相バリアント型なら `true` | **`false` を返す** |
 | `Type::variants(T)` | `Array<{ tag: String, hasPayload: Bool, payloadTy: type }>` | バリアント以外（外部不透明型含む）はコンパイルエラー `E0510` |
-| `Type::isOption(T)` / `Type::inner(T)` | `Option<U>` 判定および内部型 `U` の取得 | `false`（不透明型の内部を覗かない） |
-| `Type::isPrimitive(T)` / `Type::isTuple(T)` / `Type::isArray(T)` | プリミティブ・タプル・配列の判定と要素型取得 | `false` |
+| `Type::isOption(T)` / `Type::inner(T)` | `Option<U>` 判定および `Option<U>` / `Array<U>` の内部型 `U` の取得 | `false`（不透明型の内部を覗かない） |
+| `Type::isPrimitive(T)` / `Type::isTuple(T)` / `Type::isArray(T)` / `Type::isDict(T)` | プリミティブ・タプル・配列・辞書の判定 | `false` |
 | `Type::hasDecl(T, name)` | `T` の定義モジュールに `pub` 宣言 `name` があるか | **許可**：`pub` 宣言の有無のみ `Bool` で返す |
 | `Type::callDecl(T, name, args...)` | `T` の定義モジュールの `pub fn <name>(args...)` への直接呼び出しノードへ展開 | **許可**：可視性検査を通過した `pub` 関数のみ展開。存在しない場合はエラー `E0511` |
 
-> **設計の美しさ**: `Type::callDecl(Email::T, "parseJson", val)` は、特殊化フェーズで通常の関数呼び出し HIR `Email::parseJson(val)` へと直接展開されます。そのため、`Email::parseJson` の引数型・戻り値型・`Throw<[#InvalidEmail(String) | #ExpectedString]>` はすべて**既存の通常の型チェッカによって自動検証・自動伝播**されます！
+> **設計の要点**: `Type::callDecl(Email::T, "parseJson", val)` は、特殊化フェーズで通常の関数呼び出し TIR へと直接展開されます。そのため、`Email::parseJson` の引数型・戻り値型・`Throw<[#InvalidEmail(String) | #ExpectedString]>` はすべて既存の型チェッカによって自動検証・自動伝播されます。
 
 ### 3.3 再帰型（`Json::Value` や木構造）に対する Tie-the-Knot 特殊化
 
 例えば `type Tree = [#Leaf | #Node({ left: Tree, right: Tree })]` に対して `Json::decode<Tree>(raw)` を呼んだ場合：
 
-1. `(Json::decode, Tree)` の特殊化開始時に、関数名 `Json__decode$Tree` のスタブをキャッシュに先行登録する。
-2. `comptime for` の展開中に `Tree` のフィールド型として再び `Tree` が出現し、`Json::decode<Tree>` が再帰呼び出しされる。
-3. キャッシュヒットにより無限展開を防ぎ、そのまま `Json__decode$Tree` への直接再帰呼び出しを生成する。
-4. 関数本体の型検査時に再帰関数のエフェクト不動点（Fixpoint）を計算する：
+1. `(Json::decode, Tree)` の特殊化開始時に、内部値デコーダスタブ（`$yuzu_json_dec_val_<id>`、ユーザー定義特殊化関数は `$spec_<name>_<id>`）を純粋な初期エフェクト `EffectRow::pure()` でキャッシュに先行登録する。
+2. 展開中に `Tree` のフィールド型として再び `Tree` が出現し、同じ値デコーダが再帰呼び出しされる。
+3. キャッシュヒットにより無限展開を防ぎ、そのまま先行登録済み関数への直接再帰呼び出しを生成する。
+4. 関数本体の型検査時に SCC 単位で再帰関数のエフェクト不動点（Fixpoint）を計算する：
    - 初期推定 `Throw = Empty` で本体を検査し、新規タグが増えなくなるまで反復（有限タグ集合のため通常 1〜2 回で収束）。
    - 仕様上、再帰的な `comptime` 特殊化で非有限に型が成長するケース（例：`Wrap<T>` が `Wrap<Array<T>>` を呼び続ける等）は `max_specializations` / 型サイズ上限で確実に検知してエラー `E0504` とする。
 
@@ -160,12 +163,12 @@ sequenceDiagram
 
 ## 4. `std:json` の動作トレース（仕様 §10 との整合確認）
 
-`Json::decode<CreateOrderInput>(rawBody)` がどう展開されるかをトレースします：
+`Json::decode<T>` / `Json::encode<T>` は `yuzu_ty::json_spec/{decode,encode}.rs` が型構造に応じて専用 TIR 関数（`$yuzu_json_decode_<id>` / `$yuzu_json_encode_<id>`）を直接合成します。`Json::decode<CreateOrderInput>(rawBody)` の展開は以下の通りです：
 
 1. `CreateOrderInput` は `{ email: Email::T, payment: Payment::T, note: Option<String> }`（レコード型）。
-2. `comptime if Type::isRecord(CreateOrderInput)` が選択され、`Type::fields` で 3 フィールドをアンロール：
-   - `email`: `Type::isOpaque(Email::T) == true` → `Type::hasDecl(Email::T, "parseJson") == true` → `Email::parseJson(fieldVal)` へ展開（`Throw` に `#InvalidEmail(String) | #ExpectedString` が合流）。
-   - `payment`: `Type::isOpaque(Payment::T) == true` → `Type::hasDecl(Payment::T, "parseJson") == true` → `Payment::parseJson(fieldVal)` へ展開（`Throw` に `#InvalidPayment` が合流）。
-   - `note`: `Type::isOption(Option<String>) == true` → `#Null => #None`、その他は `String` としてデコード（`#Some(s)`）へ展開（`Option<Option<T>>`・`Option<Json::Value>` や非有限 `Float` も型安全性を損なわないためコンパイルエラーとしない）。
-3. `Email::T` に `parseJson` が未定義だった場合は、`comptime` 内の `Compile::error("Opaque type Email::T does not define pub fn parseJson")` が発火し、仕様 §9 の「未定義時はコンパイルエラー」を宣言的に満たす！
+2. 生文字列を `std/runtime/json_bridge.mjs` 経由で `Json::Value` へパースし、レコード型の 3 フィールドを検証・変換する TIR を合成する：
+   - `email`: 外部不透明型 `Email::T` に対し `resolve_type_decl` で `Email::parseJson` を解決し呼び出しを合成（`Throw` に `#InvalidEmail(String) | #ExpectedString` が合流）。
+   - `payment`: 外部不透明型 `Payment::T` に対し `Payment::parseJson` を解決し呼び出しを合成（`Throw` に `#InvalidPayment` が合流）。
+   - `note`: `Option<String>` に対し `#Null => #None`、その他は `String` としてデコード（`#Some(s)`）を合成（`Option<Option<T>>`・`Option<Json::Value>` や非有限 `Float` も型安全性を損なわないためコンパイルエラーとしない）。
+3. 外部不透明型に `parseJson`（または `encode` 時の `toJson`）が未定義だった場合は `E0502` エラーを発行し、仕様 §9 の「未定義時はコンパイルエラー」を満たす。
 4. 最終的に `create_order.mjs` 内へ、`CreateOrderInput` 専用の高速・人間可読なデコード関数が 1 つ生成される。

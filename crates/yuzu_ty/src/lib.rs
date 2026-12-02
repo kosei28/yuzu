@@ -6,7 +6,7 @@
 //!
 //! # Postconditions
 //! - Emits a complete [`TirProject`] / [`TirModule`] with resolved operators, normalized row
-//!   types, and structured `E03xx` diagnostics on violations.
+//!   types, and structured `E03xx`/`E04xx`/`E05xx` and `W04xx` diagnostics on violations.
 
 #![forbid(unsafe_code)]
 

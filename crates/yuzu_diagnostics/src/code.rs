@@ -75,7 +75,7 @@ define_error_codes! {
     // E0001-E0099: Driver / Config / Module Specifier
     E0001 => ("E0001", Error, Driver, "I/O or source file load failure"),
     E0002 => ("E0002", Error, Driver, "Invalid yuzu.json manifest"),
-    E0003 => ("E0003", Error, Driver, "Invalid module specifier"),
+    E0003 => ("E0003", Error, Driver, "Invalid module specifier or output path collision"),
 
     // E0100-E0199: Syntax / Lexer / HIR
     E0100 => ("E0100", Error, Syntax, "Invalid lexical token"),
@@ -90,7 +90,7 @@ define_error_codes! {
     // E0200-E0299: Module Graph / Name Resolution / Visibility
     E0200 => ("E0200", Error, Resolve, "Unresolved identifier or path"),
     E0201 => ("E0201", Error, Resolve, "Circular file import detected"),
-    E0202 => ("E0202", Error, Resolve, "Duplicate definition in module scope"),
+    E0202 => ("E0202", Error, Resolve, "Duplicate definition or binding"),
     E0203 => ("E0203", Error, Resolve, "Private item accessed outside defining module"),
     E0204 => ("E0204", Error, Resolve, "Unknown standard library module"),
     E0205 => ("E0205", Error, Resolve, "npm specifier is only allowed in extern blocks"),
@@ -102,10 +102,10 @@ define_error_codes! {
     E0301 => ("E0301", Error, Type, "Arity mismatch"),
     E0302 => ("E0302", Error, Type, "Infinite type (occurs check failed)"),
     E0310 => ("E0310", Error, Type, "Record row mismatch (missing or extra fields)"),
-    E0311 => ("E0311", Error, Type, "Record row lacks constraint violation (duplicate label)"),
+    E0311 => ("E0311", Error, Type, "Row lacks constraint violation (duplicate field or variant tag)"),
     E0312 => ("E0312", Error, Type, "Variant payload mismatch"),
     E0320 => ("E0320", Error, Type, "Opaque type boundary violation"),
-    E0330 => ("E0330", Error, Type, "Unguarded cyclic type alias"),
+    E0330 => ("E0330", Error, Type, "Unguarded cyclic type or recursive type depth limit exceeded"),
     E0340 => ("E0340", Error, Type, "Ambiguous operator operand type"),
     E0341 => ("E0341", Error, Type, "Type does not support operator"),
 
@@ -117,7 +117,7 @@ define_error_codes! {
     E0420 => ("E0420", Error, Type, "await used outside async context"),
 
     // E0500-E0599: Comptime / Reflection
-    E0501 => ("E0501", Error, Comptime, "Comptime evaluation step limit exceeded"),
+    E0501 => ("E0501", Error, Comptime, "Comptime evaluation limit exceeded or cyclic const initialization"),
     E0502 => ("E0502", Error, Comptime, "Compile::error triggered"),
     E0503 => ("E0503", Error, Comptime, "Expression is not a compile-time constant"),
     E0504 => ("E0504", Error, Comptime, "Comptime specialization limit exceeded"),
