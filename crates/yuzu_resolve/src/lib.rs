@@ -119,6 +119,7 @@ pub fn resolve_project(
         r.collect_items(&hir.root_items, ScopeOwner::File(file_id));
         r.process_uses_fixed_point(&hir.root_items, ScopeOwner::File(file_id));
         r.resolve_items(&hir.root_items);
+        r.resolve_root_stmts(&hir.root_stmts);
 
         let resolved_file = ResolvedFile {
             file: file_id,

@@ -87,6 +87,12 @@ impl SourceFile {
     pub fn items(&self) -> impl Iterator<Item = Item> {
         children(&self.0)
     }
+
+    pub fn stmts(&self) -> impl Iterator<Item = super::stmts::Stmt> {
+        // Top-level `CONST_DECL` is lowered as a module item via `items()`, not a statement.
+        children::<super::stmts::Stmt>(&self.0)
+            .filter(|s| !matches!(s, super::stmts::Stmt::Const(_)))
+    }
 }
 
 impl ModDecl {

@@ -4,14 +4,17 @@ async fn work() -> Int ! { Throw<[#Boom]> } {
   throw #Boom;
 }
 
-pub fn main() -> Int {
+pub fn run() -> Int {
   let detach = 10;
   work();
   let _ = work();
   let _t = work();
   let x = detach / 0;
-  if x == 0 {
-    throw #TopLevelAllowed;
-  }
   x
+}
+
+let _ = run();
+let _v = await work();
+if _v == 0 {
+  throw #TopLevelAllowed;
 }

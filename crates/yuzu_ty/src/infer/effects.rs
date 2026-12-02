@@ -314,15 +314,20 @@ impl Checker<'_> {
             } else {
                 let fname = self.interner.resolve(*field).to_owned();
                 let ty_str = self.state.tys.display(*req_ty, self.interner);
+                let note = if fn_name == "<top-level>" {
+                    format!("wrap the statement with `provide {{ {fname}: ... }} {{ ... }}`")
+                } else {
+                    format!(
+                        "add `Ask<{{ {fname}: {ty_str} }}>` to the effect signature of `{fn_name}` or wrap with `provide {{ {fname}: ... }} {{ ... }}`"
+                    )
+                };
                 self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0401,
                         format!("undeclared `Ask` context field `{fname}` required in `{fn_name}`"),
                     )
                     .with_primary_label(*req_span, "context field required here")
-                    .with_note(format!(
-                        "add `Ask<{{ {fname}: {ty_str} }}>` to the effect signature of `{fn_name}`"
-                    )),
+                    .with_note(note),
                 );
             }
         }
@@ -342,15 +347,20 @@ impl Checker<'_> {
             && let Some(aspan) = req_performed_ask
             && decl_ask.is_none()
         {
+            let note = if fn_name == "<top-level>" {
+                "wrap the statement with `provide {} { ... }`".to_owned()
+            } else {
+                format!(
+                    "add `Ask<{{}}>` to the effect signature of `{fn_name}` or wrap with `provide {{}} {{ ... }}`"
+                )
+            };
             self.state.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0401,
                     format!("undeclared `Ask<{{}}>` context required in `{fn_name}`"),
                 )
                 .with_primary_label(aspan, "`Ask` context required here")
-                .with_note(format!(
-                    "add `Ask<{{}}>` to the effect signature of `{fn_name}` or wrap with `provide {{}} {{ ... }}`"
-                )),
+                .with_note(note),
             );
         }
         if emit_unused_warnings

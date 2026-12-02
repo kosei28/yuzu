@@ -741,24 +741,48 @@ impl Checker<'_> {
             this.flush_dict_key_checks();
             let def_info = &this.resolved.defs[def_id.0 as usize];
             let fn_name = def_info.name.display(this.interner).into_owned();
-            let is_entrypoint_main = matches!(def_info.owner, ScopeOwner::File(_))
-                && def_info.visibility == Visibility::Public
-                && matches!(f.kind, FnKind::Normal | FnKind::Async)
-                && fn_name == "main";
             let fn_ambient =
                 std::mem::replace(&mut this.body.ambient, AmbientEffects::new(false, false));
-            this.verify_fn_effects(
-                &fn_ambient,
-                &decl_effects,
-                &fn_name,
-                fn_span,
-                true,
-                is_entrypoint_main,
-            );
+            this.verify_fn_effects(&fn_ambient, &decl_effects, &fn_name, fn_span, true, false);
             this.normalize_tir_expr(&mut body);
             body
         });
         (abi, params, ret_ty, body)
+    }
+
+    pub(super) fn check_root_stmts(&mut self, stmts: &[StmtId]) -> Vec<TirStmt> {
+        if stmts.is_empty() {
+            return Vec::new();
+        }
+        let first_span = self.hir.source_map.stmt_span(stmts[0]);
+        let mut top_ctx = BodyCtx::new(self.body.transparent_scopes.clone());
+        // File-root statements run in native ES Module top-level scope: top-level `await` and
+        // unhandled `Throw` are permitted, while `Ask` still requires `provide` and `return` is forbidden.
+        top_ctx.ambient = AmbientEffects::new(true, false);
+        let (mut tir_stmts, _) = self.with_body_ctx(top_ctx, |this| {
+            let mut out = Vec::with_capacity(stmts.len());
+            for &stmt_id in stmts {
+                out.push(this.check_stmt(stmt_id));
+            }
+            let _ = this.flush_ask_captures(true);
+            this.flush_throw_captures(true);
+            this.flush_dict_key_checks();
+            let top_ambient =
+                std::mem::replace(&mut this.body.ambient, AmbientEffects::new(false, false));
+            this.verify_fn_effects(
+                &top_ambient,
+                &EffectRow::pure(),
+                "<top-level>",
+                first_span,
+                false,
+                true,
+            );
+            out
+        });
+        for stmt in &mut tir_stmts {
+            self.normalize_tir_stmt(stmt);
+        }
+        tir_stmts
     }
 
     pub(super) fn check_items(&mut self, items: &[ItemId]) -> Vec<TirItem> {

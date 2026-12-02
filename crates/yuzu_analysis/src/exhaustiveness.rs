@@ -75,6 +75,9 @@ pub(crate) fn analyze_module_exhaustiveness(
     for item in &module.items {
         analyzer.visit_item(item);
     }
+    for stmt in &module.top_level_stmts {
+        analyzer.visit_stmt(stmt);
+    }
     for f in &module.comptime_fns {
         analyzer.visit_fn(f);
     }

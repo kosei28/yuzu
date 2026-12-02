@@ -4,7 +4,7 @@
 
 Yuzu（拡張子 `.yuzu`）は、[ECMAScript Modules](https://developer.mozilla.org/ja/docs/Web/JavaScript/Guide/Modules) へ直接コンパイルされる静的型付けプログラミング言語である。小さな直交する言語コアから高い静的安全性と実用的な表現力を導き出すことを目的とし、以下の基本原則に基づく。
 
-* **実用的な型健全性（Pragmatic Type Soundness）**：暗黙の型変換、未検査のキャスト、暗黙の `null` / `undefined` を持たず、すべての値・コンテキスト（`Ask`）・検査例外（`Throw`）に正確な静的型を付与する。未処理の例外（エントリーポイント）や未待機の `Task` を過剰に禁止するのではなく、値や例外をハンドリングしようとした際に常に正しい型で安全に実装できることを保証する。
+* **実用的な型健全性（Pragmatic Type Soundness）**：暗黙の型変換、未検査のキャスト、暗黙の `null` / `undefined` を持たず、すべての値・コンテキスト（`Ask`）・検査例外（`Throw`）に正確な静的型を付与する。ファイル直下のトップレベル実行における未処理の例外や未待機の `Task` を過剰に禁止するのではなく、関数・式で値や例外をハンドリングしようとした際に常に正しい型で安全に実装できることを保証する。
 * **単一化ベースの明示的な型推論**：暗黙の部分型付け（Subtyping）を持たず、パラメトリック多相と行多相（Row Polymorphism）の単一化（Unification）によって型を決定する。モジュール境界となる関数シグネチャは型を明示し、関数本体では局所型推論を行う。
 * **単一言語によるコンパイル時計算**：型変換専用のメタ言語やマクロ構文を持たず、制限されたコンパイル時評価（`comptime`）と通常の制御構文によって型走査とコード生成を行う。
 * **ゼロコスト消去とJavaScript親和性**：型注釈、行変数、不透明型はコンパイル時に完全消去され、大規模なランタイムを必要としない人間可読なJavaScriptコードを1ファイル1モジュールで出力する。
@@ -216,12 +216,12 @@ Yuzuは呼び出し時にそのまま透過伝播するエフェクト（環境�
 * **自動合流**：関数内で複数のエフェクト付き関数を呼び出すと、要求されるエフェクトが自動的に合成される。`Ask<{ db: Db }>` と `Ask<{ clock: Clock }>` を呼ぶ関数は `Ask<{ db: Db, clock: Clock }>` を要求する。
 * **エラーの部分捕捉**：`try ... catch` で捕捉されたタグだけが `Throw` のバリアント型から除去され、すべてのタグを捕捉すると `Throw` エフェクト自体が消去される。
 * **コンテキストの提供**：`provide { db: realDb } { expr }` により、提供されたフィールドが `Ask` のレコード行から消去され、すべて満たされた時点で `Ask` エフェクト自体が消去される。
-* **上限宣言とエントリーポイント**：関数シグネチャの `Ask<R>` および `Throw<E>` は上限宣言（本体から推論されるエフェクト ⊆ 宣言エフェクト）として許容される。到達不能な `catch` 腕および明らかに不要な宣言タグは警告として報告される。また、ファイル直下の公開エントリーポイント（`pub fn main` / `pub async fn main`）では未宣言の `Throw` を許容する（通常関数では引き続き `Throw<E>` を静的に追跡し、呼び出し側の `try ... catch` に正確なエラー型を提供する）。
+* **上限宣言とトップレベル実行**：関数シグネチャの `Ask<R>` および `Throw<E>` は上限宣言（本体から推論されるエフェクト ⊆ 宣言エフェクト）として許容される。到達不能な `catch` 腕および明らかに不要な宣言タグは警告として報告される。すべての関数（`main` を含む）は `Throw<E>` を静的に追跡する。一方、ファイル直下（モジュールルート）に記述されたトップレベル文では、`try ... catch` なしの未処理 `Throw` を許容する（`Ask` には引き続き `provide` が必須）。特別なエントリーポイント関数は設けず、トップレベルで関数を呼び出したときにモジュール読み込み・実行時にそのまま実行される。
 
 ### 5.2 非同期関数（`async fn`）・`Task<T, E>`
 
 * **非同期関数の定義と呼び出し**：`async fn name(...) -> T ! { Ask<R>, Throw<E> }`（無名クロージャは `async (x) => ...`）を呼び出すと、その場で `Ask<R>` コンテキストを解決して実行を開始し、完了を待たずに `Task<T, E>` 型のハンドルを返す（`Throw` を持たない場合は `Task<T, Never>` となる）。
-* **待機（`await`）**：`await task` は `Task<T, E>` の完了まで処理を中断して結果 `T` を取り出し、`E` が `Never` でない場合は現在のスコープの `Throw` エフェクトへ `E` を合流させる。`await` は `async fn` または `async` クロージャの内部でのみ使用できる。
+* **待機（`await`）**：`await task` は `Task<T, E>` の完了まで処理を中断して結果 `T` を取り出し、`E` が `Never` でない場合は現在のスコープの `Throw` エフェクトへ `E` を合流させる。`await` は `async fn`、`async` クロージャ、およびファイル直下のトップレベル文（ES Modules の top-level `await`）で使用できる。
 * **並行実行とバックグラウンド実行**：`Task<T, E>` 値は通常の第一級値として扱え、未消費のまま破棄してもコンパイルエラーにはならない（完了を待たないバックグラウンド処理は `async fn` の直接呼び出しや `(async () => { ... })()` で記述する）。同一 `Task` 変数を複数回 `await` することも合法である。複数のタスクを一括待機する関数として `std:async` が `Async::all<T, E>(tasks: Array<Task<T, E>>) -> Task<Array<T>, E>` 等を提供する。
 
 ```rust
@@ -515,7 +515,14 @@ pub async fn handlePostOrder(rawBody: String) -> HttpResponse
 ## 11. 形式文法要約（EBNF）
 
 ```ebnf
-ModuleFile      = { Item } ;
+ModuleFile      = { Item | TopLevelStmt } ;
+
+TopLevelStmt    = LetStmt
+                | ForStmt
+                | WhileStmt
+                | ThrowStmt
+                | AssignStmt
+                | ExprStmt ;
 
 Item            = [ "pub" ] ( ModDecl | TypeDecl | OpaqueDecl | ConstDecl | FnDecl | UseDecl | ExternDecl )
                 | ExternBlock ;
@@ -564,16 +571,27 @@ VariantCase     = "#" Ident [ "(" Type ")" ] ;
 PathType        = Ident { "::" Ident } ;
 
 Block           = "{" { Stmt } [ Expr ] "}" ;
-Stmt            = "let" [ "mut" ] Pattern [ ":" Type ] "=" Expr ";"
-                | "const" Ident ":" Type "=" Expr ";"
-                | Ident "=" Expr ";"
-                | [ "comptime" ] "for" Pattern "in" Expr Block
-                | "while" Expr Block
-                | "return" [ Expr ] ";"
-                | "throw" Expr ";"
-                | "break" ";"
-                | "continue" ";"
+Stmt            = LetStmt
+                | ConstDecl
+                | AssignStmt
+                | ForStmt
+                | WhileStmt
+                | ReturnStmt
+                | ThrowStmt
+                | BreakStmt
+                | ContinueStmt
+                | ExprStmt ;
+LetStmt         = "let" [ "mut" ] Pattern [ ":" Type ] "=" Expr ";" ;
+AssignStmt      = Ident "=" Expr ";" ;
+ForStmt         = [ "comptime" ] "for" Pattern "in" Expr Block ;
+WhileStmt       = "while" Expr Block ;
+ReturnStmt      = "return" [ Expr ] ";" ;
+ThrowStmt       = "throw" Expr ";" ;
+BreakStmt       = "break" ";" ;
+ContinueStmt    = "continue" ";" ;
+ExprStmt        = BlockLikeExpr [ ";" ]
                 | Expr ";" ;
+BlockLikeExpr   = Block | IfExpr | MatchExpr | TryExpr | ProvideExpr ;
 
 Expr            = PipeExpr ;
 PipeExpr        = OrExpr { "|>" PipeTarget } ;

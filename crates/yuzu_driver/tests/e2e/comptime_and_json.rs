@@ -762,7 +762,7 @@ pub fn main() -> {
   arrLen: Int,
   arrSum: Int,
   dictHit: Int,
-} {
+} ! { Throw<[#InvalidJson | #TypeMismatch(String)]> } {
   let k = ApiKey::make("super-secret");
   let info = ApiKey::selfInspect(k);
 

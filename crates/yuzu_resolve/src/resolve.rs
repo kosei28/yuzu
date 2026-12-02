@@ -106,6 +106,17 @@ impl FileResolver<'_> {
         }
     }
 
+    pub(crate) fn resolve_root_stmts(&mut self, stmts: &[StmtId]) {
+        if stmts.is_empty() {
+            return;
+        }
+        self.with_local_scope(|r| {
+            for &stmt_id in stmts {
+                r.resolve_stmt(stmt_id);
+            }
+        });
+    }
+
     pub(crate) fn resolve_items(&mut self, items: &[ItemId]) {
         for &item_id in items {
             let item = &self.hir.items[item_id];

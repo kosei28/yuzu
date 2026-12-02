@@ -16,7 +16,7 @@ impl Parser<'_> {
         self.with_restrictions(ExprRestrictions::UNRESTRICTED, |p| {
             while !p.at(SyntaxKind::R_BRACE) && !p.at_eof() {
                 let before = p.pos;
-                p.parse_stmt_or_tail_expr();
+                p.parse_stmt_or_tail_expr(true);
                 if p.pos == before {
                     let err = p.start();
                     p.error_at_current(ErrorCode::E0104, "unexpected token in block");
@@ -29,7 +29,7 @@ impl Parser<'_> {
         self.complete(m, SyntaxKind::BLOCK)
     }
 
-    fn parse_stmt_or_tail_expr(&mut self) {
+    pub(super) fn parse_stmt_or_tail_expr(&mut self, allow_tail_expr: bool) {
         match self.current() {
             SyntaxKind::KW_LET => {
                 let m = self.start();
@@ -112,16 +112,18 @@ impl Parser<'_> {
                     let stmt = self.precede(expr);
                     self.bump();
                     self.complete(stmt, SyntaxKind::EXPR_STMT);
-                } else if !self.at(SyntaxKind::R_BRACE) && !self.at_eof() {
+                } else if !allow_tail_expr || (!self.at(SyntaxKind::R_BRACE) && !self.at_eof()) {
                     let is_block_expr = self
                         .completed_kind(expr)
                         .is_some_and(SyntaxKind::is_block_like_expr);
                     let stmt = self.precede(expr);
                     if !is_block_expr {
-                        self.error_at_current(
-                            ErrorCode::E0104,
-                            "expected `;` or `}` after expression",
-                        );
+                        let msg = if allow_tail_expr {
+                            "expected `;` or `}` after expression"
+                        } else {
+                            "expected `;` after top-level expression"
+                        };
+                        self.error_at_current(ErrorCode::E0104, msg);
                     }
                     self.complete(stmt, SyntaxKind::EXPR_STMT);
                 }

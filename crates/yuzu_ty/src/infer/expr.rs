@@ -915,7 +915,7 @@ impl Checker<'_> {
                             self.state.diagnostics.push(
                                 Diagnostic::error(
                                     ErrorCode::E0420,
-                                    "`await` can only be used inside an `async` function or `async` closure",
+                                    "`await` can only be used inside an `async` function, `async` closure, or top-level statement",
                                 )
                                 .with_primary_label(span, "`await` outside async context"),
                             );
