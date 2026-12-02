@@ -1,28 +1,13 @@
-//! Embedded Yuzu standard library metadata and minimal JS runtime modules (`_std/*.mjs`).
-//!
-//! # Preconditions
-//! - Depends only on `yuzu_base`.
-//!
-//! # Postconditions
-//! - Provides zero-dependency ESM runtime helpers (`runtime.mjs`, `core.mjs`, `async.mjs`)
-//!   embedded directly into the compiler binary via `include_str!`.
+//! Yuzu standard library metadata and JS runtime module registry (`_std/*.mjs`).
 
 #![forbid(unsafe_code)]
 
-/// Minimal runtime helper module (`$yuzuEq`, `$yuzuSpawn`).
 pub const RUNTIME_MJS: &str = include_str!("../../../std/runtime/runtime.mjs");
-
-/// Core prelude runtime functions (`Int::div`, `Int::rem`, `String::len`, `String::contains`,
-/// `Array::get`, `Array::len`, `Dict::*`).
 pub const CORE_MJS: &str = include_str!("../../../std/runtime/core.mjs");
-
-/// Async runtime helpers (`Async::all`).
 pub const ASYNC_MJS: &str = include_str!("../../../std/runtime/async.mjs");
-
-/// JSON RFC 8259 bridge helpers (`Json::getStr`, `$yuzu_Json_parseRaw`, `$yuzu_Json_stringifyRaw`).
 pub const JSON_BRIDGE_MJS: &str = include_str!("../../../std/runtime/json_bridge.mjs");
 
-/// Standard library module identifiers importable via `from "std:<name>" use ...`.
+/// Standard library modules importable via `from "std:<name>" use ...`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StdModule {
     Prelude,
@@ -46,12 +31,10 @@ impl StdModule {
     }
 }
 
-/// Built-in standard library nominal/recursive types (beyond `std:prelude` primitives).
+/// Built-in standard library nominal/recursive types beyond `std:prelude` primitives.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum StdBuiltinType {
-    /// `std:ffi::Unknown` — opaque external JS value.
     Unknown,
-    /// `std:json::Value` — recursive JSON AST variant type.
     JsonValue,
 }
 
@@ -74,12 +57,65 @@ impl StdBuiltinType {
     }
 }
 
-/// Which `_std/*.mjs` runtime file exports a [`StdBuiltinFn`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// Runtime helper modules emitted under `<outDir>/_std/`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StdRuntimeFile {
+    Runtime,
     Core,
     Async,
     Json,
+}
+
+impl StdRuntimeFile {
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::Runtime, Self::Core, Self::Async, Self::Json]
+    }
+
+    #[must_use]
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Runtime => "runtime.mjs",
+            Self::Core => "core.mjs",
+            Self::Async => "async.mjs",
+            Self::Json => "json_bridge.mjs",
+        }
+    }
+
+    /// Runtime files imported directly by `self`.
+    #[must_use]
+    pub const fn deps(self) -> &'static [Self] {
+        match self {
+            Self::Runtime | Self::Core => &[],
+            Self::Async | Self::Json => &[Self::Runtime],
+        }
+    }
+}
+
+/// Expected argument count for a [`StdBuiltinFn`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinArity {
+    Exact(usize),
+    AtLeast(usize),
+}
+
+impl BuiltinArity {
+    #[must_use]
+    pub const fn matches(self, count: usize) -> bool {
+        match self {
+            Self::Exact(n) => count == n,
+            Self::AtLeast(min) => count >= min,
+        }
+    }
+}
+
+/// Declarative compile-time and runtime metadata for a [`StdBuiltinFn`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StdBuiltinMeta {
+    pub arity: BuiltinArity,
+    pub is_comptime_only: bool,
+    pub is_ctfe_pure: bool,
+    pub takes_type_arg0: bool,
 }
 
 /// Built-in standard library functions (runtime `_std/*.mjs` or compile-time `std:type`/`Compile`).
@@ -95,9 +131,7 @@ pub enum StdBuiltinFn {
     DictGet,
     DictSet,
     AsyncAll,
-    // Compile-time error reporting (prelude)
     CompileError,
-    // `std:type` compile-time reflection builtins
     TypeIsRecord,
     TypeFields,
     TypeIsVariant,
@@ -111,7 +145,6 @@ pub enum StdBuiltinFn {
     TypeIsPrimitive,
     TypeHasDecl,
     TypeCallDecl,
-    // `std:json` public & runtime bridge functions
     JsonDecode,
     JsonEncode,
     JsonGetStr,
@@ -125,7 +158,6 @@ pub enum StdBuiltinFn {
 }
 
 impl StdBuiltinFn {
-    /// Look up a `Module::member` prelude function.
     #[must_use]
     pub fn lookup(module: &str, member: &str) -> Option<Self> {
         Some(match (module, member) {
@@ -143,7 +175,6 @@ impl StdBuiltinFn {
         })
     }
 
-    /// Look up a member function inside an explicitly imported `std:*` module.
     #[must_use]
     pub fn lookup_in_std(module: StdModule, member: &str) -> Option<Self> {
         Some(match (module, member) {
@@ -168,31 +199,115 @@ impl StdBuiltinFn {
         })
     }
 
-    /// Returns `true` if this builtin is a compile-time-only intrinsic (never emitted to JS).
     #[must_use]
-    pub const fn is_comptime_only(self) -> bool {
-        matches!(
-            self,
-            Self::CompileError
-                | Self::TypeIsRecord
-                | Self::TypeFields
-                | Self::TypeIsVariant
-                | Self::TypeVariants
-                | Self::TypeIsOpaque
-                | Self::TypeIsOption
-                | Self::TypeInner
-                | Self::TypeIsArray
-                | Self::TypeIsTuple
-                | Self::TypeIsDict
-                | Self::TypeIsPrimitive
-                | Self::TypeHasDecl
-                | Self::TypeCallDecl
-                | Self::JsonDecode
-                | Self::JsonEncode
-        )
+    pub const fn meta(self) -> StdBuiltinMeta {
+        match self {
+            Self::IntDiv | Self::IntRem | Self::StringContains | Self::ArrayGet => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(2),
+                is_comptime_only: false,
+                is_ctfe_pure: true,
+                takes_type_arg0: false,
+            },
+            Self::StringLen | Self::ArrayLen => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(1),
+                is_comptime_only: false,
+                is_ctfe_pure: true,
+                takes_type_arg0: false,
+            },
+            Self::DictEmpty => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(0),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::DictGet => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(2),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::DictSet => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(3),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::AsyncAll => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(1),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::CompileError => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(1),
+                is_comptime_only: true,
+                is_ctfe_pure: true,
+                takes_type_arg0: false,
+            },
+            Self::TypeIsRecord
+            | Self::TypeFields
+            | Self::TypeIsVariant
+            | Self::TypeVariants
+            | Self::TypeIsOpaque
+            | Self::TypeIsOption
+            | Self::TypeInner
+            | Self::TypeIsArray
+            | Self::TypeIsTuple
+            | Self::TypeIsDict
+            | Self::TypeIsPrimitive => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(1),
+                is_comptime_only: true,
+                is_ctfe_pure: true,
+                takes_type_arg0: true,
+            },
+            Self::TypeHasDecl => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(2),
+                is_comptime_only: true,
+                is_ctfe_pure: true,
+                takes_type_arg0: true,
+            },
+            Self::TypeCallDecl => StdBuiltinMeta {
+                arity: BuiltinArity::AtLeast(2),
+                is_comptime_only: true,
+                is_ctfe_pure: true,
+                takes_type_arg0: true,
+            },
+            Self::JsonDecode | Self::JsonEncode => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(1),
+                is_comptime_only: true,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::JsonGetStr | Self::JsonArrPush => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(2),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::JsonParseRaw
+            | Self::JsonStringifyRaw
+            | Self::JsonIsSafeInt
+            | Self::JsonDictEntries
+            | Self::JsonDictFromEntries => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(1),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::JsonDictPut => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(3),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+        }
     }
 
-    /// Which `_std/*.mjs` module file backs this function.
+    #[must_use]
+    pub const fn is_comptime_only(self) -> bool {
+        self.meta().is_comptime_only
+    }
+
     #[must_use]
     pub const fn runtime_file(self) -> StdRuntimeFile {
         match self {
@@ -209,7 +324,6 @@ impl StdBuiltinFn {
         }
     }
 
-    /// Exported symbol name inside `_std/core.mjs`, `_std/async.mjs`, or `_std/json_bridge.mjs`.
     #[must_use]
     pub const fn js_export_name(self) -> &'static str {
         match self {
@@ -233,5 +347,48 @@ impl StdBuiltinFn {
             Self::JsonDictPut => "$yuzu_Json_dictPut",
             _ => "$yuzu_comptime_only",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_file_deps_and_names_are_consistent() {
+        assert_eq!(StdRuntimeFile::Runtime.file_name(), "runtime.mjs");
+        assert_eq!(StdRuntimeFile::Core.file_name(), "core.mjs");
+        assert_eq!(StdRuntimeFile::Async.file_name(), "async.mjs");
+        assert_eq!(StdRuntimeFile::Json.file_name(), "json_bridge.mjs");
+        assert!(
+            StdRuntimeFile::Async
+                .deps()
+                .contains(&StdRuntimeFile::Runtime)
+        );
+        assert!(
+            StdRuntimeFile::Json
+                .deps()
+                .contains(&StdRuntimeFile::Runtime)
+        );
+        assert!(StdRuntimeFile::Runtime.deps().is_empty());
+    }
+
+    #[test]
+    fn builtin_meta_matches_arity_and_ctfe_classification() {
+        assert!(StdBuiltinFn::TypeIsRecord.meta().takes_type_arg0);
+        assert_eq!(
+            StdBuiltinFn::TypeCallDecl.meta().arity,
+            BuiltinArity::AtLeast(2)
+        );
+        assert!(StdBuiltinFn::TypeCallDecl.meta().arity.matches(2));
+        assert!(StdBuiltinFn::TypeCallDecl.meta().arity.matches(4));
+        assert!(!StdBuiltinFn::TypeCallDecl.meta().arity.matches(1));
+        assert!(StdBuiltinFn::TypeCallDecl.is_comptime_only());
+        assert!(!StdBuiltinFn::IntDiv.is_comptime_only());
+        assert!(StdBuiltinFn::IntDiv.meta().is_ctfe_pure);
+        assert!(!StdBuiltinFn::DictEmpty.meta().is_ctfe_pure);
+        assert!(!StdBuiltinFn::DictGet.meta().is_ctfe_pure);
+        assert!(!StdBuiltinFn::DictSet.meta().is_ctfe_pure);
+        assert!(!StdBuiltinFn::AsyncAll.meta().is_ctfe_pure);
     }
 }

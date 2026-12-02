@@ -7301,18 +7301,19 @@ impl Checker<'_> {
                 },
                 _ => self.ctfe_value_mismatch_tir(ty, "Bool", span),
             },
-            ComptimeValue::Int(n) => {
-                const MAX_SAFE: i64 = 9_007_199_254_740_991;
-                match repr_kind {
-                    TyKind::Int if (-MAX_SAFE..=MAX_SAFE).contains(&n) => TirExpr {
+            ComptimeValue::Int(n) => match repr_kind {
+                TyKind::Int
+                    if (-yuzu_base::MAX_SAFE_INT..=yuzu_base::MAX_SAFE_INT).contains(&n) =>
+                {
+                    TirExpr {
                         ty,
                         span,
                         kind: TirExprKind::Literal(Literal::Int(n)),
-                    },
-                    TyKind::Int => self.ctfe_value_mismatch_tir(ty, "out-of-range Int", span),
-                    _ => self.ctfe_value_mismatch_tir(ty, "Int", span),
+                    }
                 }
-            }
+                TyKind::Int => self.ctfe_value_mismatch_tir(ty, "out-of-range Int", span),
+                _ => self.ctfe_value_mismatch_tir(ty, "Int", span),
+            },
             ComptimeValue::Float(f) => match repr_kind {
                 TyKind::Float => TirExpr {
                     ty,

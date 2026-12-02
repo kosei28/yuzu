@@ -1,11 +1,10 @@
 //! Core diagnostic structs and deterministic collector sink.
 
 use serde::{Deserialize, Serialize};
-use yuzu_base::Span;
+use yuzu_base::{Span, ice};
 
 use crate::ErrorCode;
 
-/// Severity level of a [`Diagnostic`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Severity {
     Error,
@@ -13,14 +12,12 @@ pub enum Severity {
     Note,
 }
 
-/// Visual emphasis of a [`Label`] attached to a source [`Span`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LabelStyle {
     Primary,
     Secondary,
 }
 
-/// Annotated span attached to a [`Diagnostic`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {
     pub span: Span,
@@ -28,7 +25,6 @@ pub struct Label {
     pub message: String,
 }
 
-/// Machine-applicable text replacement suggestion (for CLI hints and future LSP Quick Fix).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestion {
     pub span: Span,
@@ -36,7 +32,6 @@ pub struct Suggestion {
     pub message: String,
 }
 
-/// Presentation-independent compiler diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub code: ErrorCode,
@@ -48,33 +43,40 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    /// Construct a new error-severity [`Diagnostic`].
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            severity: code.severity(),
+            message: message.into(),
+            labels: Vec::new(),
+            notes: Vec::new(),
+            suggestions: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn error(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            severity: Severity::Error,
-            message: message.into(),
-            labels: Vec::new(),
-            notes: Vec::new(),
-            suggestions: Vec::new(),
+        if code.severity() != Severity::Error {
+            ice!(
+                "Diagnostic::error called with non-error code `{}`",
+                code.as_str()
+            );
         }
+        Self::new(code, message)
     }
 
-    /// Construct a new warning-severity [`Diagnostic`].
     #[must_use]
     pub fn warning(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            severity: Severity::Warning,
-            message: message.into(),
-            labels: Vec::new(),
-            notes: Vec::new(),
-            suggestions: Vec::new(),
+        if code.severity() != Severity::Warning {
+            ice!(
+                "Diagnostic::warning called with non-warning code `{}`",
+                code.as_str()
+            );
         }
+        Self::new(code, message)
     }
 
-    /// Attach a primary span label.
     #[must_use]
     pub fn with_primary_label(mut self, span: Span, message: impl Into<String>) -> Self {
         self.labels.push(Label {
@@ -85,7 +87,6 @@ impl Diagnostic {
         self
     }
 
-    /// Attach a secondary span label (e.g. defining module of an opaque type).
     #[must_use]
     pub fn with_secondary_label(mut self, span: Span, message: impl Into<String>) -> Self {
         self.labels.push(Label {
@@ -96,14 +97,12 @@ impl Diagnostic {
         self
     }
 
-    /// Attach an explanatory note.
     #[must_use]
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
         self
     }
 
-    /// Attach a machine-applicable fix suggestion.
     #[must_use]
     pub fn with_suggestion(
         mut self,
@@ -119,7 +118,7 @@ impl Diagnostic {
         self
     }
 
-    /// Return the primary span if present, else the first label span if any.
+    /// Return the primary label span if present, else the first label span if any.
     #[must_use]
     pub fn primary_span(&self) -> Option<Span> {
         self.labels
@@ -130,30 +129,25 @@ impl Diagnostic {
     }
 }
 
-/// Deterministic collector for diagnostics emitted across compiler phases.
 #[derive(Clone, Debug, Default)]
 pub struct DiagnosticSink {
     diagnostics: Vec<Diagnostic>,
 }
 
 impl DiagnosticSink {
-    /// Create a new empty [`DiagnosticSink`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record a diagnostic.
     pub fn push(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
     }
 
-    /// Append all diagnostics from another sink or iterator.
     pub fn extend<I: IntoIterator<Item = Diagnostic>>(&mut self, iter: I) {
         self.diagnostics.extend(iter);
     }
 
-    /// Return `true` if at least one error-severity diagnostic was emitted.
     #[must_use]
     pub fn has_errors(&self) -> bool {
         self.diagnostics
@@ -161,7 +155,6 @@ impl DiagnosticSink {
             .any(|d| d.severity == Severity::Error)
     }
 
-    /// Count error-severity diagnostics.
     #[must_use]
     pub fn error_count(&self) -> usize {
         self.diagnostics
@@ -170,7 +163,6 @@ impl DiagnosticSink {
             .count()
     }
 
-    /// Count warning-severity diagnostics.
     #[must_use]
     pub fn warning_count(&self) -> usize {
         self.diagnostics
@@ -179,13 +171,11 @@ impl DiagnosticSink {
             .count()
     }
 
-    /// Borrow all collected diagnostics.
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
 
-    /// Consume the sink and return all diagnostics.
     #[must_use]
     pub fn into_vec(self) -> Vec<Diagnostic> {
         self.diagnostics
@@ -223,19 +213,31 @@ mod tests {
                 .with_primary_label(Span::new(f0, TextRange::new(20.into(), 25.into())), "here"),
         );
         sink.push(
-            Diagnostic::warning(ErrorCode::W0420, "unused variable `x`")
-                .with_primary_label(Span::new(f0, TextRange::new(4.into(), 5.into())), "unused"),
+            Diagnostic::warning(ErrorCode::W0410, "unreachable arm")
+                .with_primary_label(Span::new(f0, TextRange::new(4.into(), 5.into())), "dead"),
         );
 
         sink.sort_deterministic();
         assert_eq!(sink.error_count(), 1);
         assert_eq!(sink.warning_count(), 1);
         assert!(sink.has_errors());
-        assert_eq!(sink.diagnostics()[0].code, ErrorCode::W0420);
+        assert_eq!(sink.diagnostics()[0].code, ErrorCode::W0410);
         assert_eq!(sink.diagnostics()[1].code, ErrorCode::E0310);
 
         let json = serde_json::to_string(sink.diagnostics()).unwrap();
         let round_trip: Vec<Diagnostic> = serde_json::from_str(&json).unwrap();
         assert_eq!(round_trip, sink.diagnostics());
+    }
+
+    #[test]
+    #[should_panic(expected = "ICE")]
+    fn error_constructor_rejects_warning_code() {
+        let _ = Diagnostic::error(ErrorCode::W0410, "invalid");
+    }
+
+    #[test]
+    #[should_panic(expected = "ICE")]
+    fn warning_constructor_rejects_error_code() {
+        let _ = Diagnostic::warning(ErrorCode::E0300, "invalid");
     }
 }

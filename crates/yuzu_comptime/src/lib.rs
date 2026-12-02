@@ -23,7 +23,7 @@ use yuzu_ty::{
     SpecializeReserve, SpecializedFnInfo, TyId, TyInterner, TyKind,
 };
 
-const MAX_SAFE_INT: i128 = 9_007_199_254_740_991;
+const MAX_SAFE_INT: i128 = yuzu_base::MAX_SAFE_INT as i128;
 const MAX_COMPTIME_VALUE_NODES: usize = 65_536;
 const MAX_COMPTIME_TOTAL_NODES: usize = 524_288;
 const SPECULATIVE_STEP_CAP: u64 = 10_000;
