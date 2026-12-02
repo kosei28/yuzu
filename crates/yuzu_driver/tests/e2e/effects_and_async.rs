@@ -366,13 +366,13 @@ async fn forwardPolyAsync<..E>(f: () -> Int ! { ..E }) -> Int ! { ..E } {
   await runPolyAsync(f)
 }
 
-const PROVIDE_ESC_CALL: Int = {
+fn provideEscCall() -> Int {
   let mut f: () -> Int = () => 0;
   provide { cb: () => PROVIDE_ESC_TARGET } {
     f = (perform Ask()).cb;
   };
   f()
-};
+}
 const PROVIDE_ESC_TARGET: Int = 93;
 
 pub async fn main() -> {
@@ -425,7 +425,7 @@ pub async fn main() -> {
     asyncRetAdapt,
     asyncDirectCoerce,
     forwardPoly,
-    provideEscForward: PROVIDE_ESC_CALL,
+    provideEscForward: provideEscCall(),
     invokeRunThunkAsk,
     invokeRunThunkPure,
   }

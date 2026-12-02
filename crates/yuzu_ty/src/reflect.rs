@@ -6,7 +6,7 @@
 use yuzu_base::{FxIndexSet, Interner, Span};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::Visibility;
-use yuzu_resolve::{DefId, DefKind, ResolvedProject, ScopeOwner, StdBuiltinFn};
+use yuzu_resolve::{DefId, DefKind, ModMember, ResolvedProject, ScopeOwner, StdBuiltinFn};
 
 use crate::comptime_api::ComptimeValue;
 use crate::ty::{HeadExpander, TyId, TyInterner, TyKind, extract_option_inner};
@@ -143,7 +143,7 @@ pub struct ReflectEnv<'a> {
     pub resolved: &'a ResolvedProject,
     pub tys: &'a mut TyInterner,
     pub interner: &'a Interner,
-    pub transparent_scopes: &'a FxIndexSet<ScopeOwner>,
+    pub caller_scopes: &'a FxIndexSet<ScopeOwner>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
 }
 
@@ -153,7 +153,45 @@ impl std::fmt::Debug for ReflectEnv<'_> {
     }
 }
 
-/// Look up a `pub fn <decl_name>` inside the defining module of an `opaque type` or `extern type`.
+/// Check whether `member` declared in `owner_scope` is lexically accessible from `caller_scopes`
+/// under normal Yuzu module visibility rules.
+#[must_use]
+pub fn is_decl_accessible_from(
+    resolved: &ResolvedProject,
+    owner_scope: ScopeOwner,
+    member: ModMember,
+    caller_scopes: &FxIndexSet<ScopeOwner>,
+) -> bool {
+    if caller_scopes.contains(&owner_scope) {
+        return true;
+    }
+    if member.visibility != Visibility::Public {
+        return false;
+    }
+    let mut cur = owner_scope;
+    loop {
+        match cur {
+            ScopeOwner::File(_) => {
+                return caller_scopes.contains(&cur)
+                    || resolved.public_defs.contains(&member.def_id);
+            }
+            ScopeOwner::InlineMod(mod_def_id) => {
+                let mod_def = &resolved.defs[mod_def_id.0 as usize];
+                let parent = mod_def.owner;
+                if caller_scopes.contains(&parent) {
+                    return true;
+                }
+                if mod_def.visibility != Visibility::Public {
+                    return resolved.public_defs.contains(&member.def_id);
+                }
+                cur = parent;
+            }
+        }
+    }
+}
+
+/// Look up an accessible function declaration `<decl_name>` inside the defining module of an
+/// `opaque type` or `extern type` relative to `env.caller_scopes`.
 pub fn resolve_type_decl(
     env: &mut ReflectEnv<'_>,
     target_ty: TyId,
@@ -194,10 +232,8 @@ pub fn resolve_type_decl(
 
     match member {
         Some(m)
-            if m.visibility == Visibility::Public
-                && matches!(m.kind, DefKind::Fn | DefKind::ExternFn)
-                && (env.transparent_scopes.contains(&owner_scope)
-                    || env.resolved.public_defs.contains(&m.def_id)) =>
+            if matches!(m.kind, DefKind::Fn | DefKind::ExternFn)
+                && is_decl_accessible_from(env.resolved, owner_scope, m, env.caller_scopes) =>
         {
             Some(m.def_id)
         }
@@ -206,12 +242,12 @@ pub fn resolve_type_decl(
                 Diagnostic::error(
                     ErrorCode::E0511,
                     format!(
-                        "declaration `{decl_name}` on target type is private or not publicly accessible"
+                        "declaration `{decl_name}` on target type is not accessible from this scope"
                     ),
                 )
                 .with_primary_label(
                     span,
-                    "cannot invoke non-public declaration via `Type::callDecl`",
+                    "cannot invoke inaccessible declaration via `Type::callDecl`",
                 )
                 .with_secondary_label(m.span, "defined here"),
             );
@@ -222,9 +258,7 @@ pub fn resolve_type_decl(
             env.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0511,
-                    format!(
-                        "declaration `pub fn {decl_name}` not found in defining module of `{ty_str}`"
-                    ),
+                    format!("declaration `{decl_name}` not found in defining module of `{ty_str}`"),
                 )
                 .with_primary_label(span, "missing declaration"),
             );

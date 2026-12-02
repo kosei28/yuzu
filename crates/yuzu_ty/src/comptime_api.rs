@@ -169,15 +169,16 @@ impl ComptimeEnv {
 /// Canonical cache key for on-demand specializations managed by `yuzu_ty`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SpecializeKey {
-    /// User-defined `fn<comptime T: type>(...)` specialized on concrete canonical type args per file.
-    UserFn(FileId, DefId, Vec<CanonTy>),
-    /// `Json::decode<T>(raw: String)` top-level entry wrapper per file and active visibility scope.
+    /// User-defined `fn<comptime T: type>(...)` specialized on concrete canonical type args per file
+    /// and caller-site reflection visibility scope.
+    UserFn(FileId, DefId, Vec<ScopeOwner>, Vec<CanonTy>),
+    /// `Json::decode<T>(raw: String)` top-level entry wrapper per file and caller-site visibility scope.
     JsonDecodeEntry(FileId, Vec<ScopeOwner>, CanonTy),
-    /// `Json::decodeValue<T>(v: Json::Value)` recursive worker per file and active visibility scope.
+    /// `Json::decodeValue<T>(v: Json::Value)` recursive worker per file and caller-site visibility scope.
     JsonDecodeValue(FileId, Vec<ScopeOwner>, CanonTy),
-    /// `Json::encode<T>(val: T) -> String` top-level entry wrapper per file and active visibility scope.
+    /// `Json::encode<T>(val: T) -> String` top-level entry wrapper per file and caller-site visibility scope.
     JsonEncodeEntry(FileId, Vec<ScopeOwner>, CanonTy),
-    /// `Json::encodeValue<T>(val: T) -> Json::Value` recursive worker per file and active visibility scope.
+    /// `Json::encodeValue<T>(val: T) -> Json::Value` recursive worker per file and caller-site visibility scope.
     JsonEncodeValue(FileId, Vec<ScopeOwner>, CanonTy),
 }
 
@@ -270,6 +271,7 @@ pub struct ComptimeHost<'a> {
     pub tys: &'a mut TyInterner,
     pub interner: &'a mut Interner,
     pub transparent_scopes: &'a FxIndexSet<ScopeOwner>,
+    pub reflect_caller_scopes: &'a FxIndexSet<ScopeOwner>,
     pub diagnostics: &'a mut Vec<Diagnostic>,
 }
 
@@ -281,6 +283,11 @@ impl std::fmt::Debug for ComptimeHost<'_> {
 
 /// Inversion-of-control trait implemented by `yuzu_comptime` and invoked on demand by `yuzu_ty`.
 pub trait ComptimeEngine {
+    /// Returns `false` only for [`NoopComptimeEngine`] used in standalone `yuzu_ty` unit tests.
+    fn is_attached(&self) -> bool {
+        true
+    }
+
     /// Evaluate a `comptime fn` (or pure `fn`) invocation `def_id(args...)` under fuel limits.
     fn eval_comptime_fn(
         &mut self,
@@ -299,18 +306,6 @@ pub trait ComptimeEngine {
         call_span: Span,
     ) -> Option<ComptimeValue>;
 
-    /// Speculatively evaluate a [`TirExpr`] (e.g. local `const`) without emitting diagnostics or
-    /// permanently draining global fuel/node budgets if evaluation fails.
-    fn eval_tir_speculative(
-        &mut self,
-        host: &mut ComptimeHost<'_>,
-        expr: &TirExpr,
-        env: &ComptimeEnv,
-        call_span: Span,
-    ) -> Option<ComptimeValue> {
-        self.eval_tir(host, expr, env, call_span)
-    }
-
     /// Charge one fuel step (e.g. for `comptime for` unrolling); returns `false` and emits `E0501` if exhausted.
     fn consume_fuel_step(&mut self, host: &mut ComptimeHost<'_>, span: Span) -> bool;
 
@@ -325,6 +320,9 @@ pub trait ComptimeEngine {
 pub struct NoopComptimeEngine;
 
 impl ComptimeEngine for NoopComptimeEngine {
+    fn is_attached(&self) -> bool {
+        false
+    }
     fn eval_comptime_fn(
         &mut self,
         host: &mut ComptimeHost<'_>,

@@ -13,7 +13,7 @@ use crate::ty::{
 };
 use crate::unify::UnifyCtx;
 
-use super::{AmbientEffects, BodyCtx, Checker};
+use super::{AmbientEffects, Checker};
 
 impl Checker<'_> {
     pub(crate) fn check_expr(&mut self, expr_id: ExprId, expected: TyId) -> TirExpr {
@@ -1930,21 +1930,10 @@ impl Checker<'_> {
                     (v, vty)
                 };
                 let tir_pat = self.bind_pat_ty(*pat, pat_ty, false);
-                if let TirPat::Ident(lid, _) = &tir_pat {
-                    if let Some(rabi) = self.expr_runtime_abi(&val_expr) {
-                        self.local_fn_abis.insert(*lid, rabi);
-                    }
-                    if !*is_mut && let TirExprKind::Literal(lit) = &val_expr.kind {
-                        let cv = match lit {
-                            Literal::Unit => ComptimeValue::Unit,
-                            Literal::Bool(b) => ComptimeValue::Bool(*b),
-                            Literal::Int(n) => ComptimeValue::Int(*n),
-                            Literal::Float(f) => ComptimeValue::Float(*f),
-                            Literal::BigInt(s) => ComptimeValue::BigInt(s.clone()),
-                            Literal::String(s) => ComptimeValue::String(s.clone()),
-                        };
-                        self.body.comptime_env.locals.insert(*lid, cv);
-                    }
+                if let TirPat::Ident(lid, _) = &tir_pat
+                    && let Some(rabi) = self.expr_runtime_abi(&val_expr)
+                {
+                    self.local_fn_abis.insert(*lid, rabi);
                 }
                 TirStmt::Let {
                     is_mut: *is_mut,
@@ -1956,11 +1945,11 @@ impl Checker<'_> {
                 let const_span = self.hir.source_map.stmt_span(stmt_id);
                 let exp = self.lower_type_expr(c.ty);
                 let diag_before = self.state.diagnostics.len();
-                let mut const_ctx = BodyCtx::new(self.body.transparent_scopes.clone());
+                let mut const_ctx = self.body.inherit_scopes();
                 const_ctx.current_param_lacks = self.body.current_param_lacks.clone();
                 const_ctx.comptime_env = self.body.comptime_env.clone();
                 const_ctx.in_comptime_fn_def = self.body.in_comptime_fn_def;
-                let (val, inner_ctx) = self.with_body_ctx(const_ctx, |this| {
+                let (mut val, inner_ctx) = self.with_body_ctx(const_ctx, |this| {
                     let v = this.check_expr(c.value, exp);
                     let _ = this.flush_ask_captures(true);
                     this.flush_throw_captures(true);
@@ -1985,9 +1974,14 @@ impl Checker<'_> {
                     self.local_tys.insert(lid, exp);
                     if !self.body.in_comptime_fn_def
                         && self.state.diagnostics.len() == diag_before
-                        && let Some(cv) = self.try_eval_comptime_tir_silent(&val, const_span)
+                        && self.comptime.is_attached()
                     {
-                        self.body.comptime_env.locals.insert(lid, cv);
+                        self.normalize_tir_expr(&mut val);
+                        if let Some(cv) = self.eval_comptime_tir(&val, const_span) {
+                            self.body.comptime_env.locals.insert(lid, cv.clone());
+                            val = self.comptime_value_to_tir(cv, exp, const_span);
+                            self.normalize_tir_expr(&mut val);
+                        }
                     }
                     TirStmt::Let {
                         is_mut: false,

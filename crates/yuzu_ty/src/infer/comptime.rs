@@ -5,12 +5,12 @@ use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::*;
 use yuzu_resolve::{DefId, LocalId, Res, StdBuiltinFn};
 
-use crate::comptime_api::{ComptimeHost, ComptimeValue};
+use crate::comptime_api::ComptimeValue;
 use crate::reflect::{eval_type_fields, eval_type_inner, eval_type_variants};
 use crate::tir::*;
 use crate::ty::{EffectRow, RecordRow, RowTail, TyId, TyKind, VariantRow};
 
-use super::{BodyCtx, Checker};
+use super::Checker;
 
 impl Checker<'_> {
     pub(super) fn eval_comptime_tir(
@@ -21,32 +21,6 @@ impl Checker<'_> {
         self.ensure_tir_deps_checked(expr);
         let env = self.body.comptime_env.clone();
         self.with_comptime(|comptime, host| comptime.eval_tir(host, expr, &env, call_span))
-    }
-
-    pub(super) fn try_eval_comptime_tir_silent(
-        &mut self,
-        expr: &TirExpr,
-        call_span: Span,
-    ) -> Option<ComptimeValue> {
-        self.ensure_tir_deps_checked(expr);
-        let mut scratch_diags = Vec::new();
-        let mut host = ComptimeHost {
-            tir_fns: &self.state.ctfe_fns,
-            tir_consts: &self.state.ctfe_consts,
-            def_tys: &self.state.def_tys,
-            resolved: self.resolved,
-            tys: &mut self.state.tys,
-            interner: self.interner,
-            transparent_scopes: &self.body.transparent_scopes,
-            diagnostics: &mut scratch_diags,
-        };
-        let val = self.comptime.eval_tir_speculative(
-            &mut host,
-            expr,
-            &self.body.comptime_env,
-            call_span,
-        )?;
-        scratch_diags.is_empty().then_some(val)
     }
 
     pub(super) fn try_eval_comptime_type_val(&mut self, expr_id: ExprId) -> Option<TyId> {
@@ -614,7 +588,7 @@ impl Checker<'_> {
     ) -> Option<TirExpr> {
         let expr_span = self.hir.source_map.expr_span(expr_id);
         let diag_before = self.state.diagnostics.len();
-        let mut pure_ctx = BodyCtx::new(self.body.transparent_scopes.clone());
+        let mut pure_ctx = self.body.inherit_scopes();
         pure_ctx.current_param_lacks = self.body.current_param_lacks.clone();
         pure_ctx.comptime_env = self.body.comptime_env.clone();
         pure_ctx.in_comptime_fn_def = true;

@@ -105,7 +105,7 @@ impl Checker<'_> {
         let canon = self.require_exact_canon_ty(target_ty, span)?;
         let key = SpecializeKey::JsonEncodeEntry(
             self.output_file,
-            self.sorted_transparent_scopes(),
+            self.sorted_reflect_caller_scopes(),
             canon,
         );
         let reserved = self.reserve_specialization(&key, span);
@@ -178,7 +178,7 @@ impl Checker<'_> {
         let canon = self.require_exact_canon_ty(target_ty, span)?;
         let key = SpecializeKey::JsonEncodeValue(
             self.output_file,
-            self.sorted_transparent_scopes(),
+            self.sorted_reflect_caller_scopes(),
             canon,
         );
         let reserved = self.reserve_specialization(&key, span);
@@ -298,10 +298,10 @@ impl Checker<'_> {
                     Diagnostic::error(
                         ErrorCode::E0502,
                         format!(
-                            "opaque type `{oname}` does not define `pub fn toJson(v: {oname}) -> Json::Value`"
+                            "opaque type `{oname}` does not have an accessible `toJson(v: {oname}) -> Json::Value`"
                         ),
                     )
-                    .with_primary_label(span, "missing `toJson` for opaque type"),
+                    .with_primary_label(span, "missing accessible `toJson` for opaque type"),
                 );
                 return None;
             };
@@ -311,7 +311,7 @@ impl Checker<'_> {
                 self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0502,
-                        "`toJson` must be a runtime `pub fn`, not a `comptime` function",
+                        "`toJson` must be a runtime `fn`, not a `comptime` function",
                     )
                     .with_primary_label(
                         span,

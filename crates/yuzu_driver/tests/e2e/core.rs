@@ -825,7 +825,7 @@ fn localShadowPrim<comptime S: type>(v: Int) -> Int {
   x + 1
 }
 
-fn localShadowTypeParam<T, comptime U: type>(_v: T, n: Int) -> Int {
+fn localShadowTypeParam<comptime U: type, T>(_v: T, n: Int) -> Int {
   let T = Type::inner(U);
   let x: T = n;
   x + 2
@@ -889,7 +889,7 @@ pub fn main() -> {
     fallbackZ: OuterUseFallback::getZ(),
     shadowPrimMod: ShadowPrim::addShadowed(3, 4),
     shadowPrimLocal: localShadowPrim<Option<Int>>(19),
-    shadowTypeParamLocal: localShadowTypeParam<String, Option<Int>>("ignored", 23),
+    shadowTypeParamLocal: localShadowTypeParam<Option<Int>, String>("ignored", 23),
     blockNegTrue: blockThenUnaryNeg(true, 4),
     blockNegFalse: blockThenUnaryNeg(false, 4),
     matchClosure: matchTypedBraceClosure(),

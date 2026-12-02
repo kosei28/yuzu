@@ -1,4 +1,7 @@
-use crate::common::run_yuzu_e2e;
+use std::fs;
+
+use crate::common::{TestTempDir, run_mjs_main, run_yuzu_e2e};
+use yuzu_driver::build_file;
 
 #[test]
 fn e2e_comptime_ctfe_reflection_and_json_roundtrip_execute_on_nodejs()
@@ -776,9 +779,9 @@ pub fn main() -> {
   let localConstBranch = comptime if SCALED == 8 { 80 } else { 0 };
   let localConstCtfe = doubleCt(SCALED);
 
-  // Transparent local const, dead-branch const isolation, and forward `Type::callDecl`.
+  // Transparent local const, pruned `comptime if false` const isolation, and forward `Type::callDecl`.
   let opaqueLocalConst = LocalConstOpaque::testTransparentConst();
-  if false {
+  comptime if false {
     const DEAD: Int = spinForever();
     let _ = DEAD;
   }
@@ -1079,5 +1082,217 @@ pub async fn main() -> {
     assert_eq!(res["spawnedAsyncErr"], 33);
     assert_eq!(res["optChainNull"], true);
     assert_eq!(res["intListMismatch"], true);
+    Ok(())
+}
+
+#[test]
+fn e2e_explicit_pure_spec_recursion_and_external_library_reflection_visibility()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TestTempDir::new("ext_lib_reflection_visibility")?;
+    let src_dir = tmp.join("src");
+    let out_dir = tmp.join("dist");
+    fs::create_dir_all(&src_dir)?;
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "ext-lib-reflect", "version": "0.1.0", "srcDir": "src", "outDir": "dist" }"#,
+    )?;
+
+    // External library implementing a custom decoder using `std:type`, identical in visibility
+    // semantics to `std:json`, plus recursive explicitly-pure `! {}` specialized templates.
+    fs::write(
+        src_dir.join("codec.yuzu"),
+        r#"
+from "std:type" use Type;
+
+pub fn decodeWith<comptime T: type>(n: Int) -> T {
+  comptime if Type::hasDecl(T, "fromInt") {
+    Type::callDecl(T, "fromInt", n)
+  } else {
+    Compile::error("no accessible fromInt declaration")
+  }
+}
+
+pub fn hasHook<comptime T: type>() -> Bool {
+  comptime if Type::hasDecl(T, "fromInt") { true } else { false }
+}
+
+pub fn recPureViaClosure<comptime T: type>(n: Int) -> Int ! {} {
+  if n <= 0 {
+    0
+  } else {
+    let step = () ! {} => recPureViaClosure<T>(n - 1);
+    n + step()
+  }
+}
+
+pub async fn recPureAsync<comptime T: type>(n: Int) -> Int ! {} {
+  if n <= 0 {
+    0
+  } else {
+    n + (await recPureAsync<T>(n - 1))
+  }
+}
+"#,
+    )?;
+
+    fs::write(
+        src_dir.join("models.yuzu"),
+        r#"
+from "std:json" use Json;
+
+pub mod PublicToken {
+  pub opaque type T = Int;
+  pub fn fromInt(n: Int) -> T { n + 100 }
+  pub fn parseJson(v: Json::Value) -> T ! { Throw<[#Bad]> } {
+    match v {
+      #Num(_) => 100,
+      _ => throw #Bad,
+    }
+  }
+  pub fn get(t: T) -> Int { t }
+}
+
+mod HiddenToken {
+  pub opaque type T = Int;
+  pub fn fromInt(n: Int) -> T { n + 999 }
+  pub fn parseJson(v: Json::Value) -> T ! { Throw<[#Bad]> } {
+    match v {
+      #Num(_) => 999,
+      _ => throw #Bad,
+    }
+  }
+  pub fn get(t: T) -> Int { t }
+}
+
+pub use HiddenToken::{T as HiddenT, get as getHidden};
+"#,
+    )?;
+
+    fs::write(
+        src_dir.join("main.yuzu"),
+        r#"
+from "std:json" use Json;
+from "./codec.yuzu" use { decodeWith, hasHook, recPureViaClosure, recPureAsync };
+from "./models.yuzu" use { PublicToken, HiddenT };
+
+mod LocalPrivFn {
+  pub opaque type T = Int;
+  fn fromInt(n: Int) -> T { n * 3 }
+  fn parseJson(v: Json::Value) -> T ! { Throw<[#Bad]> } {
+    match v {
+      #Num(_) => 33,
+      _ => throw #Bad,
+    }
+  }
+  pub fn decodeInside() -> Int ! { Throw<[#InvalidJson | #Bad]> } {
+    let a: T = decodeWith<T>(7);
+    let b: T = Json::decode<T>("1");
+    a + b
+  }
+  pub fn hasInside() -> Bool {
+    hasHook<T>()
+  }
+}
+
+mod LocalPubFn {
+  pub opaque type T = Int;
+  pub fn fromInt(n: Int) -> T { n * 5 }
+  pub fn parseJson(v: Json::Value) -> T ! { Throw<[#Bad]> } {
+    match v {
+      #Num(_) => 55,
+      _ => throw #Bad,
+    }
+  }
+  pub fn get(t: T) -> Int { t }
+}
+
+pub async fn main() -> {
+  localPrivInside: Int,
+  localPrivHasInside: Bool,
+  localPrivHasOutside: Bool,
+  localPubOutside: Int,
+  crossPubCodec: Int,
+  crossPubJson: Int,
+  crossHiddenHas: Bool,
+  recPureClosure: Int,
+  recPureAsyncVal: Int,
+} ! { Throw<[#InvalidJson | #Bad]> } {
+  let localPrivInside = LocalPrivFn::decodeInside();
+  let localPrivHasInside = LocalPrivFn::hasInside();
+  let localPrivHasOutside = hasHook<LocalPrivFn::T>();
+
+  let lpA = LocalPubFn::get(decodeWith<LocalPubFn::T>(4));
+  let lpB = LocalPubFn::get(Json::decode<LocalPubFn::T>("1"));
+  let localPubOutside = lpA + lpB;
+
+  let crossPubCodec = PublicToken::get(decodeWith<PublicToken::T>(5));
+  let crossPubJson = PublicToken::get(Json::decode<PublicToken::T>("1"));
+  let crossHiddenHas = hasHook<HiddenT>();
+
+  let recPureClosure = recPureViaClosure<Int>(5);
+  let recPureAsyncVal = await recPureAsync<Int>(6);
+
+  {
+    localPrivInside,
+    localPrivHasInside,
+    localPrivHasOutside,
+    localPubOutside,
+    crossPubCodec,
+    crossPubJson,
+    crossHiddenHas,
+    recPureClosure,
+    recPureAsyncVal,
+  }
+}
+"#,
+    )?;
+
+    let (res, mjs_path) = build_file(&src_dir.join("main.yuzu"), &out_dir)?;
+    assert!(
+        !res.has_errors(),
+        "unexpected compile errors: {:?}",
+        res.diagnostics
+    );
+    let val = run_mjs_main(&mjs_path.ok_or("missing main.mjs")?)?;
+    assert_eq!(val["localPrivInside"], 54);
+    assert_eq!(val["localPrivHasInside"], true);
+    assert_eq!(val["localPrivHasOutside"], false);
+    assert_eq!(val["localPubOutside"], 75);
+    assert_eq!(val["crossPubCodec"], 105);
+    assert_eq!(val["crossPubJson"], 100);
+    assert_eq!(val["crossHiddenHas"], false);
+    assert_eq!(val["recPureClosure"], 15);
+    assert_eq!(val["recPureAsyncVal"], 21);
+
+    // Cross-file `Json::decode<HiddenT>` and `decodeWith<HiddenT>` MUST both fail because
+    // `HiddenToken` is a private `mod` in `models.yuzu`.
+    let bad_path = src_dir.join("bad_hidden.yuzu");
+    fs::write(
+        &bad_path,
+        r#"
+from "std:json" use Json;
+from "./codec.yuzu" use { decodeWith };
+from "./models.yuzu" use { HiddenT };
+
+pub fn badCodec() -> HiddenT {
+  decodeWith<HiddenT>(1)
+}
+
+pub fn badJson() -> HiddenT ! { Throw<[#InvalidJson | #Bad]> } {
+  Json::decode<HiddenT>("1")
+}
+"#,
+    )?;
+    let (bad_res, _) = build_file(&bad_path, &out_dir)?;
+    assert!(
+        bad_res
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == yuzu_diagnostics::ErrorCode::E0502)
+            .count()
+            >= 2,
+        "expected E0502 for both external codec and Json::decode on cross-file private mod: {:?}",
+        bad_res.diagnostics
+    );
     Ok(())
 }

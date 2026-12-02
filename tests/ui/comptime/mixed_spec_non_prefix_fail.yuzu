@@ -1,7 +1,7 @@
 // mode: check-fail
 
-// 1. Non-prefix `comptime T: type` cannot use comptime-only partial type arguments.
-fn non_prefix<..R, comptime T: type>(r: { ..R }, x: T) -> { ..R } {
+// 1. Non-prefix `comptime T: type` is rejected at declaration time (E0301).
+fn non_prefix<..R, comptime T: type>(r: { ..R }, x: T) -> { ..R } { //~ ERROR E0301
   let _ = x;
   r
 }

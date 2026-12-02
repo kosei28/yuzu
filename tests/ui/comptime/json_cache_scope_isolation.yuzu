@@ -2,22 +2,53 @@
 
 from "std:json" use Json;
 
-mod M {
-  pub opaque type Secret = String;
-  pub fn parseJson(v: Json::Value) -> Secret ! { Throw<[#Bad]> } {
+// 1. Private `fn parseJson` is accessible inside `mod PrivFn`, but NOT from outside in the same file.
+mod PrivFn {
+  pub opaque type Token = String;
+  fn parseJson(v: Json::Value) -> Token ! { Throw<[#Bad]> } {
     match v {
       #Str(s) => s,
       _ => { throw #Bad; },
     }
   }
 
-  pub fn inside() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
+  pub fn inside() -> Token ! { Throw<[#InvalidJson | #Bad]> } {
+    Json::decode<Token>("\"ok\"")
+  }
+}
+
+pub use PrivFn::Token;
+
+// 2. `pub fn parseJson` inside nested private `mod Inner` is accessible inside `Outer`,
+//    but NOT from file root outside `Outer`.
+mod Outer {
+  mod Inner {
+    pub opaque type Secret = String;
+    pub fn parseJson(v: Json::Value) -> Secret ! { Throw<[#Bad]> } {
+      match v {
+        #Str(s) => s,
+        _ => { throw #Bad; },
+      }
+    }
+
+    pub fn inside() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
+      Json::decode<Secret>("\"ok\"")
+    }
+  }
+
+  pub use Inner::Secret;
+
+  pub fn fromOuter() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
     Json::decode<Secret>("\"ok\"")
   }
 }
 
-pub use M::Secret;
+pub use Outer::Secret;
 
-pub fn outside() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
+pub fn outsidePrivFn() -> Token ! { Throw<[#InvalidJson | #Bad]> } {
+  Json::decode<Token>("\"forged\"") //~ ERROR E0502
+}
+
+pub fn outsideNestedMod() -> Secret ! { Throw<[#InvalidJson | #Bad]> } {
   Json::decode<Secret>("\"forged\"") //~ ERROR E0502
 }
