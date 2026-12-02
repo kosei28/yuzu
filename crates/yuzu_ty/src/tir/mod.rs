@@ -1,11 +1,21 @@
 //! Typed Intermediate Representation (TIR) consumed by analysis and JS codegen.
 
+pub mod builder;
+pub mod visit;
+
 use yuzu_base::{FileId, FxIndexMap, Span, Symbol};
 use yuzu_diagnostics::Diagnostic;
 use yuzu_hir::{Literal, Visibility};
 use yuzu_resolve::{DefId, LocalId, ScopeOwner, StdBuiltinFn};
 
 use crate::ty::{EffectAbi, TyId, TyInterner};
+
+pub use builder::TirBuilder;
+pub use visit::{
+    TirMutVisitor, TirVisitor, walk_expr, walk_expr_mut, walk_fn, walk_fn_mut, walk_item,
+    walk_item_mut, walk_match_arm, walk_match_arm_mut, walk_pat, walk_pat_mut, walk_stmt,
+    walk_stmt_mut,
+};
 
 /// Public value/module re-export (`pub use ...` or `pub from "..." use ...`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -1619,9 +1619,11 @@ impl Checker<'_> {
     }
 
     fn expand_head(&mut self, ty: TyId) -> TyId {
-        let r = self.unify.resolve(&self.state.tys, ty);
-        let exp = self.state.tys.expand_head(r, &self.transparent_scopes);
-        self.unify.resolve(&self.state.tys, exp)
+        crate::ty::HeadExpander::transparent(&self.transparent_scopes).expand(
+            &mut self.state.tys,
+            &self.unify,
+            ty,
+        )
     }
 
     pub(crate) fn unify(&mut self, expected: TyId, actual: TyId, span: Span) {

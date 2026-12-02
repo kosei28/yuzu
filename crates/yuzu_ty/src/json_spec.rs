@@ -2193,35 +2193,10 @@ impl Checker<'_> {
         id
     }
 
-    fn extract_option_inner(&mut self, mut ty: TyId) -> Option<TyId> {
-        for _ in 0..64 {
-            match self.state.tys.get(ty).clone() {
-                TyKind::Alias { def_id, .. } if def_id == JSON_VALUE_DEF_ID => return None,
-                TyKind::Alias { def_id, args } => {
-                    let info = self.state.tys.alias_defs.get(&def_id).cloned()?;
-                    ty = self
-                        .state
-                        .tys
-                        .substitute(info.target, &info.type_params, &args);
-                }
-                _ => break,
-            }
-        }
-        let TyKind::Variant(row) = self.state.tys.get(ty) else {
-            return None;
-        };
-        if row.tail != RowTail::Closed || row.cases.len() != 2 {
-            return None;
-        }
-        let some = self.interner.lookup("Some")?;
-        let none = self.interner.lookup("None")?;
-        if !matches!(row.cases.get(&none), Some(None)) {
-            return None;
-        }
-        match row.cases.get(&some) {
-            Some(Some(inner)) => Some(*inner),
-            _ => None,
-        }
+    fn extract_option_inner(&mut self, ty: TyId) -> Option<TyId> {
+        let head =
+            crate::ty::HeadExpander::aliases_except_json().expand_static(&mut self.state.tys, ty);
+        crate::ty::extract_option_inner(&self.state.tys, self.interner, head)
     }
 
     fn add_type_mismatch_throw(&mut self, eff: &mut EffectRow, span: Span) {

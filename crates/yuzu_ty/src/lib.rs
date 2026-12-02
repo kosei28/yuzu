@@ -30,10 +30,12 @@ pub use infer::{
 pub use tir::*;
 pub use ty::{
     AliasDefInfo, CanonArg, CanonRecordRow, CanonTy, CanonVariantRow, EffVarId, EffectAbi,
-    EffectRow, EffectTail, GenericArg, JSON_VALUE_DEF_ID, OpaqueDefInfo, RecordRow, RowKind,
-    RowTail, RowVarId, TyId, TyInterner, TyKind, TyVarId, VariantRow,
+    EffectRow, EffectTail, GenericArg, HeadExpander, JSON_VALUE_DEF_ID, NoopResolver,
+    NormalizeFolder, OpaqueDefInfo, RecordRow, RowKind, RowTail, RowVarId, TyFolder, TyId,
+    TyInterner, TyKind, TyResolver, TyVarId, TyVisitor, TypeSubstituter, VariantRow,
+    extract_option_inner,
 };
-pub use unify::{UnifyCtx, UnifyTable};
+pub use unify::{RowLacksConflict, UnifyCtx, UnifyTable, VarSnapshot};
 pub use yuzu_resolve::{
     DefId, LocalId, ScopeOwner, StdBuiltinFn, StdBuiltinType, StdModule, StdRuntimeFile,
     TypeParamId,
