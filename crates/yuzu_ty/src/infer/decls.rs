@@ -1,9 +1,9 @@
 //! Declaration collection, guarded recursion validation, signature lowering, and top-level item checking.
 
-use yuzu_base::{FxIndexMap, Span, Symbol, fx_index_map, fx_index_set};
+use yuzu_base::{FxIndexMap, FxIndexSet, Span, Symbol, fx_index_map, fx_index_set};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 use yuzu_hir::*;
-use yuzu_resolve::{DefId, DefKind, LocalId, PrimTy, Res, ScopeOwner};
+use yuzu_resolve::{DefId, DefKind, LocalId, PrimTy, Res, ScopeOwner, TypeParamId};
 
 use crate::abi::FnScheme;
 use crate::tir::*;
@@ -315,20 +315,33 @@ impl Checker<'_> {
     }
 
     pub(super) fn collect_signatures(&mut self, items: &[ItemId]) {
+        // Pass 1: lower all `TypeAlias` and `OpaqueType` targets across the entire file first,
+        // then solve their formal row-parameter constraints to a monotone fixpoint so Pass 2
+        // (`Const`/`Fn`/`ExternBlock`) never observes placeholder `TyKind::Error` targets or
+        // missing row-kind metadata regardless of declaration order.
+        let mut type_defs: Vec<(DefId, Span)> = Vec::new();
+        self.collect_type_def_targets(items, &mut type_defs);
+        self.solve_type_row_constraints_fixpoint(&type_defs);
+        // Pass 2: lower `Const`, `Fn`, and `ExternBlock` signatures.
+        self.collect_value_signatures(items);
+    }
+
+    fn collect_type_def_targets(&mut self, items: &[ItemId], type_defs: &mut Vec<(DefId, Span)>) {
         for &item_id in items {
             match &self.hir.items[item_id].kind {
                 ItemKind::Mod(m) => {
                     if let Some(&mod_def) = self.rf.item_defs.get(&item_id) {
                         self.with_transparent_scope(ScopeOwner::InlineMod(mod_def), |this| {
-                            this.collect_signatures(&m.items);
+                            this.collect_type_def_targets(&m.items, type_defs);
                         });
                     } else {
-                        self.collect_signatures(&m.items);
+                        self.collect_type_def_targets(&m.items, type_defs);
                     }
                 }
                 ItemKind::TypeAlias(_) => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
-                        self.resolve_alias_target(def_id);
+                        let _ = self.resolve_alias_target(def_id);
+                        type_defs.push((def_id, self.hir.source_map.item_span(item_id)));
                     }
                 }
                 ItemKind::OpaqueType(o) => {
@@ -341,8 +354,90 @@ impl Checker<'_> {
                         if let Some(info) = self.state.tys.opaque_defs.get_mut(&def_id) {
                             info.underlying = underlying;
                         }
+                        type_defs.push((def_id, self.hir.source_map.item_span(item_id)));
                     }
                 }
+                _ => {}
+            }
+        }
+    }
+
+    fn solve_type_row_constraints_fixpoint(&mut self, type_defs: &[(DefId, Span)]) {
+        if type_defs.is_empty() {
+            return;
+        }
+        // Each param moves strictly upward in the finite lattice `⊥ < {Rec, Var, Eff} < Var+Eff < ⊤`
+        // (`error_row_params`), guaranteeing convergence; record direct conflicts during solving so
+        // cyclic conflicting opaques emit E0300 once without oscillation.
+        let mut direct_conflicts: FxIndexMap<DefId, (Span, FxIndexSet<TypeParamId>)> =
+            fx_index_map();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(def_id, span) in type_defs {
+                let Some(target) = self
+                    .state
+                    .tys
+                    .alias_defs
+                    .get(&def_id)
+                    .map(|a| a.target)
+                    .or_else(|| {
+                        self.state
+                            .tys
+                            .opaque_defs
+                            .get(&def_id)
+                            .map(|o| o.underlying)
+                    })
+                else {
+                    continue;
+                };
+                let (next, conflicts) = self.collect_row_constraints_with_opts(target, span, false);
+                if !conflicts.is_empty() {
+                    direct_conflicts
+                        .entry(def_id)
+                        .or_insert_with(|| (span, fx_index_set()))
+                        .1
+                        .extend(conflicts);
+                }
+                let prev = self.state.type_row_constraints.get(&def_id);
+                if prev != Some(&next) {
+                    self.state.type_row_constraints.insert(def_id, next);
+                    changed = true;
+                }
+            }
+        }
+        for (_, (span, tps)) in direct_conflicts {
+            for tp in tps {
+                let name = self
+                    .interner
+                    .resolve(self.resolved.type_params[tp.0 as usize].name)
+                    .to_owned();
+                self.state.diagnostics.push(
+                    Diagnostic::error(
+                        ErrorCode::E0300,
+                        format!(
+                            "row parameter `..{name}` cannot be used with conflicting row kinds (record vs variant/effect)"
+                        ),
+                    )
+                    .with_primary_label(span, "conflicting row parameter kind"),
+                );
+            }
+        }
+    }
+
+    fn collect_value_signatures(&mut self, items: &[ItemId]) {
+        for &item_id in items {
+            match &self.hir.items[item_id].kind {
+                ItemKind::Mod(m) => {
+                    if let Some(&mod_def) = self.rf.item_defs.get(&item_id) {
+                        self.with_transparent_scope(ScopeOwner::InlineMod(mod_def), |this| {
+                            this.collect_value_signatures(&m.items);
+                        });
+                    } else {
+                        self.collect_value_signatures(&m.items);
+                    }
+                }
+                ItemKind::TypeAlias(_) | ItemKind::OpaqueType(_) => {}
                 ItemKind::Const(c) => {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
                         self.decls.same_file_item_by_def.insert(def_id, item_id);
@@ -416,26 +511,17 @@ impl Checker<'_> {
                                     .insert(def_id, (self.hir.file, item_id));
                             }
                         }
-                        let mut param_lacks = fx_index_map();
-                        let mut row_kinds = fx_index_map();
-                        let mut effect_params = fx_index_set();
-                        let mut container_effect_params = fx_index_set();
-                        self.collect_row_constraints(
-                            fn_ty,
-                            &mut param_lacks,
-                            &mut row_kinds,
-                            &mut effect_params,
-                            &mut container_effect_params,
-                        );
+                        let rc = self.collect_row_constraints(fn_ty, span);
                         self.state.fn_schemes.insert(
                             def_id,
                             FnScheme {
                                 ty: fn_ty,
                                 type_params,
-                                param_lacks,
-                                row_kinds,
-                                effect_params,
-                                container_effect_params,
+                                param_lacks: rc.param_lacks,
+                                row_kinds: rc.row_kinds,
+                                effect_params: rc.effect_params,
+                                container_effect_params: rc.container_effect_params,
+                                error_row_params: rc.error_row_params,
                                 runtime_abi,
                             },
                         );
@@ -470,26 +556,17 @@ impl Checker<'_> {
                                 .get(&def_id)
                                 .cloned()
                                 .unwrap_or_default();
-                            let mut param_lacks = fx_index_map();
-                            let mut row_kinds = fx_index_map();
-                            let mut effect_params = fx_index_set();
-                            let mut container_effect_params = fx_index_set();
-                            self.collect_row_constraints(
-                                fn_ty,
-                                &mut param_lacks,
-                                &mut row_kinds,
-                                &mut effect_params,
-                                &mut container_effect_params,
-                            );
+                            let rc = self.collect_row_constraints(fn_ty, span);
                             self.state.fn_schemes.insert(
                                 def_id,
                                 FnScheme {
                                     ty: fn_ty,
                                     type_params,
-                                    param_lacks,
-                                    row_kinds,
-                                    effect_params,
-                                    container_effect_params,
+                                    param_lacks: rc.param_lacks,
+                                    row_kinds: rc.row_kinds,
+                                    effect_params: rc.effect_params,
+                                    container_effect_params: rc.container_effect_params,
+                                    error_row_params: rc.error_row_params,
                                     runtime_abi,
                                 },
                             );
@@ -722,12 +799,11 @@ impl Checker<'_> {
             fn_init_ambient.known_ask_fields = self.unify.normalize_record_row(ask_row).fields;
         }
         let mut fn_ctx = BodyCtx::new(self.body.transparent_scopes.clone());
-        fn_ctx.current_param_lacks = self
-            .state
-            .fn_schemes
-            .get(&def_id)
-            .map(|s| s.param_lacks.clone())
-            .unwrap_or_else(fx_index_map);
+        if let Some(scheme) = self.state.fn_schemes.get(&def_id) {
+            fn_ctx.current_param_lacks = scheme.param_lacks.clone();
+            fn_ctx.current_row_kinds = scheme.row_kinds.clone();
+            fn_ctx.current_effect_params = scheme.effect_params.clone();
+        }
         fn_ctx.current_ret_ty = Some(ret_ty);
         fn_ctx.in_comptime_fn_def = f.kind == FnKind::Comptime;
         fn_ctx.ambient = fn_init_ambient;

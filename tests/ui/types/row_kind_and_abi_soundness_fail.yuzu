@@ -1,0 +1,166 @@
+// mode: check-fail
+
+// 1. Conflicting row parameter kinds (Record vs Variant / Effect) must be rejected.
+fn transmute<..R>(r1: { ..R }, v: [..R], r2: { ..R }) -> ({ ..R }, { ..R }) { //~ ERROR E0300
+  (r1, r2)
+}
+
+type BadAlias<..R> = ({ ..R }, [..R]); //~ ERROR E0300
+
+fn badRecordEffect<..R>(r: { ..R }) -> Int ! { ..R } { //~ ERROR E0300
+  let _ = r;
+  0
+}
+
+fn takeRec<..R>(r: { a: Int, ..R }) -> Int {
+  r.a
+}
+
+fn passVarToRec<..V>(v: [#Tag | ..V]) -> Int {
+  let _ = v;
+  takeRec<..V>({ a: 1 }) //~ ERROR E0300
+}
+
+// 2. Awaiting Task with non-variant (or non-transparent opaque) error type must fail E0402.
+pub mod ErrMod {
+  pub opaque type HiddenErr = [#Boom(String)];
+
+  pub async fn fail() -> Int ! { Throw<[#Boom(String)]> } {
+    throw #Boom("secret");
+  }
+
+  pub fn makeTask() -> Task<Int, HiddenErr> {
+    fail()
+  }
+}
+
+pub async fn magicOpaque<T>() -> T {
+  try {
+    let _ = await ErrMod::makeTask(); //~ ERROR E0402
+    await magicOpaque()
+  } catch e {
+    _ => e,
+  }
+}
+
+pub async fn dropStringErr(t: Task<Int, String>) -> Int {
+  await t //~ ERROR E0402
+}
+
+// 3. Late-linked chained `poly_tails` must validate conflicting `Ask` field types.
+fn needStr() -> Int ! { Ask<{ x: String }> } {
+  let { x } = perform Ask();
+  String::len(x)
+}
+
+fn addAskInt<..E>(cb: () -> Int ! { ..E }) -> () -> Int ! { Ask<{ x: Int }>, ..E } {
+  () => {
+    let { x } = perform Ask();
+    x + cb()
+  }
+}
+
+fn mkBox<..E>() -> ((() -> Int ! { ..E }) -> Unit, () -> Int ! { ..E }) {
+  let mut f: () -> Int ! { ..E } = () => 0;
+  ((g) => { f = g; }, () => f())
+}
+
+pub fn exploitPolyTails() -> Int ! { Ask<{ x: Int }> } {
+  let (set1, run1) = mkBox();
+  let (set2, run2) = mkBox();
+  let mut i = 0;
+  let mut out = 0;
+  while i < 2 {
+    out = run1(); //~ ERROR E0300
+    set1(addAskInt(run2));
+    set2(needStr);
+    i = i + 1;
+  }
+  out
+}
+
+// 4. Coinductive recursive function types must enforce Effect ABI at fn_depth >= 2.
+type PureRec = (Int) -> PureRec;
+type AskRec = (Int) -> AskRec ! { Ask<{ a: Int }> };
+
+fn pureStep(x: Int) -> PureRec {
+  let _ = x + 1;
+  pureStep
+}
+
+pub fn badRecursiveAbi() -> Int ! { Ask<{ a: Int }> } {
+  let g: AskRec = pureStep; //~ ERROR E0401
+  let _ = g(1);
+  0
+}
+
+// 5. OR-pattern bindings cannot unify `Pure` and `WithCtx` functions without an adapter.
+pub fn badOrPatAbi(
+  v: [#A((Int) -> Int ! { Ask<{ a: Int }> }) | #B((Int) -> Int)]
+) -> Int ! { Ask<{ a: Int }> } {
+  match v {
+    #A(f) | #B(f) => f(10), //~ ERROR E0401
+  }
+}
+
+// 6. Effect-parameterized type aliases must preserve distinct rigid effect row params.
+type Handler<..E> = (Int) -> Int ! { ..E };
+
+fn confuseHandlers<..F, ..G>(h: Handler<..F>) -> Handler<..G> {
+  h //~ ERROR E0401
+}
+
+// 7. Permuted recursive alias and conflicting opaque type must reject cleanly (no ICE).
+type Flip<..R, ..S> = { a: Int, next: [#End | #Next(Flip<..S, ..R>) | ..S], ..R }; //~ ERROR E0300
+
+fn takeFlip<..X, ..Y>(f: Flip<..X, ..Y>) -> Int {
+  let _ = f;
+  0
+}
+
+pub fn callFlip() -> Int {
+  takeFlip({ a: 1, next: #Next({ a: 2, next: #End, b: 3 }) })
+}
+
+opaque type BadOpaque<..R> = ([..R], { ..R }); //~ ERROR E0300
+
+fn takeBadOpaque<..R>(x: BadOpaque<..R>) -> Int {
+  let _ = x;
+  0
+}
+
+// 8. Recursive effect-parameterized alias must pin `..E` to WithCtx at fn_depth >= 2.
+type RecHandler<..E> = (Int) -> RecHandler<..E> ! { ..E };
+
+fn callRec<..F>(h: RecHandler<..F>) -> Int ! { ..F } {
+  let g = h(1);
+  let _ = g(2);
+  0
+}
+
+fn badCallRecWithPure() -> Int {
+  callRec(pureStep) //~ ERROR E0401
+}
+
+// 9. Dual Variant+Effect param through RecHandler must preserve Throw/Ask effects.
+fn runDual<..E>(err: [..E], h: RecHandler<..E>) -> Int ! { ..E } {
+  let _ = err;
+  let g = h(1);
+  let _ = g(2);
+  0
+}
+
+fn askRecStep(x: Int) -> AskRec ! { Ask<{ a: Int }> } {
+  let { a } = perform Ask();
+  let _ = x + a;
+  askRecStep
+}
+
+fn badPureCallerOfDual() -> Int {
+  runDual(#A, askRecStep) //~ ERROR E0401
+}
+
+// 10. Cyclic conflicting opaque types must terminate and report E0300.
+opaque type CycC<..R> = Array<CycA<..R>>;
+opaque type CycA<..R> = (CycB<..R>, () -> Int ! { ..R }); //~ ERROR E0300
+opaque type CycB<..R> = (CycC<..R>, { a: Int, ..R }); //~ ERROR E0300

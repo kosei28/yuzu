@@ -3,8 +3,8 @@
 use yuzu_base::Span;
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
 
-use crate::ty::{CanonTy, TyId, TyInterner};
-use crate::unify::UnifyTable;
+use crate::ty::{TyId, TyInterner};
+use crate::unify::{ActivePairKey, UnifyTable};
 
 const MAX_UNFOLD_DEPTH: u32 = 64;
 const COINDUCTIVE_EXACT_DEPTH: u32 = 64;
@@ -53,7 +53,7 @@ impl UnifyTable {
         b: TyId,
         span: Span,
         diagnostics: &mut Vec<Diagnostic>,
-    ) -> Option<Box<(CanonTy, CanonTy)>> {
+    ) -> Option<Box<ActivePairKey>> {
         if self.unfold_depth >= MAX_UNFOLD_DEPTH {
             diagnostics.push(
                 Diagnostic::error(
@@ -77,7 +77,8 @@ impl UnifyTable {
             );
             return None;
         };
-        let pair = (ca, cb);
+        let fn_bucket = u8::try_from(self.fn_depth.min(2)).unwrap_or(2);
+        let pair = (ca, cb, self.container_depth > 0, fn_bucket);
         // Directional check only (`actual <: expected` is asymmetric for contravariant fn params).
         if self.active_pairs.contains(&pair) {
             return None;

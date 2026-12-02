@@ -199,9 +199,19 @@ pub fn walk_generic_arg<V: TyVisitor, R: TyResolver>(
         GenericArg::Type(t) => visitor.visit_ty(tys, *t),
         GenericArg::RecordRow(r) => visitor.visit_record_row(tys, r),
         GenericArg::VariantRow(v) => visitor.visit_variant_row(tys, v),
+        GenericArg::EffectRow(e) => visitor.visit_effect_row(tys, e),
+        GenericArg::VariantAndEffect(v, e) => {
+            visitor.visit_variant_row(tys, v)?;
+            visitor.visit_effect_row(tys, e)
+        }
         GenericArg::RowTail(tail) => match resolver.resolve_row_tail_arg(*tail) {
             GenericArg::RecordRow(r) => visitor.visit_record_row(tys, &r),
             GenericArg::VariantRow(v) => visitor.visit_variant_row(tys, &v),
+            GenericArg::EffectRow(e) => visitor.visit_effect_row(tys, &e),
+            GenericArg::VariantAndEffect(v, e) => {
+                visitor.visit_variant_row(tys, &v)?;
+                visitor.visit_effect_row(tys, &e)
+            }
             GenericArg::RowTail(resolved_tail) => visitor.visit_row_tail(resolved_tail),
             GenericArg::Type(t) => visitor.visit_ty(tys, t),
         },
@@ -371,6 +381,11 @@ pub fn super_fold_generic_arg<F: TyFolder>(
         GenericArg::Type(t) => GenericArg::Type(folder.fold_ty(tys, t)),
         GenericArg::RecordRow(r) => GenericArg::RecordRow(folder.fold_record_row(tys, r)),
         GenericArg::VariantRow(v) => GenericArg::VariantRow(folder.fold_variant_row(tys, v)),
+        GenericArg::EffectRow(e) => GenericArg::EffectRow(folder.fold_effect_row(tys, e)),
+        GenericArg::VariantAndEffect(v, e) => GenericArg::VariantAndEffect(
+            folder.fold_variant_row(tys, v),
+            folder.fold_effect_row(tys, e),
+        ),
         GenericArg::RowTail(tail) => GenericArg::RowTail(tail),
     }
 }
@@ -464,12 +479,18 @@ impl TyFolder for TypeSubstituter<'_> {
                     } else {
                         GenericArg::RecordRow(sub.clone())
                     }
+                } else if let (Some(vsub), Some(esub)) =
+                    (self.var_map.get(&tp), self.eff_map.get(&tp))
+                {
+                    GenericArg::VariantAndEffect(vsub.clone(), esub.clone())
                 } else if let Some(sub) = self.var_map.get(&tp) {
                     if sub.cases.is_empty() {
                         GenericArg::RowTail(sub.tail)
                     } else {
                         GenericArg::VariantRow(sub.clone())
                     }
+                } else if let Some(sub) = self.eff_map.get(&tp) {
+                    GenericArg::EffectRow(sub.clone())
                 } else {
                     GenericArg::RowTail(RowTail::Param(tp))
                 }

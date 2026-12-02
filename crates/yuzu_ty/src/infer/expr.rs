@@ -289,7 +289,11 @@ impl Checker<'_> {
         // Directional bottom-type coercion: diverging (`Never`) expressions satisfy any expected type,
         // while non-`Never` expressions are NEVER silently coerced into `Never`!
         if !matches!(self.state.tys.get(expr_head), TyKind::Never) {
-            let expected_was_fn = matches!(self.state.tys.get(expected_head), TyKind::Fn { .. });
+            // Re-expand `expected_norm` after `synth_expr` so inference vars linked to a function
+            // type during subexpression checking still trigger `adapt_fn_expr`.
+            let expected_head_now = self.expand_head(expected_norm);
+            let expected_was_fn =
+                matches!(self.state.tys.get(expected_head_now), TyKind::Fn { .. });
             self.unify(expected_norm, expr.ty, span);
             // Compute the target ABI AFTER unification so unpinned effect inference variables
             // (`..?ev`) in `expected` reflect their resolved ABI instead of stale `Pure`.
@@ -1062,7 +1066,7 @@ impl Checker<'_> {
                 let expected_ret = ret_ty.map(|r_ann| self.lower_type_expr(r_ann));
                 let (tir_body, actual_effects) =
                     self.check_closure_body(*is_async, decl_eff_items, *body, expected_ret, span);
-                let norm_eff = self.unify.normalize_effect_row(&actual_effects);
+                let norm_eff = self.normalize_and_validate_effect_row(&actual_effects, span);
                 if let EffectTail::Infer(ev) = norm_eff.tail {
                     self.unify.pin_eff_var_with_ctx(ev);
                 }
@@ -1436,9 +1440,8 @@ impl Checker<'_> {
             let mut reported_eff_tail_conflict = false;
             let mut closure_performed_ask = closure_ambient.performed_ask_span;
             for (pt, pspan) in closure_ambient.poly_tails {
-                let resolved = self
-                    .unify
-                    .normalize_effect_row(&EffectRow::new(None, None, pt));
+                let resolved =
+                    self.normalize_and_validate_effect_row(&EffectRow::new(None, None, pt), pspan);
                 if let Some(ar) = resolved.ask {
                     closure_performed_ask.get_or_insert(pspan);
                     let rec = self.unify.normalize_record_row(&ar);
