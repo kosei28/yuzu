@@ -541,42 +541,59 @@ impl FileResolver<'_> {
             let item = &self.hir.items[item_id];
             match &item.kind {
                 ItemKind::Mod(m) => {
-                    let mod_def =
-                        self.alloc_def(DefKind::Mod, m.name, item_id, item.visibility, owner);
-                    self.collect_items(&m.items, ScopeOwner::InlineMod(mod_def));
+                    if let Some(name) = m.name {
+                        let mod_def =
+                            self.alloc_def(DefKind::Mod, name, item_id, item.visibility, owner);
+                        self.collect_items(&m.items, ScopeOwner::InlineMod(mod_def));
+                    }
                 }
                 ItemKind::Fn(f) => {
-                    let def_id =
-                        self.alloc_def(DefKind::Fn, f.name, item_id, item.visibility, owner);
-                    self.alloc_type_params(def_id, &f.type_params);
+                    if let Some(name) = f.name {
+                        let def_id =
+                            self.alloc_def(DefKind::Fn, name, item_id, item.visibility, owner);
+                        self.alloc_type_params(def_id, &f.sig.type_params);
+                    }
                 }
                 ItemKind::Const(c) => {
-                    self.alloc_def(DefKind::Const, c.name, item_id, item.visibility, owner);
+                    if let Some(name) = c.name {
+                        self.alloc_def(DefKind::Const, name, item_id, item.visibility, owner);
+                    }
                 }
                 ItemKind::TypeAlias(t) => {
-                    let def_id =
-                        self.alloc_def(DefKind::TypeAlias, t.name, item_id, item.visibility, owner);
-                    self.alloc_type_params(def_id, &t.type_params);
+                    if let Some(name) = t.name {
+                        let def_id = self.alloc_def(
+                            DefKind::TypeAlias,
+                            name,
+                            item_id,
+                            item.visibility,
+                            owner,
+                        );
+                        self.alloc_type_params(def_id, &t.type_params);
+                    }
                 }
                 ItemKind::OpaqueType(o) => {
-                    let def_id = self.alloc_def(
-                        DefKind::OpaqueType,
-                        o.name,
-                        item_id,
-                        item.visibility,
-                        owner,
-                    );
-                    self.alloc_type_params(def_id, &o.type_params);
+                    if let Some(name) = o.name {
+                        let def_id = self.alloc_def(
+                            DefKind::OpaqueType,
+                            name,
+                            item_id,
+                            item.visibility,
+                            owner,
+                        );
+                        self.alloc_type_params(def_id, &o.type_params);
+                    }
                 }
                 ItemKind::ExternType(e) => {
-                    let def_id = self.alloc_def(
-                        DefKind::ExternType,
-                        e.name,
-                        item_id,
-                        item.visibility,
-                        owner,
-                    );
-                    self.alloc_type_params(def_id, &e.type_params);
+                    if let Some(name) = e.name {
+                        let def_id = self.alloc_def(
+                            DefKind::ExternType,
+                            name,
+                            item_id,
+                            item.visibility,
+                            owner,
+                        );
+                        self.alloc_type_params(def_id, &e.type_params);
+                    }
                 }
                 ItemKind::ExternBlock(eb) => {
                     let span = self.hir.source_map.item_span(item_id);
@@ -596,13 +613,16 @@ impl FileResolver<'_> {
                         );
                     }
                     for (idx, efn) in eb.fns.iter().enumerate() {
+                        let Some(name) = efn.name else {
+                            continue;
+                        };
                         let efn_span = Span::new(self.hir.file, efn.range);
                         let id = DefId(u32::try_from(self.state.defs.len()).unwrap_or(u32::MAX));
                         self.state.defs.push(DefInfo {
                             id,
                             file: self.hir.file,
                             kind: DefKind::ExternFn,
-                            name: efn.name,
+                            name,
                             item_id: Some(item_id),
                             visibility: efn.visibility,
                             owner,
@@ -610,21 +630,21 @@ impl FileResolver<'_> {
                         });
                         self.extern_fn_defs.insert((item_id, idx), id);
                         self.state.extern_fn_sources.insert(id, eb.from.clone());
-                        self.alloc_type_params(id, &efn.type_params);
+                        self.alloc_type_params(id, &efn.sig.type_params);
 
                         let members = self
                             .state
                             .mod_members
                             .entry(owner)
                             .or_insert_with(fx_index_map);
-                        if let Some(prev) = members.get(&efn.name) {
+                        if let Some(prev) = members.get(&name) {
                             let prev_span = prev.span;
                             self.state.diagnostics.push(
                                 Diagnostic::error(
                                     ErrorCode::E0202,
                                     format!(
                                         "duplicate definition `{}` in module",
-                                        self.interner.resolve(efn.name)
+                                        self.interner.resolve(name)
                                     ),
                                 )
                                 .with_primary_label(efn_span, "redefined here")
@@ -632,7 +652,7 @@ impl FileResolver<'_> {
                             );
                         } else {
                             members.insert(
-                                efn.name,
+                                name,
                                 ModMember {
                                     kind: DefKind::ExternFn,
                                     def_id: id,
@@ -819,13 +839,11 @@ impl FileResolver<'_> {
                     }
                 }
                 ItemKind::Use(u) => {
-                    let Some(spec) = &u.from else {
+                    let Some(from) = &u.from else {
                         continue;
                     };
-                    let item_span = self.hir.source_map.item_span(item_id);
-                    let spec_span = u
-                        .from_range
-                        .map_or(item_span, |r| Span::new(self.hir.file, r));
+                    let spec = &from.specifier;
+                    let spec_span = Span::new(self.hir.file, from.range);
                     match classify_specifier(spec) {
                         SpecifierKind::Npm(_) => {
                             self.state.diagnostics.push(
@@ -1415,36 +1433,38 @@ impl FileResolver<'_> {
                         .get(&item_id)
                         .copied()
                         .is_some_and(|id| self.push_type_params(id));
-                    let item_span = self.hir.source_map.item_span(item_id);
-                    for p in &f.params {
+                    for p in &f.sig.params {
                         self.resolve_type(p.ty);
                     }
-                    self.resolve_type(f.ret_ty);
-                    for (eidx, eff) in f.effects.iter().enumerate() {
-                        if let Some(tp_id) = self.resolve_effect_item(eff, item_span) {
+                    self.resolve_type(f.sig.ret_ty);
+                    for (eidx, eff) in f.sig.effects.iter().enumerate() {
+                        if let Some(tp_id) = self.resolve_effect_item(eff) {
                             self.fn_effect_row_res.insert((item_id, eidx), tp_id);
                         }
                     }
                     self.local_scopes.push(fx_index_map());
                     let mut seen_params: FxIndexMap<Symbol, Span> = fx_index_map();
-                    for (idx, p) in f.params.iter().enumerate() {
+                    for (idx, p) in f.sig.params.iter().enumerate() {
+                        let Some(name) = p.name else {
+                            continue;
+                        };
                         let pspan = Span::new(self.hir.file, p.range);
-                        if let Some(&prev_span) = seen_params.get(&p.name) {
+                        if let Some(&prev_span) = seen_params.get(&name) {
                             self.state.diagnostics.push(
                                 Diagnostic::error(
                                     ErrorCode::E0202,
                                     format!(
                                         "duplicate parameter `{}` in function",
-                                        self.interner.resolve(p.name)
+                                        self.interner.resolve(name)
                                     ),
                                 )
                                 .with_primary_label(pspan, "duplicate parameter")
                                 .with_secondary_label(prev_span, "first declared here"),
                             );
                         } else {
-                            seen_params.insert(p.name, pspan);
+                            seen_params.insert(name, pspan);
                         }
-                        let local_id = self.alloc_local(p.name, false, pspan);
+                        let local_id = self.alloc_local(name, false, pspan);
                         self.param_locals.insert((item_id, idx), local_id);
                     }
                     self.resolve_expr(f.body);
@@ -1460,30 +1480,31 @@ impl FileResolver<'_> {
                             .get(&(item_id, fn_idx))
                             .copied()
                             .is_some_and(|id| self.push_type_params(id));
-                        let efn_span = Span::new(self.hir.file, efn.range);
                         let mut seen_params: FxIndexMap<Symbol, Span> = fx_index_map();
-                        for p in &efn.params {
-                            let pspan = Span::new(self.hir.file, p.range);
-                            if let Some(&prev_span) = seen_params.get(&p.name) {
-                                self.state.diagnostics.push(
-                                    Diagnostic::error(
-                                        ErrorCode::E0202,
-                                        format!(
-                                            "duplicate parameter `{}` in extern function",
-                                            self.interner.resolve(p.name)
-                                        ),
-                                    )
-                                    .with_primary_label(pspan, "duplicate parameter")
-                                    .with_secondary_label(prev_span, "first declared here"),
-                                );
-                            } else {
-                                seen_params.insert(p.name, pspan);
+                        for p in &efn.sig.params {
+                            if let Some(name) = p.name {
+                                let pspan = Span::new(self.hir.file, p.range);
+                                if let Some(&prev_span) = seen_params.get(&name) {
+                                    self.state.diagnostics.push(
+                                        Diagnostic::error(
+                                            ErrorCode::E0202,
+                                            format!(
+                                                "duplicate parameter `{}` in extern function",
+                                                self.interner.resolve(name)
+                                            ),
+                                        )
+                                        .with_primary_label(pspan, "duplicate parameter")
+                                        .with_secondary_label(prev_span, "first declared here"),
+                                    );
+                                } else {
+                                    seen_params.insert(name, pspan);
+                                }
                             }
                             self.resolve_type(p.ty);
                         }
-                        self.resolve_type(efn.ret_ty);
-                        for (eidx, eff) in efn.effects.iter().enumerate() {
-                            if let Some(tp_id) = self.resolve_effect_item(eff, efn_span) {
+                        self.resolve_type(efn.sig.ret_ty);
+                        for (eidx, eff) in efn.sig.effects.iter().enumerate() {
+                            if let Some(tp_id) = self.resolve_effect_item(eff) {
                                 self.extern_fn_effect_row_res
                                     .insert((item_id, fn_idx, eidx), tp_id);
                             }
@@ -1498,17 +1519,20 @@ impl FileResolver<'_> {
         }
     }
 
-    fn resolve_effect_item(&mut self, eff: &EffectItem, span: Span) -> Option<TypeParamId> {
+    fn resolve_effect_item(&mut self, eff: &EffectItem) -> Option<TypeParamId> {
         match eff {
             EffectItem::Ask(ty) | EffectItem::Throw(ty) => {
                 self.resolve_type(*ty);
                 None
             }
-            EffectItem::RowVar(sym) => self.resolve_row_var(*sym, span),
+            EffectItem::RowVar(row_use) => self.resolve_row_var(*row_use),
         }
     }
 
-    fn resolve_row_var(&mut self, sym: Symbol, span: Span) -> Option<TypeParamId> {
+    fn resolve_row_var(&mut self, row_use: RowUseId) -> Option<TypeParamId> {
+        let ru = self.hir.row_uses[row_use];
+        let sym = ru.name;
+        let span = Span::new(self.hir.file, ru.range);
         if let Some(tp_id) = self.lookup_type_param(sym) {
             let info = &self.state.type_params[tp_id.0 as usize];
             if info.kind == TypeParamKind::Row {
@@ -1549,8 +1573,8 @@ impl FileResolver<'_> {
                 for (idx, arg) in args.iter().enumerate() {
                     match arg {
                         TypeArg::Type(t) => self.resolve_type(*t),
-                        TypeArg::RowVar(sym) => {
-                            if let Some(tp_id) = self.resolve_row_var(*sym, span) {
+                        TypeArg::RowVar(row_use) => {
+                            if let Some(tp_id) = self.resolve_row_var(*row_use) {
                                 self.type_arg_row_res.insert((ty_id, idx), tp_id);
                             }
                         }
@@ -1566,8 +1590,8 @@ impl FileResolver<'_> {
                 for &(_, fty) in fields {
                     self.resolve_type(fty);
                 }
-                if let Some(sym) = tail
-                    && let Some(tp_id) = self.resolve_row_var(*sym, span)
+                if let Some(row_use) = tail
+                    && let Some(tp_id) = self.resolve_row_var(*row_use)
                 {
                     self.row_tail_res.insert(ty_id, tp_id);
                 }
@@ -1578,8 +1602,8 @@ impl FileResolver<'_> {
                         self.resolve_type(p);
                     }
                 }
-                if let Some(sym) = tail
-                    && let Some(tp_id) = self.resolve_row_var(*sym, span)
+                if let Some(row_use) = tail
+                    && let Some(tp_id) = self.resolve_row_var(*row_use)
                 {
                     self.row_tail_res.insert(ty_id, tp_id);
                 }
@@ -1595,7 +1619,7 @@ impl FileResolver<'_> {
                 }
                 self.resolve_type(*ret);
                 for (eidx, eff) in effects.iter().enumerate() {
-                    if let Some(tp_id) = self.resolve_effect_item(eff, span) {
+                    if let Some(tp_id) = self.resolve_effect_item(eff) {
                         self.type_effect_row_res.insert((ty_id, eidx), tp_id);
                     }
                 }
@@ -1732,8 +1756,8 @@ impl FileResolver<'_> {
                 for (idx, ta) in type_args.iter().enumerate() {
                     match ta {
                         TypeArg::Type(t) => self.resolve_type(*t),
-                        TypeArg::RowVar(sym) => {
-                            if let Some(tp_id) = self.resolve_row_var(*sym, span) {
+                        TypeArg::RowVar(row_use) => {
+                            if let Some(tp_id) = self.resolve_row_var(*row_use) {
                                 self.call_type_arg_row_res.insert((expr_id, idx), tp_id);
                             }
                         }
@@ -1791,8 +1815,9 @@ impl FileResolver<'_> {
             } => {
                 self.resolve_expr(*body);
                 self.local_scopes.push(fx_index_map());
-                if let Some(sym) = catch_binder {
-                    let lid = self.alloc_local(*sym, false, span);
+                if let Some(binder) = catch_binder {
+                    let lid =
+                        self.alloc_local(binder.sym, false, Span::new(self.hir.file, binder.range));
                     self.try_catch_locals.insert(expr_id, lid);
                 }
                 for arm in arms {
@@ -1822,7 +1847,7 @@ impl FileResolver<'_> {
                     self.resolve_type(*r);
                 }
                 for (eidx, eff) in effects.iter().enumerate() {
-                    if let Some(tp_id) = self.resolve_effect_item(eff, span) {
+                    if let Some(tp_id) = self.resolve_effect_item(eff) {
                         self.closure_effect_row_res.insert((expr_id, eidx), tp_id);
                     }
                 }
@@ -1832,23 +1857,26 @@ impl FileResolver<'_> {
                     if let Some(ty) = p.ty {
                         self.resolve_type(ty);
                     }
+                    let Some(name) = p.name else {
+                        continue;
+                    };
                     let pspan = Span::new(self.hir.file, p.range);
-                    if let Some(&prev_span) = seen_params.get(&p.name) {
+                    if let Some(&prev_span) = seen_params.get(&name) {
                         self.state.diagnostics.push(
                             Diagnostic::error(
                                 ErrorCode::E0202,
                                 format!(
                                     "duplicate parameter `{}` in closure",
-                                    self.interner.resolve(p.name)
+                                    self.interner.resolve(name)
                                 ),
                             )
                             .with_primary_label(pspan, "duplicate parameter")
                             .with_secondary_label(prev_span, "first declared here"),
                         );
                     } else {
-                        seen_params.insert(p.name, pspan);
+                        seen_params.insert(name, pspan);
                     }
-                    let lid = self.alloc_local(p.name, false, pspan);
+                    let lid = self.alloc_local(name, false, pspan);
                     self.closure_param_locals.insert((expr_id, idx), lid);
                 }
                 self.resolve_expr(*body);
@@ -1881,9 +1909,11 @@ impl FileResolver<'_> {
             Stmt::Const(c) => {
                 self.resolve_type(c.ty);
                 self.resolve_expr(c.value);
-                let span = self.hir.source_map.stmt_span(stmt_id);
-                let lid = self.alloc_local(c.name, false, span);
-                self.stmt_locals.insert(stmt_id, lid);
+                if let Some(name) = c.name {
+                    let span = self.hir.source_map.stmt_span(stmt_id);
+                    let lid = self.alloc_local(name, false, span);
+                    self.stmt_locals.insert(stmt_id, lid);
+                }
             }
             Stmt::Assign {
                 target,
@@ -2396,7 +2426,7 @@ fn check_items_pip(
                     if let Some(&ef_def) = rf.extern_fn_defs.get(&(item_id, idx))
                         && public_defs.contains(&ef_def)
                     {
-                        for p in &ef.params {
+                        for p in &ef.sig.params {
                             check_type_pip(
                                 hir,
                                 rf,
@@ -2410,13 +2440,13 @@ fn check_items_pip(
                         check_type_pip(
                             hir,
                             rf,
-                            ef.ret_ty,
+                            ef.sig.ret_ty,
                             state,
                             public_defs,
                             interner,
                             diagnostics,
                         );
-                        for eff in &ef.effects {
+                        for eff in &ef.sig.effects {
                             match eff {
                                 EffectItem::Ask(t) | EffectItem::Throw(t) => {
                                     check_type_pip(
@@ -2442,11 +2472,19 @@ fn check_items_pip(
                 if !public_defs.contains(&def_id) {
                     continue;
                 }
-                for p in &f.params {
+                for p in &f.sig.params {
                     check_type_pip(hir, rf, p.ty, state, public_defs, interner, diagnostics);
                 }
-                check_type_pip(hir, rf, f.ret_ty, state, public_defs, interner, diagnostics);
-                for eff in &f.effects {
+                check_type_pip(
+                    hir,
+                    rf,
+                    f.sig.ret_ty,
+                    state,
+                    public_defs,
+                    interner,
+                    diagnostics,
+                );
+                for eff in &f.sig.effects {
                     match eff {
                         EffectItem::Ask(t) | EffectItem::Throw(t) => {
                             check_type_pip(hir, rf, *t, state, public_defs, interner, diagnostics);

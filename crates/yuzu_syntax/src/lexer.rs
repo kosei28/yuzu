@@ -124,7 +124,6 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_block_comment(&mut self, start: usize) {
-        // Consume initial `/*`
         self.bump();
         self.bump();
         let mut depth: u32 = 1;
@@ -159,12 +158,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_string(&mut self, start: usize) {
-        self.bump(); // opening `"`
+        self.bump();
         let mut terminated = false;
         while let Some(ch) = self.bump() {
             match ch {
                 '\\' => {
-                    // Consume escaped character (detailed escape validation happens in HIR)
+                    // Escape sequence validation happens during HIR lowering.
                     self.bump();
                 }
                 '"' => {
@@ -184,7 +183,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_variant_tag(&mut self, start: usize) {
-        self.bump(); // `#`
+        self.bump();
         if self.peek().is_some_and(is_ident_start) {
             self.bump_while(is_ident_continue);
             self.emit(SyntaxKind::VARIANT_TAG, start);
@@ -201,7 +200,6 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_number(&mut self, start: usize) {
-        // Hexadecimal integer `0x...`
         if self.peek() == Some('0') && matches!(self.peek_second(), Some('x' | 'X')) {
             self.bump();
             self.bump();
@@ -235,15 +233,14 @@ impl<'a> Lexer<'a> {
 
         self.bump_while(|c| c.is_ascii_digit() || c == '_');
 
-        // Fractional part: only consume `.` if followed by an ASCII digit
+        // Only consume `.` as a decimal point if followed by a digit (to preserve `1.field` recovery).
         let mut is_float = false;
         if self.peek() == Some('.') && self.peek_second().is_some_and(|c| c.is_ascii_digit()) {
             is_float = true;
-            self.bump(); // `.`
+            self.bump();
             self.bump_while(|c| c.is_ascii_digit() || c == '_');
         }
 
-        // Exponent part `e`/`E`
         if matches!(self.peek(), Some('e' | 'E')) {
             is_float = true;
             self.bump();

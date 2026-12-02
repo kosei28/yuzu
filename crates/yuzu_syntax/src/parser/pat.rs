@@ -4,7 +4,8 @@ use yuzu_diagnostics::ErrorCode;
 
 use crate::SyntaxKind;
 
-use super::{CompletedMarker, Parser};
+use super::Parser;
+use super::event::CompletedMarker;
 
 impl Parser<'_> {
     pub(super) fn parse_pat(&mut self) -> Option<CompletedMarker> {

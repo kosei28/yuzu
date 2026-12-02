@@ -716,7 +716,7 @@ impl Checker<'_> {
                         let span = self.hir.source_map.item_span(item_id);
                         if f.kind == FnKind::Comptime {
                             self.state.comptime_fns.insert(def_id);
-                            if !f.effects.is_empty() {
+                            if !f.sig.effects.is_empty() {
                                 self.state.diagnostics.push(
                                     Diagnostic::error(
                                         ErrorCode::E0503,
@@ -730,13 +730,14 @@ impl Checker<'_> {
                             }
                         }
                         let params: Vec<TyId> = f
+                            .sig
                             .params
                             .iter()
                             .map(|p| self.lower_type_expr(p.ty))
                             .collect();
-                        let ret = self.lower_type_expr(f.ret_ty);
+                        let ret = self.lower_type_expr(f.sig.ret_ty);
                         let effects = self.lower_effects(
-                            &f.effects,
+                            &f.sig.effects,
                             |idx| self.rf.fn_effect_row_res.get(&(item_id, idx)).copied(),
                             span,
                         );
@@ -809,13 +810,14 @@ impl Checker<'_> {
                         if let Some(&def_id) = self.rf.extern_fn_defs.get(&(item_id, idx)) {
                             let span = Span::new(self.hir.file, ef.range);
                             let params: Vec<TyId> = ef
+                                .sig
                                 .params
                                 .iter()
                                 .map(|p| self.lower_type_expr(p.ty))
                                 .collect();
-                            let ret = self.lower_type_expr(ef.ret_ty);
+                            let ret = self.lower_type_expr(ef.sig.ret_ty);
                             let effects = self.lower_effects(
-                                &ef.effects,
+                                &ef.sig.effects,
                                 |eidx| {
                                     self.rf
                                         .extern_fn_effect_row_res
@@ -2071,11 +2073,12 @@ impl Checker<'_> {
                 self.prechecked_consts.insert(def_id, tir_const);
             }
             ItemKind::Fn(f) => {
+                let fn_name_sym = self.resolved.defs[def_id.0 as usize].name;
                 let (abi, params, ret_ty, body) = self.check_fn_body_item(item_id, def_id, f);
                 if f.kind == FnKind::Comptime {
                     self.comptime_tir_fns.push(TirFn {
                         def_id,
-                        name: f.name,
+                        name: fn_name_sym,
                         visibility: item.visibility,
                         is_async: false,
                         abi,
@@ -2089,7 +2092,7 @@ impl Checker<'_> {
                         def_id,
                         TirFn {
                             def_id,
-                            name: f.name,
+                            name: fn_name_sym,
                             visibility: item.visibility,
                             is_async: f.kind == FnKind::Async,
                             abi,
@@ -2151,7 +2154,8 @@ impl Checker<'_> {
         self.flush_dict_key_checks();
         self.pending_dict_key_checks = prev_dict_checks;
         let const_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
-        let cname = self.interner.resolve(c.name).to_owned();
+        let name_sym = self.resolved.defs[def_id.0 as usize].name;
+        let cname = self.interner.resolve(name_sym).to_owned();
         self.verify_fn_effects(
             &const_ambient,
             &EffectRow::pure(),
@@ -2163,7 +2167,7 @@ impl Checker<'_> {
         self.normalize_tir_expr(&mut value);
         TirConst {
             def_id,
-            name: c.name,
+            name: name_sym,
             visibility,
             ty,
             value,
@@ -2198,13 +2202,15 @@ impl Checker<'_> {
             .get(&def_id)
             .map_or_else(|| decl_effects.abi(), |s| s.runtime_abi.abi);
         let mut params = Vec::new();
-        for (idx, (p, &pty)) in f.params.iter().zip(&param_tys).enumerate() {
-            if let Some(&lid) = self.rf.param_locals.get(&(item_id, idx)) {
+        for (idx, (p, &pty)) in f.sig.params.iter().zip(&param_tys).enumerate() {
+            if let Some(&lid) = self.rf.param_locals.get(&(item_id, idx))
+                && let Some(pname) = p.name
+            {
                 self.local_tys.insert(lid, pty);
                 if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
                     self.local_fn_abis.insert(lid, p_rabi);
                 }
-                params.push((lid, p.name, pty));
+                params.push((lid, pname, pty));
             }
         }
         let prev_lacks = std::mem::replace(
@@ -2235,8 +2241,8 @@ impl Checker<'_> {
         self.pending_dict_key_checks = prev_dict_checks;
         let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
         self.in_comptime_fn_def = prev_in_comptime;
-        let fn_name = self.interner.resolve(f.name).to_owned();
         let def_info = &self.resolved.defs[def_id.0 as usize];
+        let fn_name = self.interner.resolve(def_info.name).to_owned();
         let is_entrypoint_main = matches!(def_info.owner, ScopeOwner::File(_))
             && def_info.visibility == Visibility::Public
             && matches!(f.kind, FnKind::Normal | FnKind::Async)
@@ -2270,7 +2276,7 @@ impl Checker<'_> {
                             .shift_remove(&ScopeOwner::InlineMod(def_id));
                         out.push(TirItem::Mod(TirMod {
                             def_id,
-                            name: m.name,
+                            name: self.resolved.defs[def_id.0 as usize].name,
                             visibility: item.visibility,
                             items: sub,
                         }));
@@ -2309,7 +2315,7 @@ impl Checker<'_> {
                             self.checked_defs.insert(def_id);
                             out.push(TirItem::Fn(TirFn {
                                 def_id,
-                                name: f.name,
+                                name: self.resolved.defs[def_id.0 as usize].name,
                                 visibility: item.visibility,
                                 is_async: f.kind == FnKind::Async,
                                 abi,
@@ -2331,7 +2337,7 @@ impl Checker<'_> {
                                 .fn_schemes
                                 .get(&def_id)
                                 .map_or(EffectAbi::Pure, |s| s.runtime_abi.abi);
-                            let mut param_callbacks = vec![None; ef.params.len()];
+                            let mut param_callbacks = vec![None; ef.sig.params.len()];
                             let mut wraps_js_error = false;
                             let mut throw_pass_through =
                                 ExternThrowPassThrough::DeclaredTags(Vec::new());
@@ -2417,11 +2423,11 @@ impl Checker<'_> {
                             }
                             fns.push(TirExternFn {
                                 def_id,
-                                name: ef.name,
+                                name: self.resolved.defs[def_id.0 as usize].name,
                                 visibility: ef.visibility,
                                 is_async: ef.is_async,
                                 abi,
-                                param_count: ef.params.len(),
+                                param_count: ef.sig.params.len(),
                                 param_callbacks,
                                 wraps_js_error,
                                 throw_pass_through,
@@ -3395,12 +3401,14 @@ impl Checker<'_> {
                     } else {
                         exp_pty
                     };
-                    if let Some(&lid) = self.rf.closure_param_locals.get(&(expr_id, idx)) {
+                    if let Some(&lid) = self.rf.closure_param_locals.get(&(expr_id, idx))
+                        && let Some(pname) = p.name
+                    {
                         self.local_tys.insert(lid, pty);
                         if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
                             self.local_fn_abis.insert(lid, p_rabi);
                         }
-                        tir_params.push((lid, p.name, pty));
+                        tir_params.push((lid, pname, pty));
                     }
                 }
                 let target_ret = if let Some(r_ann) = ret_ty {
@@ -4405,12 +4413,14 @@ impl Checker<'_> {
                     let pty =
                         p.ty.map(|t| self.lower_type_expr(t))
                             .unwrap_or_else(|| self.unify.fresh_var(&mut self.state.tys));
-                    if let Some(&lid) = self.rf.closure_param_locals.get(&(expr_id, idx)) {
+                    if let Some(&lid) = self.rf.closure_param_locals.get(&(expr_id, idx))
+                        && let Some(pname) = p.name
+                    {
                         self.local_tys.insert(lid, pty);
                         if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
                             self.local_fn_abis.insert(lid, p_rabi);
                         }
-                        tir_params.push((lid, p.name, pty));
+                        tir_params.push((lid, pname, pty));
                     }
                     param_tys.push(pty);
                 }
@@ -5294,7 +5304,7 @@ impl Checker<'_> {
             .copied()
             .and_then(|lid| {
                 self.local_tys.insert(lid, thrown_ty);
-                catch_sym.map(|sym| (lid, sym))
+                catch_sym.map(|b| (lid, b.sym))
             });
 
         let mut inferred_res: Option<TyId> = expected.or_else(|| {
@@ -5996,7 +6006,10 @@ impl Checker<'_> {
                 self.structural_body_expr = prev_sb;
                 self.loop_depth = prev_loop;
                 self.current_ret_ty = prev_ret;
-                let cname = self.interner.resolve(c.name).to_owned();
+                let cname = c
+                    .name
+                    .map_or("<missing>", |n| self.interner.resolve(n))
+                    .to_owned();
                 self.verify_fn_effects(
                     &const_ambient,
                     &EffectRow::pure(),
@@ -6005,7 +6018,9 @@ impl Checker<'_> {
                     false,
                     false,
                 );
-                if let Some(&lid) = self.rf.stmt_locals.get(&stmt_id) {
+                if let Some(&lid) = self.rf.stmt_locals.get(&stmt_id)
+                    && let Some(name_sym) = c.name
+                {
                     self.local_tys.insert(lid, exp);
                     if !self.in_comptime_fn_def
                         && self.state.diagnostics.len() == diag_before
@@ -6015,7 +6030,7 @@ impl Checker<'_> {
                     }
                     TirStmt::Let {
                         is_mut: false,
-                        pat: TirPat::Ident(lid, c.name),
+                        pat: TirPat::Ident(lid, name_sym),
                         value: val,
                     }
                 } else {
@@ -8301,15 +8316,16 @@ impl Checker<'_> {
 
                 let fn_span = target_hir.source_map.item_span(item_id);
                 let param_tys: Vec<TyId> = f
+                    .sig
                     .params
                     .iter()
                     .map(|p| self.lower_type_expr(p.ty))
                     .collect();
-                let ret_ty = self.lower_type_expr(f.ret_ty);
-                let has_explicit_eff = !f.effects.is_empty();
+                let ret_ty = self.lower_type_expr(f.sig.ret_ty);
+                let has_explicit_eff = !f.sig.effects.is_empty();
                 let decl_effects = if has_explicit_eff {
                     self.lower_effects(
-                        &f.effects,
+                        &f.sig.effects,
                         |idx| target_rf.fn_effect_row_res.get(&(item_id, idx)).copied(),
                         fn_span,
                     )
@@ -8336,9 +8352,11 @@ impl Checker<'_> {
                 self.comptime.record_specialization(key.clone(), stub);
 
                 let mut param_remap = fx_index_map();
-                let mut fresh_params = Vec::with_capacity(f.params.len());
-                for (idx, (p, &pty)) in f.params.iter().zip(&param_tys).enumerate() {
-                    if let Some(&orig_lid) = target_rf.param_locals.get(&(item_id, idx)) {
+                let mut fresh_params = Vec::with_capacity(f.sig.params.len());
+                for (idx, (p, &pty)) in f.sig.params.iter().zip(&param_tys).enumerate() {
+                    if let Some(&orig_lid) = target_rf.param_locals.get(&(item_id, idx))
+                        && let Some(pname) = p.name
+                    {
                         self.local_tys.insert(orig_lid, pty);
                         if let Some(p_rabi) = self.fn_abi_from_ty(pty) {
                             self.local_fn_abis.insert(orig_lid, p_rabi);
@@ -8347,7 +8365,7 @@ impl Checker<'_> {
                         self.next_synth_local += 1;
                         self.local_tys.insert(fresh_lid, pty);
                         param_remap.insert(orig_lid, fresh_lid);
-                        fresh_params.push((fresh_lid, p.name, pty));
+                        fresh_params.push((fresh_lid, pname, pty));
                     }
                 }
 

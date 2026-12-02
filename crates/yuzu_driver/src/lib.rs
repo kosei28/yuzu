@@ -529,12 +529,9 @@ fn collect_imports_in_items(
         match &hir.items[item_id].kind {
             ItemKind::Mod(m) => collect_imports_in_items(hir, &m.items, out),
             ItemKind::Use(u) => {
-                if let Some(spec) = &u.from {
-                    let span = u.from_range.map_or_else(
-                        || hir.source_map.item_span(item_id),
-                        |r| Span::new(hir.file, r),
-                    );
-                    out.push((spec.clone(), span));
+                if let Some(src) = &u.from {
+                    let span = Span::new(hir.file, src.range);
+                    out.push((src.specifier.clone(), span));
                 }
             }
             _ => {}
