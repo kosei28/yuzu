@@ -3,7 +3,7 @@
 
 use yuzu_analysis::build_decision_tree;
 use yuzu_hir::Literal;
-use yuzu_ty::{EffectAbi, ResolvedBinOp, ResolvedUnaryOp, TirExpr, TirExprKind};
+use yuzu_ty::{EffectAbi, ResolvedBinOp, ResolvedUnaryOp, RowTail, TirExpr, TirExprKind, TyKind};
 
 use crate::ast::{JsArrayElem, JsExpr, JsObjProp, JsPat, JsStmt};
 
@@ -277,10 +277,33 @@ impl FnLowerer<'_, '_, '_> {
             TirExprKind::Local(lid) => JsExpr::Ident(self.hygiene.get_local(*lid)),
             TirExprKind::DefRef(did) => self.m.lower_def_ref_expr(*did),
             TirExprKind::StdBuiltin(builtin) => JsExpr::Ident(self.m.imports.use_builtin(*builtin)),
-            TirExprKind::PerformAsk => self
-                .active_ctx
-                .last()
-                .map_or_else(|| JsExpr::Object(Vec::new()), |c| JsExpr::Ident(c.clone())),
+            TirExprKind::PerformAsk => {
+                // Project only the closed fields statically required by this `perform Ask()` so
+                // extra outer `provide` fields in `$ctx` are never exposed in value position.
+                let Some(ctx_var) = self.active_ctx.last().cloned() else {
+                    return JsExpr::Object(Vec::new());
+                };
+                match self.m.tys.get(expr.ty) {
+                    TyKind::Record(row) if row.tail == RowTail::Closed => {
+                        let props = row
+                            .fields
+                            .keys()
+                            .map(|&field| {
+                                let key = self.m.interner.resolve(field).to_owned();
+                                JsObjProp::KeyValue(
+                                    key.clone(),
+                                    JsExpr::Member {
+                                        object: Box::new(JsExpr::Ident(ctx_var.clone())),
+                                        property: key,
+                                    },
+                                )
+                            })
+                            .collect();
+                        JsExpr::Object(props)
+                    }
+                    _ => JsExpr::Object(Vec::new()),
+                }
+            }
             TirExprKind::Await(inner) => {
                 let inner_js = self.lower_expr_to_value(inner, stmts);
                 self.m.emit_await_task(inner_js)
@@ -348,7 +371,13 @@ impl FnLowerer<'_, '_, '_> {
                 JsExpr::Object(props)
             }
             TirExprKind::Field { base, field } => {
-                let obj = self.lower_expr_to_value(base, stmts);
+                let obj = if matches!(base.kind, TirExprKind::PerformAsk) {
+                    self.active_ctx
+                        .last()
+                        .map_or_else(|| JsExpr::Object(Vec::new()), |c| JsExpr::Ident(c.clone()))
+                } else {
+                    self.lower_expr_to_value(base, stmts)
+                };
                 JsExpr::Member {
                     object: Box::new(obj),
                     property: self.m.interner.resolve(*field).to_owned(),

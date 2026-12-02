@@ -71,6 +71,8 @@
 
 ### 3.2 `perform Ask()` と `provide` の変換
 - `let { db, metrics } = perform Ask();` → `const { db, metrics } = $ctx;`
+- `(perform Ask()).db` → `$ctx.db`
+- 値位置の `perform Ask()`（閉じた型 `{ a: T, b: U }` / `{}`）→ `{ a: $ctx.a, b: $ctx.b }` / `{}` のように静的型に含まれるフィールドだけを射影し、外側 `provide` の余剰フィールドがレコード値へ漏洩しないようにする。
 - `provide { db: realDb } { body }`:
   - 外側にも `$ctx` がある場合：`const $ctx1 = { ...$ctx, db: realDb };` を束縛して `body` 内の `Ask` 呼び出しに `$ctx1` を渡す。
   - 外側に `$ctx` がない場合：`const $ctx1 = { db: realDb };` を束縛。

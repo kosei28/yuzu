@@ -41,6 +41,16 @@ pub struct CheckOutput {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Open record row inference variable captured in ambient `Ask` effects.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct AskCapture {
+    pub rv: RowVarId,
+    pub span: Span,
+    /// True when originating from a direct `perform Ask()` expression, which may only project
+    /// known closed fields and cannot materialize an open polymorphic `..R` record value.
+    pub from_perform_ask: bool,
+}
+
 /// Ambient effect & async context tracked per function / closure / `provide` / `try` scope.
 #[derive(Clone, Debug)]
 pub(super) struct AmbientEffects {
@@ -51,8 +61,8 @@ pub(super) struct AmbientEffects {
     known_ask_fields: FxIndexMap<Symbol, TyId>,
     /// Open polymorphic `Ask` record tails required in this scope (`Ask<{ ..R }>`).
     ask_open_tails: Vec<(RowTail, Span)>,
-    /// Open record row inference variables created by `perform Ask()` in this scope.
-    ask_capture_vars: Vec<(RowVarId, Span)>,
+    /// Open record row inference variables created by `perform Ask()` or calls in this scope.
+    ask_capture_vars: Vec<AskCapture>,
     /// Span of the first `perform Ask()` (or call requiring `Ask<{}>`) in this scope.
     performed_ask_span: Option<Span>,
     /// Raised `Throw` variant tags accumulated in the current scope.
@@ -157,6 +167,7 @@ pub fn check_project_with_comptime(
         def_tys: fx_index_map(),
         fn_schemes: fx_index_map(),
         type_row_constraints: fx_index_map(),
+        type_unguarded_params: fx_index_map(),
         diagnostics: Vec::new(),
         next_spec_def_id,
         comptime_fns: fx_index_set(),
@@ -283,6 +294,9 @@ pub(crate) struct ProjectTypeState {
     /// Per-`TypeAlias` / `OpaqueType` formal row-parameter kind and effect constraints solved
     /// to a monotone fixpoint so callers (even outside opaque defining scopes) infer exact kinds.
     pub(crate) type_row_constraints: FxIndexMap<DefId, CollectedRowConstraints>,
+    /// Per-`TypeAlias` / `OpaqueType` parameter indices that appear in an unguarded position,
+    /// solved to a monotone fixpoint so constructor-guarded generic wrappers permit recursion.
+    pub(crate) type_unguarded_params: FxIndexMap<DefId, FxIndexSet<usize>>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) next_spec_def_id: u32,
     pub(crate) comptime_fns: FxIndexSet<DefId>,
@@ -1597,6 +1611,7 @@ pub fn main() -> Array<Int> {
             def_tys: fx_index_map(),
             fn_schemes: fx_index_map(),
             type_row_constraints: fx_index_map(),
+            type_unguarded_params: fx_index_map(),
             diagnostics: Vec::new(),
             next_spec_def_id: 1,
             comptime_fns: fx_index_set(),

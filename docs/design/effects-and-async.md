@@ -32,8 +32,9 @@ pub struct AmbientEffects {
      - `Throw`: `V_err` の各送出タグ `#Tag(T)` について、現在の `ambient.throw_row` に対して `[#Tag(T) | ..?fresh]` を単一化する（**自動合流**）。
      - `..E_f`: 高階関数呼び出し等でエフェクト行変数を持つ場合、呼び出し側の `ambient` と単一化して透過伝播する。
 2. **`perform Ask()`**:
-   - 式の型は `Ty::Record(ambient.ask_row)`（正確には新鮮な行変数経由で `ambient.ask_row` と共有されるレコード型）。
-   - `let { db, metrics } = perform Ask();` のパターン検査が `db: ?T1, metrics: ?T2` を `ambient.ask_row` へ自動的に登録する。
+   - 式の型は `Ty::Record(RecordRow::open({}, RowTail::Infer(rv)))`（新鮮な行変数経由で `ambient.ask_row` へフィールドを登録するレコード型）。
+   - `let { db, metrics } = perform Ask();` やフィールド参照・閉じた期待型による射影で要求された既知フィールドを `ambient.ask_row` へ登録し、スコープ終了時に残余行変数を閉じる。
+   - 未知フィールドを含む多相開行 `{ ..R }` としての直接実体化（`perform Ask()` を `{ ..R }` に単一化すること）は `E0401` で拒否する（多相 `Ask<{ ..R }>` は関数呼び出し経由で伝播する）。
 3. **`provide envExpr { body }`**:
    - `envExpr` を現在の外側スコープで型検査し、閉じた（または既知フィールドを持つ）レコード型 `{ k1: T1, k2: T2, ... }` を得る。
    - `body` を新しい内側 `AmbientEffects`（`inner_ask` は新鮮な行変数、`inner_throw` は外側と共有）で型検査する。

@@ -1,0 +1,76 @@
+// mode: check-fail
+
+// 1. Reifying `perform Ask()` as a polymorphic open record `{ ..R }` is rejected (E0401).
+fn steal_open<..R>() -> { ..R } ! { Ask<{ ..R }> } {
+  perform Ask() //~ ERROR E0401
+}
+
+fn steal_open_via_try<..R>() -> { ..R } ! { Ask<{ ..R }> } {
+  let r = try {
+    perform Ask() //~ ERROR E0401
+  } catch _ {
+    _ => perform Ask(), //~ ERROR E0401
+  };
+  r
+}
+
+// 2. Transparent opaque types with row parameters propagate lacks constraints across module boundaries.
+pub mod OpaqueRows {
+  pub opaque type WithId<..R> = { id: Int, ..R };
+  pub opaque type VarWrap<..V> = [#A | ..V];
+
+  pub fn make_rec<..R>(r: { ..R }) -> WithId<..R> {
+    { ...r, id: 1 }
+  }
+
+  pub fn make_var<..V>(_v: [..V]) -> VarWrap<..V> {
+    #A
+  }
+}
+
+fn bad_opaque_row_calls() -> Unit {
+  let _ = OpaqueRows::make_rec({ id: 99 }); //~ ERROR E0311
+  let _ = OpaqueRows::make_var(#A); //~ ERROR E0311
+}
+
+// 3. Unguarded pass-through generic aliases / opaques trigger E0330.
+type Id<T> = T;
+type LoopAlias = Id<LoopAlias>; //~ ERROR E0330
+
+opaque type OpaqueId<T> = T;
+type LoopOpaque = OpaqueId<LoopOpaque>; //~ ERROR E0330
+
+// 4. Explicit empty effect clause `! {}` on closures enforces purity.
+fn bad_explicit_pure_closures() -> Unit {
+  let _f = () -> Int ! {} {
+    throw #Boom; //~ ERROR E0402
+  };
+  let _g = () -> Int ! {} {
+    let { x } = perform Ask(); //~ ERROR E0401
+    x
+  };
+}
+
+// 5. Joining effectful functions rejects conflicting field types and keeps container ABI strict.
+fn runBoth<..E>(f: () -> Int ! { ..E }, g: () -> Int ! { ..E }) -> Int ! { ..E } {
+  f() + g()
+}
+
+fn askInt() -> Int ! { Ask<{ x: Int }> } {
+  (perform Ask()).x
+}
+
+fn askStr() -> Int ! { Ask<{ x: String }> } {
+  let { x } = perform Ask();
+  let _ = x;
+  0
+}
+
+fn pureOne() -> Int {
+  1
+}
+
+fn bad_effect_join_and_container() -> Int ! { Ask<{ x: Int }> } {
+  let _arr = [pureOne, askInt]; //~ ERROR E0401
+  runBoth(askInt, askStr) //~ ERROR E0300
+}

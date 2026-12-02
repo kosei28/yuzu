@@ -162,7 +162,7 @@ impl Checker<'_> {
                 };
                 let (tir_body, actual_effects) = self.check_closure_body(
                     *is_async,
-                    decl_eff_items,
+                    decl_eff_items.as_deref(),
                     *body,
                     Some(target_ret),
                     span,
@@ -1064,8 +1064,13 @@ impl Checker<'_> {
                     param_tys.push(pty);
                 }
                 let expected_ret = ret_ty.map(|r_ann| self.lower_type_expr(r_ann));
-                let (tir_body, actual_effects) =
-                    self.check_closure_body(*is_async, decl_eff_items, *body, expected_ret, span);
+                let (tir_body, actual_effects) = self.check_closure_body(
+                    *is_async,
+                    decl_eff_items.as_deref(),
+                    *body,
+                    expected_ret,
+                    span,
+                );
                 let norm_eff = self.normalize_and_validate_effect_row(&actual_effects, span);
                 if let EffectTail::Infer(ev) = norm_eff.tail {
                     self.unify.pin_eff_var_with_ctx(ev);
@@ -1091,7 +1096,11 @@ impl Checker<'_> {
             Expr::Try { .. } => self.check_try(expr_id, None, span),
             Expr::PerformAsk => {
                 let rv = self.unify.fresh_row_var(RowKind::Record, fx_index_set());
-                self.body.ambient.ask_capture_vars.push((rv, span));
+                self.body.ambient.ask_capture_vars.push(super::AskCapture {
+                    rv,
+                    span,
+                    from_perform_ask: true,
+                });
                 self.body.ambient.performed_ask_span.get_or_insert(span);
                 let ty = self.state.tys.alloc(TyKind::Record(RecordRow::open(
                     fx_index_map(),
@@ -1283,14 +1292,14 @@ impl Checker<'_> {
     pub(super) fn check_closure_body(
         &mut self,
         is_async: bool,
-        decl_eff_items: &[EffectItem],
+        decl_eff_items: Option<&[EffectItem]>,
         body_id: ExprId,
         expected_ret: Option<TyId>,
         span: Span,
     ) -> (TirExpr, EffectRow) {
-        let has_explicit_eff = !decl_eff_items.is_empty();
-        let decl_effects = if has_explicit_eff {
-            self.lower_effects(decl_eff_items, span)
+        let has_explicit_eff = decl_eff_items.is_some();
+        let decl_effects = if let Some(items) = decl_eff_items {
+            self.lower_effects(items, span)
         } else {
             EffectRow::pure()
         };
@@ -2053,6 +2062,7 @@ impl Checker<'_> {
                     );
                 }
                 let mut tir_args = Vec::with_capacity(args.len());
+                self.unify.enter_call_effect_join(&self.state.tys, &params);
                 for (idx, &arg_id) in args.iter().enumerate() {
                     if let Some(&exp_ty) = params.get(idx) {
                         let mut arg_expr = self.check_expr(arg_id, exp_ty);
@@ -2080,6 +2090,7 @@ impl Checker<'_> {
                         tir_args.push(self.synth_expr(arg_id));
                     }
                 }
+                self.unify.exit_call_effect_join();
 
                 // Merge effects AFTER checking arguments so polymorphic HOF `..?e` resolves first!
                 let norm_effects = self.normalize_and_validate_effect_row(&effects, span);
