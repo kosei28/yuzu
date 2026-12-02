@@ -317,7 +317,7 @@ pub from "./payment.yuzu" use Payment;
 すべての `.yuzu` ファイルでは、`std:prelude` として以下の型および値モジュールが明示的な `use` なしで自動導入される。
 
 * **自動導入される型**：`Unit`, `Never`, `Bool`, `Int`, `Float`, `BigInt`, `String`, `Array`, `Dict`, `Task`, `Option`, `Result`
-* **自動導入される値モジュール**：`Int`, `Float`, `BigInt`, `String`, `Array`, `Dict`, `Option`, `Result`, および `comptime` 文脈限定の `Compile`
+* **自動導入される値モジュール**：`Int`, `String`, `Array`, `Dict`, および `comptime` 文脈限定の `Compile`
 
 上記以外の標準モジュール（`Json`, `Async`, `Type`, `Unknown` 等）は、各 `"std:*"` から明示的に `use` する。
 
@@ -415,7 +415,7 @@ Yuzuコンパイラは型検査と `comptime` 展開の後、すべての型情�
 | `Option<T>` (`#Some(x)` / `#None`) | `{ type: "Some", value: x }` / `{ type: "None" }` | `x` または `null` |
 | 不透明型 `Email::T`（基底 `String`） | 基底型の値そのまま（`"a@b.com"`） | `Email::toJson` の結果（未定義時はコンパイルエラー） |
 | `fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { ... }` | （対象外） |
-| `async fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { return $yuzuTask((async () => { ... return $yuzuBox(v); })()); }`（ルート `pub async fn` は外部 JS 向け `export async function` ラッパも併設） | （対象外） |
+| `async fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { return $yuzuTask((async () => { ... return $yuzuBox(v); })()); }`（ファイルルートの `pub async fn`・`Task<T, E>` を返す同期 `pub fn`・`pub extern` 非同期/`Task` 関数、およびそれらのルート再エクスポートは外部 JS 向け `export async function` ラッパも併設） | （対象外） |
 | `await task` | `$yuzuUnbox(await $yuzuPromise(task))` | （対象外） |
 | `throw #BadReq(msg)` | `throw $yuzuThrow({ type: "BadReq", value: msg })` | （対象外） |
 | `from "./a.yuzu" use { foo };` | `import { foo } from "./a.mjs";` | （対象外） |
@@ -622,6 +622,7 @@ PrimaryExpr     = Literal
                 | IfExpr
                 | "match" Expr "{" { MatchArm } "}"
                 | "try" Block "catch" ( Ident | "_" ) "{" { MatchArm } "}"
+                | "throw" Expr
                 | "perform" "Ask" "(" ")"
                 | "provide" Expr Block
                 | Block
@@ -645,9 +646,14 @@ Pattern         = OrPattern ;
 OrPattern       = AtomPattern { "|" AtomPattern } ;
 AtomPattern     = "_"
                 | Literal
+                | "-" ( IntLit | FloatLit | BigIntLit )
                 | Ident
                 | "#" Ident [ "(" Pattern ")" ]
-                | "(" Pattern "," Pattern { "," Pattern } ")"
-                | "{" FieldPat { "," FieldPat } [ "," ".." ] "}" ;
+                | "(" ")"
+                | "(" Pattern ")"
+                | "(" Pattern "," Pattern { "," Pattern } [ "," ] ")"
+                | "{" [ RecordPatBody ] "}" ;
+RecordPatBody   = ".." [ "," ]
+                | FieldPat { "," FieldPat } [ "," [ ".." [ "," ] ] ] ;
 FieldPat        = Ident [ ":" Pattern ] ;
 ```
