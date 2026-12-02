@@ -130,7 +130,8 @@ pub fn compile_source_with_budget(
     sink.extend(resolved.diagnostics.iter().cloned());
 
     let mut comptime = DefaultComptimeEngine::new(budget);
-    let checked = check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut comptime);
+    let mut checked =
+        check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut comptime);
     sink.extend(checked.diagnostics);
 
     let analysis_diags = analyze_module(&checked.tir, &checked.tys, &interner);
@@ -139,7 +140,7 @@ pub fn compile_source_with_budget(
     sink.sort_deterministic();
 
     let emitted = if emit_js && !sink.has_errors() {
-        Some(emit_module(&checked.tir, &interner))
+        Some(emit_module(&checked.tir, &mut checked.tys, &interner))
     } else {
         None
     };
@@ -329,7 +330,7 @@ pub fn compile_project_entry_with_budget(
         }
 
         if !sink.has_errors() {
-            let mut export_table = build_export_access_table(&resolved, &checked, &interner);
+            let mut export_table = build_export_access_table(&resolved, &mut checked, &interner);
             export_cross_file_specialized_privates(
                 &mut checked,
                 &resolved,
@@ -343,7 +344,7 @@ pub fn compile_project_entry_with_budget(
                 };
                 let cur_rel = &out_rel_paths[&fid];
                 let ctx = build_emit_context(fid, cur_rel, &out_rel_paths, &export_table);
-                let out = emit_module_with_context(tir_mod, &interner, &ctx);
+                let out = emit_module_with_context(tir_mod, &mut checked.tys, &interner, &ctx);
                 emitted.insert(fid, (cur_rel.clone(), out));
 
                 if let Some(src_path) = id_to_path.get(&fid)
@@ -764,7 +765,7 @@ fn collect_relative_extern_assets(
 
 fn build_export_access_table(
     resolved: &ResolvedProject,
-    checked: &yuzu_ty::TirProject,
+    checked: &mut yuzu_ty::TirProject,
     interner: &Interner,
 ) -> FxIndexMap<DefId, (FileId, String, Vec<String>)> {
     // Root `pub async fn` and `pub extern` async/Task-returning functions emit BOTH an internal
@@ -780,7 +781,9 @@ fn build_export_access_table(
                 }
                 yuzu_ty::TirItem::ExternBlock(eb) => {
                     for ef in &eb.fns {
-                        if ef.visibility == Visibility::Public && (ef.is_async || ef.returns_task) {
+                        if ef.visibility == Visibility::Public
+                            && (ef.is_async || yuzu_js::extern_returns_task(ef, &mut checked.tys))
+                        {
                             root_async_defs.insert(ef.def_id);
                         }
                     }

@@ -205,9 +205,9 @@ pub type Value = [ #Null | #Bool(Bool) | #Num(Float) | #Str(String) | #Arr(Array
 ```
 
 ### 5.1 収縮性検査（Guarded Recursion Check）
-型宣言の解決後、各 `type` エイリアスの依存グラフを検査します：
-- **合法（Guarded）**: 自己または相互再帰の経路上に、1 回以上の**構成子ガード**（`Variant`, `Record`, `Tuple`, `Array`, `Dict`, `Task`, `Fn`, `Opaque`）を経由している。
-- **違法（Unguarded Cycle）**: `type A = A;` や `type A = B; type B = A;` のようにガードなしで循環している → コンパイルエラー `E0330`。
+型宣言の解決後、各 `type` / `opaque type` の依存グラフを検査します：
+- **合法（Guarded）**: 自己または相互再帰の経路上に、1 回以上の**構成子ガード**（`Variant`, `Record`, `Tuple`, `Array`, `Dict`, `Task`, `Fn`）を経由している（`opaque type` 単体は構成子ガードとみなさない）。
+- **違法（Unguarded Cycle）**: `type A = A;` や `type A = B; type B = A;`、`opaque type O<T> = T; type Bad<X> = O<Bad<X>>;` のようにガードなしで循環している → コンパイルエラー `E0330`。
 
 ### 5.2 単一化時の余帰納的仮定（Coinductive Unification）
 `TyKind::Alias` は HIR→TIR 変換時に一括展開せず、単一化時に必要になった時点でのみ 1 段展開します。その際、`active_pairs: FxIndexSet<(CanonTy, CanonTy)>` に現在単一化中の有向ペア（`actual <: expected`）を記録し、同一ペアに再到達したら即座に成功とみなす（Equi-recursive coinductive unification）ことで、無限ループを防ぎつつ `Value` 同士・ジェネリック再帰エイリアス・展開後バリアント型の単一化を高速かつ完全に終了させます。
@@ -232,7 +232,9 @@ Yuzu はユーザー定義型クラスを持たない一方、標準演算子（
 
 ---
 
-## 7. 双方向型推論（Bidirectional Type Checking）
+## 7. 双方向型推論とモジュール構成（`yuzu_ty::infer` / `abi` / `json_spec`）
+
+型検査器 `Checker` はモジュール横断状態（`ProjectTypeState`）、単一化テーブル（`UnifyTable`）、ヒープ管理の本体コンテキスト（`Box<BodyCtx>`）、特殊化状態（`SpecState`）、宣言テーブル（`DeclTable`）に分離し、スコープ遷移をクロージャガード（`with_body_ctx`, `with_isolated_frame`, `with_transparent_scope`, `with_ambient`, `with_effect_barrier`, `with_loop`）で管理します。実装は責務別に `infer/{mod,decls,lower_ty,expr,pat,effects,pred,builtins,comptime,specialize}`、`abi`（`FnRuntimeAbi` / `EffectAdapt` / `Task` エラー行射影）、`json_spec/{mod,decode,encode}` へ分割しています。
 
 関数シグネチャが明示されているため、双方向型推論が非常に綺麗に機能します。
 
@@ -257,4 +259,5 @@ Yuzu はユーザー定義型クラスを持たない一方、標準演算子（
 1. すべての `TirExpr` に確定した `ty: TyId` と `effects: EffectRow` が付与されている（未解決の `Ty::Infer` が 0 個）。
 2. すべての `comptime fn` 呼び出しが定数リテラルへ置換され、すべての `comptime T: type` 呼び出しが特殊化済み関数 `TirFn` へ解決済みである。
 3. すべての演算子が具体的な `ResolvedOp` に解決済みである。
-4. 関数値の受け渡し箇所に、必要なエフェクト ABI アダプタ（Pure → Effect-Polymorphic）が明示ノード `TirExpr::EffectAdapt` として挿入済みである。
+4. 関数値の受け渡し箇所に、必要なエフェクト ABI アダプタ（Pure → Effect-Polymorphic）が明示ノード `TirExprKind::EffectAdapt` として挿入済みである。
+5. `TirExternFn` は正規化済みの意味的シグネチャ（`params`, `ret_ty`, `effects`, `transparent_scopes`）のみを保持し、JS FFI ラッパー計画（コールバック適合・`#JsError` ラッピング・`Task` ボクシング）は `yuzu_js::extern_abi` が算出する。

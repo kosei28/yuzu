@@ -4,12 +4,13 @@ use yuzu_analysis::{AccessPath, DecisionTree, build_decision_tree};
 use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index_set};
 use yuzu_hir::{Literal, Visibility};
 use yuzu_ty::{
-    DefId, EffectAbi, ExternThrowPassThrough, FnParamAdapt, FnReturnAdapt, ResolvedBinOp,
-    ResolvedUnaryOp, ScopeOwner, StdRuntimeFile, TirConst, TirExpr, TirExprKind, TirExternBlock,
-    TirFn, TirItem, TirMatchArm, TirMod, TirModule, TirPat, TirStmt, analyze_module_consts,
+    DefId, EffectAbi, FnParamAdapt, FnReturnAdapt, ResolvedBinOp, ResolvedUnaryOp, ScopeOwner,
+    StdRuntimeFile, TirConst, TirExpr, TirExprKind, TirExternBlock, TirFn, TirItem, TirMatchArm,
+    TirMod, TirModule, TirPat, TirStmt, TyInterner, analyze_module_consts,
 };
 
 use crate::ast::*;
+use crate::extern_abi::{ExternThrowPassThrough, extern_returns_task, plan_extern_fn};
 use crate::hygiene::{HygieneScope, sanitize_ident};
 use crate::printer::print_module;
 
@@ -57,18 +58,20 @@ pub struct EmitOutput {
 
 /// Emit readable ES Module JavaScript for a standalone [`TirModule`].
 #[must_use]
-pub fn emit_module(module: &TirModule, interner: &Interner) -> EmitOutput {
-    emit_module_with_context(module, interner, &EmitContext::default())
+pub fn emit_module(module: &TirModule, tys: &mut TyInterner, interner: &Interner) -> EmitOutput {
+    emit_module_with_context(module, tys, interner, &EmitContext::default())
 }
 
 /// Emit readable ES Module JavaScript for `module` with cross-file import context.
 #[must_use]
 pub fn emit_module_with_context(
     module: &TirModule,
+    tys: &mut TyInterner,
     interner: &Interner,
     ctx: &EmitContext,
 ) -> EmitOutput {
     let mut emitter = Emitter {
+        tys,
         interner,
         ctx,
         module,
@@ -245,6 +248,7 @@ struct LoopTarget {
 }
 
 struct Emitter<'a> {
+    tys: &'a mut TyInterner,
     interner: &'a Interner,
     ctx: &'a EmitContext,
     module: &'a TirModule,
@@ -361,7 +365,9 @@ impl Emitter<'_> {
                 TirItem::ExternBlock(eb) => {
                     for ef in &eb.fns {
                         let seg = sanitize_ident(self.interner.resolve(ef.name));
-                        if ef.visibility == Visibility::Public && (ef.is_async || ef.returns_task) {
+                        if ef.visibility == Visibility::Public
+                            && (ef.is_async || extern_returns_task(ef, self.tys))
+                        {
                             used.insert(seg);
                             let internal = Self::alloc_unique_def_name(
                                 &mut used,
@@ -739,15 +745,16 @@ impl Emitter<'_> {
             let imported = self.ensure_named_import(js_spec, &raw_name);
             let fn_name = self.def_name(ef.def_id);
 
+            let plan = plan_extern_fn(ef, self.tys, self.interner);
             let mut params = Vec::new();
             if ef.abi == EffectAbi::WithCtx {
                 params.push("$ctx".to_owned());
             }
-            let mut call_args = Vec::with_capacity(ef.param_count);
-            for i in 0..ef.param_count {
+            let mut call_args = Vec::with_capacity(ef.params.len());
+            for i in 0..ef.params.len() {
                 let p = format!("$a{i}");
                 params.push(p.clone());
-                let arg_expr = if let Some(cb) = ef.param_callbacks.get(i).and_then(|c| *c) {
+                let arg_expr = if let Some(cb) = plan.param_callbacks.get(i).and_then(|c| *c) {
                     let mut cb_params = Vec::with_capacity(cb.param_count);
                     let mut cb_fwd = Vec::with_capacity(
                         cb.param_count + usize::from(cb.abi == EffectAbi::WithCtx),
@@ -794,8 +801,8 @@ impl Emitter<'_> {
                     callee: Box::new(JsExpr::Ident("$yuzuBox".to_owned())),
                     args: vec![JsExpr::Await(Box::new(raw_call))],
                 };
-                let inner_body = if ef.wraps_js_error {
-                    let catch_body = self.build_js_error_catch_body(&ef.throw_pass_through);
+                let inner_body = if plan.wraps_js_error {
+                    let catch_body = self.build_js_error_catch_body(&plan.throw_pass_through);
                     vec![JsStmt::TryCatch {
                         try_body: vec![JsStmt::Return(Some(boxed_await))],
                         catch_param: "$e".to_owned(),
@@ -805,7 +812,7 @@ impl Emitter<'_> {
                     vec![JsStmt::Return(Some(boxed_await))]
                 };
                 self.wrap_async_task_body(inner_body)
-            } else if ef.returns_task {
+            } else if plan.returns_task {
                 self.runtime_imports.insert("$yuzuTask".to_owned());
                 self.runtime_imports.insert("$yuzuBox".to_owned());
                 let resolved_p = JsExpr::Call {
@@ -816,8 +823,8 @@ impl Emitter<'_> {
                     args: vec![raw_call],
                 };
                 let mut then_args = vec![JsExpr::Ident("$yuzuBox".to_owned())];
-                if ef.task_wraps_js_error {
-                    let reject_body = self.build_js_error_catch_body(&ef.task_throw_pass_through);
+                if plan.task_wraps_js_error {
+                    let reject_body = self.build_js_error_catch_body(&plan.task_throw_pass_through);
                     then_args.push(JsExpr::Arrow {
                         is_async: false,
                         params: vec!["$e".to_owned()],
@@ -835,8 +842,8 @@ impl Emitter<'_> {
                     callee: Box::new(JsExpr::Ident("$yuzuTask".to_owned())),
                     args: vec![boxed_promise],
                 };
-                if ef.wraps_js_error {
-                    let catch_body = self.build_js_error_catch_body(&ef.throw_pass_through);
+                if plan.wraps_js_error {
+                    let catch_body = self.build_js_error_catch_body(&plan.throw_pass_through);
                     vec![JsStmt::TryCatch {
                         try_body: vec![JsStmt::Return(Some(task_ret))],
                         catch_param: "$e".to_owned(),
@@ -845,8 +852,8 @@ impl Emitter<'_> {
                 } else {
                     vec![JsStmt::Return(Some(task_ret))]
                 }
-            } else if ef.wraps_js_error {
-                let catch_body = self.build_js_error_catch_body(&ef.throw_pass_through);
+            } else if plan.wraps_js_error {
+                let catch_body = self.build_js_error_catch_body(&plan.throw_pass_through);
                 vec![JsStmt::TryCatch {
                     try_body: vec![JsStmt::Return(Some(raw_call))],
                     catch_param: "$e".to_owned(),
@@ -856,7 +863,8 @@ impl Emitter<'_> {
                 vec![JsStmt::Return(Some(raw_call))]
             };
 
-            if is_root && ef.visibility == Visibility::Public && (ef.is_async || ef.returns_task) {
+            if is_root && ef.visibility == Visibility::Public && (ef.is_async || plan.returns_task)
+            {
                 out.push(JsStmt::FnDecl {
                     is_export: true,
                     is_async: false,
