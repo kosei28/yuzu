@@ -520,7 +520,6 @@ ModuleFile      = { Item | TopLevelStmt } ;
 TopLevelStmt    = LetStmt
                 | ForStmt
                 | WhileStmt
-                | ThrowStmt
                 | AssignStmt
                 | ExprStmt ;
 
