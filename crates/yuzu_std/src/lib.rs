@@ -92,10 +92,27 @@ impl StdRuntimeFile {
     }
 }
 
+/// Expected argument count for a [`StdBuiltinFn`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinArity {
+    Exact(usize),
+    AtLeast(usize),
+}
+
+impl BuiltinArity {
+    #[must_use]
+    pub const fn matches(self, count: usize) -> bool {
+        match self {
+            Self::Exact(n) => count == n,
+            Self::AtLeast(min) => count >= min,
+        }
+    }
+}
+
 /// Declarative compile-time and runtime metadata for a [`StdBuiltinFn`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StdBuiltinMeta {
-    pub arity: usize,
+    pub arity: BuiltinArity,
     pub is_comptime_only: bool,
     pub is_ctfe_pure: bool,
     pub takes_type_arg0: bool,
@@ -185,40 +202,44 @@ impl StdBuiltinFn {
     #[must_use]
     pub const fn meta(self) -> StdBuiltinMeta {
         match self {
-            Self::IntDiv | Self::IntRem | Self::StringContains | Self::ArrayGet | Self::DictGet => {
-                StdBuiltinMeta {
-                    arity: 2,
-                    is_comptime_only: false,
-                    is_ctfe_pure: true,
-                    takes_type_arg0: false,
-                }
-            }
+            Self::IntDiv | Self::IntRem | Self::StringContains | Self::ArrayGet => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(2),
+                is_comptime_only: false,
+                is_ctfe_pure: true,
+                takes_type_arg0: false,
+            },
             Self::StringLen | Self::ArrayLen => StdBuiltinMeta {
-                arity: 1,
+                arity: BuiltinArity::Exact(1),
                 is_comptime_only: false,
                 is_ctfe_pure: true,
                 takes_type_arg0: false,
             },
             Self::DictEmpty => StdBuiltinMeta {
-                arity: 0,
+                arity: BuiltinArity::Exact(0),
                 is_comptime_only: false,
-                is_ctfe_pure: true,
+                is_ctfe_pure: false,
+                takes_type_arg0: false,
+            },
+            Self::DictGet => StdBuiltinMeta {
+                arity: BuiltinArity::Exact(2),
+                is_comptime_only: false,
+                is_ctfe_pure: false,
                 takes_type_arg0: false,
             },
             Self::DictSet => StdBuiltinMeta {
-                arity: 3,
+                arity: BuiltinArity::Exact(3),
                 is_comptime_only: false,
-                is_ctfe_pure: true,
+                is_ctfe_pure: false,
                 takes_type_arg0: false,
             },
             Self::AsyncAll => StdBuiltinMeta {
-                arity: 1,
+                arity: BuiltinArity::Exact(1),
                 is_comptime_only: false,
                 is_ctfe_pure: false,
                 takes_type_arg0: false,
             },
             Self::CompileError => StdBuiltinMeta {
-                arity: 1,
+                arity: BuiltinArity::Exact(1),
                 is_comptime_only: true,
                 is_ctfe_pure: true,
                 takes_type_arg0: false,
@@ -234,31 +255,31 @@ impl StdBuiltinFn {
             | Self::TypeIsTuple
             | Self::TypeIsDict
             | Self::TypeIsPrimitive => StdBuiltinMeta {
-                arity: 1,
+                arity: BuiltinArity::Exact(1),
                 is_comptime_only: true,
                 is_ctfe_pure: true,
                 takes_type_arg0: true,
             },
             Self::TypeHasDecl => StdBuiltinMeta {
-                arity: 2,
+                arity: BuiltinArity::Exact(2),
                 is_comptime_only: true,
                 is_ctfe_pure: true,
                 takes_type_arg0: true,
             },
             Self::TypeCallDecl => StdBuiltinMeta {
-                arity: 3,
+                arity: BuiltinArity::AtLeast(2),
                 is_comptime_only: true,
                 is_ctfe_pure: true,
                 takes_type_arg0: true,
             },
             Self::JsonDecode | Self::JsonEncode => StdBuiltinMeta {
-                arity: 1,
+                arity: BuiltinArity::Exact(1),
                 is_comptime_only: true,
                 is_ctfe_pure: false,
                 takes_type_arg0: false,
             },
             Self::JsonGetStr | Self::JsonArrPush => StdBuiltinMeta {
-                arity: 2,
+                arity: BuiltinArity::Exact(2),
                 is_comptime_only: false,
                 is_ctfe_pure: false,
                 takes_type_arg0: false,
@@ -268,13 +289,13 @@ impl StdBuiltinFn {
             | Self::JsonIsSafeInt
             | Self::JsonDictEntries
             | Self::JsonDictFromEntries => StdBuiltinMeta {
-                arity: 1,
+                arity: BuiltinArity::Exact(1),
                 is_comptime_only: false,
                 is_ctfe_pure: false,
                 takes_type_arg0: false,
             },
             Self::JsonDictPut => StdBuiltinMeta {
-                arity: 3,
+                arity: BuiltinArity::Exact(3),
                 is_comptime_only: false,
                 is_ctfe_pure: false,
                 takes_type_arg0: false,
@@ -353,11 +374,21 @@ mod tests {
     }
 
     #[test]
-    fn builtin_meta_matches_comptime_classification() {
+    fn builtin_meta_matches_arity_and_ctfe_classification() {
         assert!(StdBuiltinFn::TypeIsRecord.meta().takes_type_arg0);
+        assert_eq!(
+            StdBuiltinFn::TypeCallDecl.meta().arity,
+            BuiltinArity::AtLeast(2)
+        );
+        assert!(StdBuiltinFn::TypeCallDecl.meta().arity.matches(2));
+        assert!(StdBuiltinFn::TypeCallDecl.meta().arity.matches(4));
+        assert!(!StdBuiltinFn::TypeCallDecl.meta().arity.matches(1));
         assert!(StdBuiltinFn::TypeCallDecl.is_comptime_only());
         assert!(!StdBuiltinFn::IntDiv.is_comptime_only());
         assert!(StdBuiltinFn::IntDiv.meta().is_ctfe_pure);
+        assert!(!StdBuiltinFn::DictEmpty.meta().is_ctfe_pure);
+        assert!(!StdBuiltinFn::DictGet.meta().is_ctfe_pure);
+        assert!(!StdBuiltinFn::DictSet.meta().is_ctfe_pure);
         assert!(!StdBuiltinFn::AsyncAll.meta().is_ctfe_pure);
     }
 }

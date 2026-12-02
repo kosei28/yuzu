@@ -238,6 +238,13 @@ fn check_error_codes_covered(root: &Path, violations: &mut Vec<String>) -> Resul
     let code_src = fs::read_to_string(&code_rs)
         .with_context(|| format!("failed to read {}", code_rs.display()))?;
     let declared = extract_declared_error_codes(&code_src);
+    if declared.is_empty() {
+        violations.push(
+            "failed to extract any ErrorCode variants from crates/yuzu_diagnostics/src/code.rs"
+                .to_owned(),
+        );
+        return Ok(());
+    }
 
     let mut emitter_files = Vec::new();
     collect_files(
@@ -256,10 +263,16 @@ fn check_error_codes_covered(root: &Path, violations: &mut Vec<String>) -> Resul
         let text = fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let code_body = text.split("#[cfg(test)]").next().unwrap_or(&text);
-        for code in &declared {
-            let needle = format!("ErrorCode::{code}");
-            if code_body.contains(&needle) {
-                emitted.insert(code.clone());
+        for line in code_body.lines() {
+            let code_only = line.split("//").next().unwrap_or("");
+            if !code_only.contains("ErrorCode::") {
+                continue;
+            }
+            for code in &declared {
+                let needle = format!("ErrorCode::{code}");
+                if code_only.contains(&needle) {
+                    emitted.insert(code.clone());
+                }
             }
         }
     }

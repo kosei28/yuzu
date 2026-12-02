@@ -75,7 +75,10 @@ impl LineIndex {
     #[must_use]
     pub fn line_range(&self, line: u32) -> Option<TextRange> {
         let start = self.line_start(line)?;
-        let end = self.line_start(line + 1).unwrap_or(self.text_len);
+        let end = line
+            .checked_add(1)
+            .and_then(|next| self.line_start(next))
+            .unwrap_or(self.text_len);
         Some(TextRange::new(start, end))
     }
 
@@ -190,7 +193,7 @@ mod tests {
         assert_eq!(src.line_text(2), Some("let b = 2;"));
         assert_eq!(src.line_text(3), None);
 
-        // Byte offset 6 on line 1 ("// 日本語") falls inside '日' (bytes 3..6) -> clamps to char col 4 ("// 日")
+        // On "// 日本語", byte 4 lies inside '日' (bytes 3..6) and clamps back to char col 3.
         assert_eq!(src.utf8_char_col(1, 3), 3);
         assert_eq!(src.utf8_char_col(1, 4), 3);
         assert_eq!(src.utf8_char_col(1, 6), 4);
