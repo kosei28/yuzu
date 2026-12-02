@@ -135,22 +135,52 @@ impl UnifyTable {
                 diagnostics,
             );
         }
+        // Re-normalize both tails in case unifying overlapping `Ask`/`Throw` entries linked them.
+        out = self.normalize_and_validate_effect_row(tys, ctx, &out, span, diagnostics);
+        let extra_tail_norm = self.normalize_and_validate_effect_row(
+            tys,
+            ctx,
+            &EffectRow::new(None, None, flat_extra.tail),
+            span,
+            diagnostics,
+        );
+        out.pinned_with_ctx |= extra_tail_norm.pinned_with_ctx;
+        if let Some(extra_ask) = &extra_tail_norm.ask {
+            self.merge_row_into_generic::<RecordRowSpec>(
+                tys,
+                ctx,
+                &mut out.ask,
+                extra_ask,
+                span,
+                diagnostics,
+            );
+        }
+        if let Some(extra_throw) = &extra_tail_norm.throw {
+            self.merge_row_into_generic::<VariantRowSpec>(
+                tys,
+                ctx,
+                &mut out.throw,
+                extra_throw,
+                span,
+                diagnostics,
+            );
+        }
+        if extra_tail_norm.ask.is_some() || extra_tail_norm.throw.is_some() {
+            out = self.normalize_and_validate_effect_row(tys, ctx, &out, span, diagnostics);
+        }
         if out.tail == EffectTail::Closed {
-            out.tail = flat_extra.tail;
-        } else if flat_extra.tail != EffectTail::Closed && flat_extra.tail != out.tail {
+            out.tail = extra_tail_norm.tail;
+        } else if extra_tail_norm.tail != EffectTail::Closed && extra_tail_norm.tail != out.tail {
             self.unify_effect_rows(
                 tys,
                 ctx,
                 &EffectRow::new(None, None, out.tail),
-                &EffectRow::new(None, None, flat_extra.tail),
+                &EffectRow::new(None, None, extra_tail_norm.tail),
                 span,
                 diagnostics,
             );
-            let tail_norm = self.normalize_effect_row(&EffectRow::new(None, None, out.tail));
-            out.tail = tail_norm.tail;
-            out.pinned_with_ctx |= tail_norm.pinned_with_ctx;
         }
-        out
+        self.normalize_and_validate_effect_row(tys, ctx, &out, span, diagnostics)
     }
 
     /// Flatten linked effect variables in an [`EffectRow`], unifying any overlapping `Ask` field

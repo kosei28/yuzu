@@ -19,7 +19,7 @@ use crate::ty::{
     walk_variant_row,
 };
 
-use self::vars::{EffVarState, VarStore};
+use self::vars::VarStore;
 pub use self::vars::{RowLacksConflict, VarSnapshot};
 
 /// Ambient scope context passed to [`UnifyTable::unify`].
@@ -78,7 +78,6 @@ struct OccursVisitor<'a> {
     table: &'a UnifyTable,
     target: OccursTarget,
     seen_tys: FxIndexSet<TyId>,
-    seen_effs: FxIndexSet<EffVarId>,
 }
 
 impl<'a> OccursVisitor<'a> {
@@ -87,7 +86,6 @@ impl<'a> OccursVisitor<'a> {
             table,
             target,
             seen_tys: fx_index_set(),
-            seen_effs: fx_index_set(),
         }
     }
 }
@@ -134,15 +132,10 @@ impl TyVisitor for OccursVisitor<'_> {
     }
 
     fn visit_effect_tail(&mut self, tail: EffectTail) -> ControlFlow<()> {
-        if let (OccursTarget::Eff(needle), EffectTail::Infer(ev)) = (self.target, tail) {
-            if ev == needle {
-                return ControlFlow::Break(());
-            }
-            if self.seen_effs.insert(ev)
-                && let Some(EffVarState::Linked { row, .. }) = self.table.vars.eff_var_state(ev)
-            {
-                return self.visit_effect_tail(row.tail);
-            }
+        if let (OccursTarget::Eff(needle), EffectTail::Infer(ev)) = (self.target, tail)
+            && ev == needle
+        {
+            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     }
@@ -922,5 +915,103 @@ mod tests {
         } else {
             panic!("expected TirExprKind::Array");
         }
+    }
+
+    #[test]
+    fn merge_effect_rows_preserves_effects_revealed_during_overlap_unification() {
+        let mut interner = Interner::new();
+        let mut tys = TyInterner::new();
+        let empty_scopes = fx_index_set();
+        let empty_lacks = fx_index_map();
+        let f_sym = interner.intern("f");
+        let boom_sym = interner.intern("Boom");
+        let ctx = UnifyCtx {
+            interner: &interner,
+            transparent_scopes: &empty_scopes,
+            param_lacks: &empty_lacks,
+        };
+
+        let mut u = UnifyTable::new();
+        let ev1 = u.fresh_eff_var();
+        let ev2 = u.fresh_eff_var();
+        let mut boom_cases = fx_index_map();
+        boom_cases.insert(boom_sym, None);
+        let boom_throw = VariantRow::closed(boom_cases);
+
+        let fn_ev1 = tys.alloc(TyKind::Fn {
+            is_async: false,
+            params: vec![],
+            ret: tys.int,
+            effects: EffectRow::new(None, None, EffectTail::Infer(ev1)),
+        });
+        let fn_boom = tys.alloc(TyKind::Fn {
+            is_async: false,
+            params: vec![],
+            ret: tys.int,
+            effects: EffectRow::new(None, Some(boom_throw.clone()), EffectTail::Closed),
+        });
+
+        let mut base_ask = fx_index_map();
+        base_ask.insert(f_sym, fn_ev1);
+        let mut extra_ask = fx_index_map();
+        extra_ask.insert(f_sym, fn_boom);
+
+        let base = EffectRow::new(
+            Some(RecordRow::closed(base_ask.clone())),
+            None,
+            EffectTail::Infer(ev1),
+        );
+        let extra = EffectRow::new(
+            Some(RecordRow::closed(extra_ask.clone())),
+            None,
+            EffectTail::Infer(ev2),
+        );
+
+        let mut diags = Vec::new();
+        let merged = u.merge_effect_rows(&mut tys, ctx, &base, &extra, dummy_span(), &mut diags);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        assert!(
+            merged
+                .throw
+                .as_ref()
+                .is_some_and(|v| v.cases.contains_key(&boom_sym)),
+            "expected Throw<[#Boom]> linked via Ask overlap to be preserved: {merged:?}"
+        );
+
+        // Also verify merging against a rigid polymorphic effect parameter `..E` does not emit
+        // spurious E0401 when `base`'s infer tail resolves to Closed during Ask unification.
+        let mut u2 = UnifyTable::new();
+        let ev_a = u2.fresh_eff_var();
+        let fn_eva = tys.alloc(TyKind::Fn {
+            is_async: false,
+            params: vec![],
+            ret: tys.int,
+            effects: EffectRow::new(None, None, EffectTail::Infer(ev_a)),
+        });
+        let mut base_ask2 = fx_index_map();
+        base_ask2.insert(f_sym, fn_eva);
+        let param_e = TypeParamId(0);
+        let base2 = EffectRow::new(
+            Some(RecordRow::closed(base_ask2)),
+            None,
+            EffectTail::Infer(ev_a),
+        );
+        let extra2 = EffectRow::new(
+            Some(RecordRow::closed(extra_ask)),
+            None,
+            EffectTail::Param(param_e),
+        );
+        let mut diags2 = Vec::new();
+        let merged2 =
+            u2.merge_effect_rows(&mut tys, ctx, &base2, &extra2, dummy_span(), &mut diags2);
+        assert!(diags2.is_empty(), "unexpected diagnostics: {diags2:?}");
+        assert_eq!(merged2.tail, EffectTail::Param(param_e));
+        assert!(
+            merged2
+                .throw
+                .as_ref()
+                .is_some_and(|v| v.cases.contains_key(&boom_sym)),
+            "expected Throw<[#Boom]> to be preserved alongside Param(E): {merged2:?}"
+        );
     }
 }
