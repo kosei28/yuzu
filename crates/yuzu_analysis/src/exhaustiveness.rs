@@ -151,6 +151,16 @@ impl Analyzer<'_> {
             return;
         }
         if !require_exhaustive && matches!(self.tys.get(head), TyKind::Never) {
+            // Variant-tag catch arms over a non-throwing `try` body already report `E0411` during
+            // type checking; emit `W0410` on catch-all/non-variant arms that can never trigger.
+            for arm in arms {
+                if !tir_pat_contains_variant(&arm.pat) {
+                    self.diagnostics.push(
+                        Diagnostic::warning(ErrorCode::W0410, "unreachable catch arm")
+                            .with_primary_label(arm.span, "this arm will never be reached"),
+                    );
+                }
+            }
             return;
         }
 
@@ -300,6 +310,9 @@ impl Analyzer<'_> {
             }
             TyKind::Variant(vrow) => match &row[0] {
                 Pat::Variant { tag, payload } => {
+                    if vrow.tail == RowTail::Closed && !vrow.cases.contains_key(tag) {
+                        return None;
+                    }
                     let case_pty = vrow.cases.get(tag).copied().flatten();
                     let mut new_tys = Vec::new();
                     if let Some(pty) = case_pty {
@@ -468,6 +481,16 @@ fn expand_or_pat(pat: &Pat) -> Vec<Pat> {
     match pat {
         Pat::Or(alts) => alts.iter().flat_map(expand_or_pat).collect(),
         other => vec![other.clone()],
+    }
+}
+
+fn tir_pat_contains_variant(pat: &TirPat) -> bool {
+    match pat {
+        TirPat::Variant { .. } => true,
+        TirPat::Or(alts) => alts.iter().any(tir_pat_contains_variant),
+        TirPat::Tuple(elems) => elems.iter().any(tir_pat_contains_variant),
+        TirPat::Record { fields, .. } => fields.iter().any(|(_, p)| tir_pat_contains_variant(p)),
+        TirPat::Wildcard | TirPat::Literal(_) | TirPat::Ident(_, _) => false,
     }
 }
 
@@ -758,5 +781,57 @@ pub fn guardedNonExhaustive(x: Option<Int>) -> Int {
         let w0410_count = diags.iter().filter(|d| d.code == ErrorCode::W0410).count();
         assert_eq!(e0410_count, 2, "{diags:?}");
         assert_eq!(w0410_count, 1, "{diags:?}");
+    }
+
+    #[test]
+    fn reports_unreachable_never_catch_and_rejects_missing_closed_variant_tag() {
+        let mut interner = Interner::new();
+        let src = r#"
+pub fn deadCatch() -> Int {
+  try {
+    42
+  } catch _ {
+    _ => 0,
+  }
+}
+"#;
+        let parsed = parse(FileId::new(0), src);
+        let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
+        let resolved = resolve_module(&lowered.hir, &interner);
+        let mut checked = check_module(&lowered.hir, &resolved, &mut interner);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+
+        let diags = crate::analyze_module(&checked.tir, &mut checked.tys, &interner);
+        assert_eq!(
+            diags.iter().filter(|d| d.code == ErrorCode::W0410).count(),
+            1,
+            "{diags:?}"
+        );
+
+        // Closed variant row `[#A | #B]` must never produce a witness for an absent tag `#Ghost`.
+        let mut tys = yuzu_ty::TyInterner::new();
+        let a_sym = interner.intern("A");
+        let b_sym = interner.intern("B");
+        let ghost_sym = interner.intern("Ghost");
+        let mut cases = yuzu_base::fx_index_map();
+        cases.insert(a_sym, None);
+        cases.insert(b_sym, None);
+        let closed_var = tys.alloc(TyKind::Variant(yuzu_ty::VariantRow::closed(cases)));
+        let mut analyzer_diags = Vec::new();
+        let mut analyzer = Analyzer {
+            tys: &mut tys,
+            interner: &interner,
+            transparent_scopes: yuzu_base::fx_index_set(),
+            diagnostics: &mut analyzer_diags,
+        };
+        let ghost_pat = Pat::Variant {
+            tag: ghost_sym,
+            payload: None,
+        };
+        assert!(
+            analyzer
+                .find_witness(&[], &[ghost_pat], &[closed_var])
+                .is_none()
+        );
     }
 }

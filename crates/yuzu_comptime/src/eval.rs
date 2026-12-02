@@ -368,26 +368,26 @@ impl DefaultComptimeEngine {
                     other => return Ok(other),
                 };
                 for arm in arms {
-                    let mut bound = fx_index_map();
-                    if match_tir_pat(&arm.pat, &scrut, &mut bound) {
-                        let mut arm_env = LocalBindingsGuard::enter(env, bound);
-                        let guard_ok = if let Some(g) = &arm.guard {
-                            match self.eval_tir_expr(host, g, &mut arm_env, call_span)? {
-                                EvalFlow::Value(ComptimeValue::Bool(b)) => b,
-                                EvalFlow::Value(_) => {
-                                    return Err(ComptimeError::error(
-                                        ErrorCode::E0503,
-                                        "match guard must evaluate to `Bool` at compile time",
-                                        g.span,
-                                        "expected `Bool`",
-                                    ));
-                                }
-                                other => return Ok(other),
-                            }
-                        } else {
-                            true
+                    if let Some(g) = &arm.guard {
+                        let mut pending = vec![(&arm.pat, &scrut)];
+                        let arm_ctx = GuardedArmCtx {
+                            guard: g,
+                            body: &arm.body,
+                            call_span,
                         };
-                        if guard_ok {
+                        if let Some(flow) = self.try_eval_guarded_pat_list(
+                            host,
+                            &mut pending,
+                            &arm_ctx,
+                            env,
+                            &fx_index_map(),
+                        )? {
+                            return Ok(flow);
+                        }
+                    } else {
+                        let mut bound = fx_index_map();
+                        if match_tir_pat(&arm.pat, &scrut, &mut bound) {
+                            let mut arm_env = LocalBindingsGuard::enter(env, bound);
                             return self.eval_tir_expr(host, &arm.body, &mut arm_env, call_span);
                         }
                     }
@@ -669,5 +669,143 @@ pub(crate) fn match_tir_pat(
             }
             false
         }
+    }
+}
+
+struct GuardedArmCtx<'a> {
+    guard: &'a TirExpr,
+    body: &'a TirExpr,
+    call_span: Span,
+}
+
+impl DefaultComptimeEngine {
+    /// Lazily explores all matching binding assignments for a guarded `match` arm in left-to-right
+    /// OR-alternative order, charging `FuelBudget` per step and short-circuiting on the first
+    /// candidate whose guard evaluates to `true`.
+    fn try_eval_guarded_pat_list<'a>(
+        &mut self,
+        host: &mut ComptimeHost<'_>,
+        pending: &mut Vec<(&'a TirPat, &'a ComptimeValue)>,
+        arm: &GuardedArmCtx<'_>,
+        env: &mut ComptimeEnv,
+        bound: &FxIndexMap<LocalId, ComptimeValue>,
+    ) -> Result<Option<EvalFlow>, ComptimeError> {
+        self.budget.step(arm.guard.span)?;
+        let Some((pat, val)) = pending.pop() else {
+            let mut arm_env = LocalBindingsGuard::enter(env, bound.clone());
+            let guard_ok = match self.eval_tir_expr(host, arm.guard, &mut arm_env, arm.call_span)? {
+                EvalFlow::Value(ComptimeValue::Bool(b)) => b,
+                EvalFlow::Value(_) => {
+                    return Err(ComptimeError::error(
+                        ErrorCode::E0503,
+                        "match guard must evaluate to `Bool` at compile time",
+                        arm.guard.span,
+                        "expected `Bool`",
+                    ));
+                }
+                other => return Ok(Some(other)),
+            };
+            if guard_ok {
+                return self
+                    .eval_tir_expr(host, arm.body, &mut arm_env, arm.call_span)
+                    .map(Some);
+            }
+            return Ok(None);
+        };
+
+        let result = match pat {
+            TirPat::Wildcard => self.try_eval_guarded_pat_list(host, pending, arm, env, bound),
+            TirPat::Literal(_) => {
+                let mut tmp = fx_index_map();
+                if match_tir_pat(pat, val, &mut tmp) {
+                    self.try_eval_guarded_pat_list(host, pending, arm, env, bound)
+                } else {
+                    Ok(None)
+                }
+            }
+            TirPat::Ident(lid, _) => {
+                let mut next = bound.clone();
+                next.insert(*lid, val.clone());
+                self.try_eval_guarded_pat_list(host, pending, arm, env, &next)
+            }
+            TirPat::Variant { tag, payload } => {
+                if let ComptimeValue::Variant {
+                    tag: vtag,
+                    payload: vpayload,
+                } = val
+                    && tag == vtag
+                {
+                    match (payload, vpayload) {
+                        (Some(sub), Some(vp)) => {
+                            pending.push((sub, vp));
+                            let res =
+                                self.try_eval_guarded_pat_list(host, pending, arm, env, bound);
+                            pending.pop();
+                            res
+                        }
+                        (None, None) => {
+                            self.try_eval_guarded_pat_list(host, pending, arm, env, bound)
+                        }
+                        _ => Ok(None),
+                    }
+                } else {
+                    Ok(None)
+                }
+            }
+            TirPat::Tuple(elems) => {
+                if let ComptimeValue::Tuple(vals) = val
+                    && elems.len() == vals.len()
+                {
+                    let saved = pending.len();
+                    for (p, v) in elems.iter().zip(vals).rev() {
+                        pending.push((p, v));
+                    }
+                    let res = self.try_eval_guarded_pat_list(host, pending, arm, env, bound);
+                    pending.truncate(saved);
+                    res
+                } else {
+                    Ok(None)
+                }
+            }
+            TirPat::Record { fields, .. } => {
+                if let ComptimeValue::Record(map) = val {
+                    let saved = pending.len();
+                    let mut all_present = true;
+                    for (k, sub) in fields.iter().rev() {
+                        if let Some(fv) = map.get(k) {
+                            pending.push((sub, fv));
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    let res = if all_present {
+                        self.try_eval_guarded_pat_list(host, pending, arm, env, bound)
+                    } else {
+                        Ok(None)
+                    };
+                    pending.truncate(saved);
+                    res
+                } else {
+                    Ok(None)
+                }
+            }
+            TirPat::Or(alts) => {
+                let mut found = None;
+                for alt in alts {
+                    pending.push((alt, val));
+                    let res = self.try_eval_guarded_pat_list(host, pending, arm, env, bound);
+                    pending.pop();
+                    if let Some(flow) = res? {
+                        found = Some(flow);
+                        break;
+                    }
+                }
+                Ok(found)
+            }
+        };
+
+        pending.push((pat, val));
+        result
     }
 }

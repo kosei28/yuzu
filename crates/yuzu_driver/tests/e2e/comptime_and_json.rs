@@ -867,3 +867,213 @@ pub mod ForwardMeta {
     assert_eq!(res["dictHit"], 1999);
     Ok(())
 }
+
+#[test]
+fn e2e_ctfe_or_backtrack_spec_ctfe_mixed_row_scc_and_opt_chain_json()
+-> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:json" use Json;
+from "std:type" use Type;
+
+// 1. Guarded OR-pattern backtracking in CTFE (top-level, nested, and lazy 2^20 tuple)
+comptime fn ctOrGuard() -> Int {
+  match (1, 2) {
+    (x, _) | (_, x) if x == 2 => x,
+    _ => 0,
+  }
+}
+
+comptime fn ctNestedOrGuard() -> Int {
+  match (#A(1), #B(2)) {
+    (#A(x), _) | (_, #B(x)) if x == 2 => x + 10,
+    _ => 0,
+  }
+}
+
+// Lazy DFS short-circuits on the very first match without materializing 2^20 candidates
+comptime fn ctLazyOrTuple() -> Int {
+  match (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) {
+    (0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _) if true => 55,
+    _ => 0,
+  }
+}
+
+const CT_OR_GUARD: Int = ctOrGuard();
+const CT_NESTED_OR_GUARD: Int = ctNestedOrGuard();
+const CT_LAZY_OR_TUPLE: Int = ctLazyOrTuple();
+
+fn rtOrGuard() -> Int {
+  match (1, 2) {
+    (x, _) | (_, x) if x == 2 => x,
+    _ => 0,
+  }
+}
+
+// 2. Specialized `fn<comptime T: type>` registered in `ctfe_fns` and callable from `comptime fn`
+type User = { id: Int, name: String, active: Bool };
+
+fn fieldCount<comptime T: type>() -> Int {
+  comptime if Type::isRecord(T) {
+    let mut n = 0;
+    comptime for _f in Type::fields(T) {
+      n = n + 1;
+    }
+    n
+  } else {
+    0
+  }
+}
+
+comptime fn ctUserFields() -> Int {
+  fieldCount<User>()
+}
+
+const USER_FIELDS: Int = ctUserFields();
+
+// 3. SCC effect propagation respects `provide` / `try` barriers and explicit-effect callees
+fn innerAsk<comptime T: type>(x: T) -> Int ! { Ask<{ k: Int }> } {
+  let _ = x;
+  (perform Ask()).k
+}
+
+fn innerThrow<comptime T: type>(x: T) -> Int ! { Throw<[#InnerErr(Int)]> } {
+  let _ = x;
+  throw #InnerErr(77);
+}
+
+fn outerBarrier<comptime T: type>(x: T) -> Int {
+  let a = provide { k: 13 } {
+    innerAsk<T>(x)
+  };
+  let b = try {
+    innerThrow<T>(x)
+  } catch _ {
+    #InnerErr(v) => v,
+  };
+  a + b
+}
+
+// 4. Mixed `fn<comptime T: type, ..E>` / `fn<comptime T: type, ..R>` specialization
+fn logAndRun<comptime T: type, ..E>(x: T, f: () -> Int ! { ..E }) -> Int ! { ..E } {
+  let bonus = comptime if Type::isPrimitive(T) { 100 } else { 0 };
+  let _ = x;
+  bonus + f()
+}
+
+fn withTagged<comptime T: type, ..R>(x: T, r: { ..R }) -> { tag: Int, ..R } {
+  let tag = comptime if Type::isRecord(T) { 9 } else { 3 };
+  let _ = x;
+  { ...r, tag }
+}
+
+fn applyPoly<comptime T: type, ..E>(x: T, f: (T) -> T ! { ..E }) -> T ! { ..E } {
+  f(x)
+}
+
+async fn asyncSpecThrow<comptime T: type>(x: T) -> Int {
+  let _ = x;
+  throw #AsyncBoom(33);
+}
+
+fn spawnAsyncSpec<comptime T: type>(x: T) -> Task<Int, [#AsyncBoom(Int)]> {
+  asyncSpecThrow<T>(x)
+}
+
+fn pureFive() -> Int { 5 }
+fn askSeven() -> Int ! { Ask<{ v: Int }> } { (perform Ask()).v }
+
+// 5. Recursive `Option<OptChain>` JSON decode has no phantom `#TypeMismatch`
+type OptChain = Option<OptChain>;
+
+fn decodeOptChain(raw: String) -> Bool ! { Throw<[#InvalidJson]> } {
+  let parsed = Json::decode<OptChain>(raw);
+  match parsed {
+    #None => true,
+    #Some(_) => false,
+  }
+}
+
+// Normal recursive type still propagates `#TypeMismatch` via SCC fixpoint
+type IntList = [#Nil | #Cons((Int, IntList))];
+
+fn decodeIntListMismatch(raw: String) -> Bool ! { Throw<[#InvalidJson]> } {
+  try {
+    let _ = Json::decode<IntList>(raw);
+    false
+  } catch _ {
+    #TypeMismatch(_) => true,
+  }
+}
+
+pub async fn main() -> {
+  ctOrGuard: Int,
+  rtOrGuard: Int,
+  ctNestedOrGuard: Int,
+  ctLazyOrTuple: Int,
+  userFields: Int,
+  barrierPure: Int,
+  mixedInferredPure: Int,
+  mixedInferredAsk: Int,
+  mixedExplicitAsk: Int,
+  mixedRowTag: Int,
+  mixedRowExtra: Int,
+  applyBidirPure: Int,
+  applyBidirAsk: Int,
+  spawnedAsyncErr: Int,
+  optChainNull: Bool,
+  intListMismatch: Bool,
+} ! { Throw<[#InvalidJson]> } {
+  let barrierPure = outerBarrier<Int>(1);
+  let mixedInferredPure = logAndRun(1, pureFive);
+  let mixedInferredAsk = provide { v: 7 } { logAndRun(1, askSeven) };
+  let mixedExplicitAsk = provide { v: 8 } { logAndRun<Int>(1, askSeven) };
+  let tagged = withTagged({ a: 1 }, { extra: 42 });
+  let applyBidirPure = applyPoly(21, (n) => n + n);
+  let applyBidirAsk = provide { k: 5 } { applyPoly(10, (n) => n + (perform Ask()).k) };
+  let task = spawnAsyncSpec<Int>(1);
+  let spawnedAsyncErr = try {
+    await task
+  } catch _ {
+    #AsyncBoom(v) => v,
+  };
+  let optChainNull = decodeOptChain("null");
+  let intListMismatch = decodeIntListMismatch("123");
+  {
+    ctOrGuard: CT_OR_GUARD,
+    rtOrGuard: rtOrGuard(),
+    ctNestedOrGuard: CT_NESTED_OR_GUARD,
+    ctLazyOrTuple: CT_LAZY_OR_TUPLE,
+    userFields: USER_FIELDS,
+    barrierPure,
+    mixedInferredPure,
+    mixedInferredAsk,
+    mixedExplicitAsk,
+    mixedRowTag: tagged.tag,
+    mixedRowExtra: tagged.extra,
+    applyBidirPure,
+    applyBidirAsk,
+    spawnedAsyncErr,
+    optChainNull,
+    intListMismatch,
+  }
+}
+"#;
+    let res = run_yuzu_e2e("ctfe_or_spec_mixed_and_json_scc", src)?;
+    assert_eq!(res["ctOrGuard"], 2);
+    assert_eq!(res["rtOrGuard"], 2);
+    assert_eq!(res["ctNestedOrGuard"], 12);
+    assert_eq!(res["ctLazyOrTuple"], 55);
+    assert_eq!(res["userFields"], 3);
+    assert_eq!(res["barrierPure"], 90);
+    assert_eq!(res["mixedInferredPure"], 105);
+    assert_eq!(res["mixedInferredAsk"], 107);
+    assert_eq!(res["mixedExplicitAsk"], 108);
+    assert_eq!(res["mixedRowTag"], 9);
+    assert_eq!(res["mixedRowExtra"], 42);
+    assert_eq!(res["applyBidirPure"], 42);
+    assert_eq!(res["applyBidirAsk"], 15);
+    assert_eq!(res["spawnedAsyncErr"], 33);
+    assert_eq!(res["optChainNull"], true);
+    assert_eq!(res["intListMismatch"], true);
+    Ok(())
+}

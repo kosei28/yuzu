@@ -985,10 +985,10 @@ impl Checker<'_> {
             if let Some((_, targs)) = call_expr
                 && !targs.is_empty()
             {
-                let name = self.resolved.defs[def_id.0 as usize]
-                    .name
-                    .display(self.interner)
-                    .into_owned();
+                let name = self.resolved.defs.get(def_id.0 as usize).map_or_else(
+                    || "<specialized>".to_owned(),
+                    |d| d.name.display(self.interner).into_owned(),
+                );
                 self.check_type_arg_count(targs, &name, 0, span);
             }
             return scheme.ty;
@@ -1001,10 +1001,10 @@ impl Checker<'_> {
 
         let explicit = call_expr.filter(|(_, targs)| !targs.is_empty());
         if let Some((_, targs)) = explicit {
-            let name = self.resolved.defs[def_id.0 as usize]
-                .name
-                .display(self.interner)
-                .into_owned();
+            let name = self.resolved.defs.get(def_id.0 as usize).map_or_else(
+                || "<specialized>".to_owned(),
+                |d| d.name.display(self.interner).into_owned(),
+            );
             self.check_type_arg_count(targs, &name, scheme.type_params.len(), span);
             for (idx, &tp) in scheme.type_params.iter().enumerate() {
                 let kind = self.resolved.type_params[tp.0 as usize].kind;
@@ -1153,7 +1153,7 @@ impl Checker<'_> {
             .substitute_maps(scheme.ty, &ty_map, &rec_map, &var_map, &eff_map)
     }
 
-    fn instantiate_fresh_row_param(
+    pub(super) fn instantiate_fresh_row_param(
         &mut self,
         scheme: &FnScheme,
         tp: TypeParamId,

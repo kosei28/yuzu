@@ -1,0 +1,21 @@
+// mode: check-fail
+
+// 1. Non-prefix `comptime T: type` cannot use comptime-only partial type arguments.
+fn non_prefix<..R, comptime T: type>(r: { ..R }, x: T) -> { ..R } {
+  let _ = x;
+  r
+}
+
+fn bad_non_prefix_call() -> { a: Int } {
+  non_prefix<Int>({ a: 1 }, 2) //~ ERROR E0301
+}
+
+// 2. Exponential guarded OR-pattern backtracking in CTFE respects fuel budget (E0501).
+comptime fn exponential_or_fuel() -> Int {
+  match (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) {
+    (0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _, 0 | _) if false => 1,
+    _ => 0,
+  }
+}
+
+const EXPONENTIAL_OR_FUEL: Int = exponential_or_fuel(); //~ ERROR E0501

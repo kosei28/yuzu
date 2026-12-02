@@ -1,0 +1,9 @@
+// mode: check-pass
+
+pub fn dead_wildcard_catch() -> Int {
+  try {
+    42
+  } catch _ {
+    _ => 0, //~ WARNING W0410
+  }
+}
