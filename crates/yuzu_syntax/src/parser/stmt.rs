@@ -105,7 +105,7 @@ impl Parser<'_> {
                 self.complete(m, SyntaxKind::ASSIGN_STMT);
             }
             _ => {
-                let Some(expr) = self.parse_expr() else {
+                let Some(expr) = self.parse_stmt_expr() else {
                     return;
                 };
                 if self.at(SyntaxKind::SEMI) {

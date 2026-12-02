@@ -35,6 +35,21 @@ impl Parser<'_> {
         self.parse_expr_bp(0)
     }
 
+    /// Parse an expression in statement position: stops immediately after a block-like primary
+    /// expression (`{ ... }`, `if`, `match`, `try`, `provide`) when followed by `-`, so a
+    /// following unary `-x` statement is never misparsed as binary subtraction.
+    pub(super) fn parse_stmt_expr(&mut self) -> Option<CompletedMarker> {
+        let lhs = self.parse_prefix_or_postfix()?;
+        if self
+            .completed_kind(lhs)
+            .is_some_and(SyntaxKind::is_block_like_expr)
+            && self.at(SyntaxKind::MINUS)
+        {
+            return Some(lhs);
+        }
+        self.parse_expr_bp_with_lhs(lhs, 0)
+    }
+
     pub(super) fn parse_header_expr(&mut self) -> Option<CompletedMarker> {
         self.with_restrictions(ExprRestrictions::HEADER, |p| p.parse_expr_bp(0))
     }
@@ -44,7 +59,15 @@ impl Parser<'_> {
     }
 
     fn parse_expr_bp(&mut self, min_bp: u8) -> Option<CompletedMarker> {
-        let mut lhs = self.parse_prefix_or_postfix()?;
+        let lhs = self.parse_prefix_or_postfix()?;
+        self.parse_expr_bp_with_lhs(lhs, min_bp)
+    }
+
+    fn parse_expr_bp_with_lhs(
+        &mut self,
+        mut lhs: CompletedMarker,
+        min_bp: u8,
+    ) -> Option<CompletedMarker> {
         let mut prev_non_assoc_bp: Option<u8> = None;
 
         while let Some((l_bp, r_bp, assoc)) = infix_bp(self.current()) {
@@ -344,8 +367,8 @@ impl Parser<'_> {
             self.complete(g, SyntaxKind::MATCH_GUARD);
         }
         self.expect(SyntaxKind::FAT_ARROW);
-        let is_block = self.at(SyntaxKind::L_BRACE) && !self.is_record_literal_start();
-        self.parse_nested_expr();
+        let body = self.parse_nested_expr();
+        let is_block = body.is_some_and(|cm| self.completed_kind(cm) == Some(SyntaxKind::BLOCK));
         if is_block {
             self.eat(SyntaxKind::COMMA);
         } else if !self.at(SyntaxKind::R_BRACE) {

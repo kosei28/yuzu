@@ -35,23 +35,36 @@ pub fn classify_specifier(spec: &str) -> SpecifierKind<'_> {
             SpecifierKind::Npm(rest)
         }
     } else if let Some(rest) = spec.strip_prefix("#/") {
-        if rest.ends_with(".yuzu")
-            && rest.len() > ".yuzu".len()
+        if has_nonempty_stem_with_ext(rest, &[".yuzu"])
             && !rest.split('/').any(|seg| seg == ".." || seg.is_empty())
         {
             SpecifierKind::Rooted(rest)
         } else {
             SpecifierKind::Invalid
         }
-    } else if let Some(rest) = spec.strip_prefix("./").or_else(|| spec.strip_prefix("../")) {
-        if rest.ends_with(".yuzu") && rest.len() > ".yuzu".len() && !rest.ends_with("/.yuzu") {
-            SpecifierKind::Relative(spec)
-        } else {
-            SpecifierKind::Invalid
-        }
+    } else if is_valid_relative_path_with_ext(spec, &[".yuzu"]) {
+        SpecifierKind::Relative(spec)
     } else {
         SpecifierKind::Invalid
     }
+}
+
+fn has_nonempty_stem_with_ext(path: &str, exts: &[&str]) -> bool {
+    if path.is_empty() || path.split('/').any(str::is_empty) {
+        return false;
+    }
+    let Some(file_name) = path.rsplit('/').next() else {
+        return false;
+    };
+    exts.iter()
+        .any(|ext| file_name.len() > ext.len() && file_name.ends_with(ext))
+}
+
+fn is_valid_relative_path_with_ext(spec: &str, exts: &[&str]) -> bool {
+    let Some(rest) = spec.strip_prefix("./").or_else(|| spec.strip_prefix("../")) else {
+        return false;
+    };
+    has_nonempty_stem_with_ext(rest, exts)
 }
 
 /// Check whether a `std:<name>` module name exists in the compiler's standard library.
@@ -64,8 +77,7 @@ pub fn is_known_std_module(name: &str) -> bool {
 #[must_use]
 pub fn is_valid_extern_specifier(spec: &str) -> bool {
     matches!(classify_specifier(spec), SpecifierKind::Npm(_))
-        || ((spec.starts_with("./") || spec.starts_with("../"))
-            && (spec.ends_with(".mjs") || spec.ends_with(".js")))
+        || is_valid_relative_path_with_ext(spec, &[".mjs", ".js"])
 }
 
 /// Directed file import edge `from_file -> to_file` with the `from` specifier span.
@@ -272,5 +284,55 @@ mod tests {
         assert_eq!(cycle_diags.len(), 1);
         assert_eq!(cycle_diags[0].code, ErrorCode::E0201);
         assert_eq!(cycle_diags[0].labels.len(), 2);
+    }
+
+    #[test]
+    fn rejects_stemless_and_empty_segment_specifiers() {
+        for invalid in [
+            "./.yuzu",
+            "../.yuzu",
+            "./dir/.yuzu",
+            "./a//b.yuzu",
+            "#/.yuzu",
+            "#/dir/.yuzu",
+            "#/a//b.yuzu",
+            "#/../a.yuzu",
+        ] {
+            assert_eq!(
+                classify_specifier(invalid),
+                SpecifierKind::Invalid,
+                "expected invalid specifier for `{invalid}`"
+            );
+        }
+        assert_eq!(
+            classify_specifier("./a.yuzu"),
+            SpecifierKind::Relative("./a.yuzu")
+        );
+        assert_eq!(
+            classify_specifier("#/dir/a.yuzu"),
+            SpecifierKind::Rooted("dir/a.yuzu")
+        );
+
+        for invalid_ext in [
+            "./.mjs",
+            "./.js",
+            "../.mjs",
+            "../.js",
+            "./dir/.mjs",
+            "./a//b.mjs",
+            "foo.mjs",
+            "npm:",
+        ] {
+            assert!(
+                !is_valid_extern_specifier(invalid_ext),
+                "expected invalid extern specifier for `{invalid_ext}`"
+            );
+        }
+        for valid_ext in ["./a.mjs", "../b.js", "./dir/c.mjs", "npm:lodash"] {
+            assert!(
+                is_valid_extern_specifier(valid_ext),
+                "expected valid extern specifier for `{valid_ext}`"
+            );
+        }
     }
 }

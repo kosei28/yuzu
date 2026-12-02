@@ -790,3 +790,98 @@ record(base);
     assert_eq!(check_h, serde_json::json!(["shadow_ok", "priv_spec"]));
     Ok(())
 }
+
+#[test]
+fn e2e_syntax_and_resolve_edge_cases() -> Result<(), Box<dyn std::error::Error>> {
+    let src = r#"
+from "std:type" use Type;
+
+const X: Int = 1;
+type T = Int;
+
+mod ShadowUse {
+  mod A {
+    pub const X: Int = 2;
+  }
+  use X as Y;
+  use A::X;
+  pub fn getY() -> Int { Y }
+}
+
+mod OuterUseFallback {
+  use X as Z;
+  pub fn getZ() -> Int { Z }
+}
+
+mod ShadowPrim {
+  type String = Int;
+  pub fn addShadowed(a: String, b: String) -> String { a + b }
+}
+
+fn localShadowPrim<comptime S: type>(v: Int) -> Int {
+  let String = Type::inner(S);
+  let x: String = v;
+  x + 1
+}
+
+fn localShadowTypeParam<T, comptime U: type>(_v: T, n: Int) -> Int {
+  let T = Type::inner(U);
+  let x: T = n;
+  x + 2
+}
+
+fn blockThenUnaryNeg(flag: Bool, n: Int) -> Int {
+  let mut acc = n;
+  if flag {
+    acc = acc + 5;
+  }
+  -acc
+}
+
+fn matchTypedBraceClosure() -> Int {
+  match (y: Int) { y } {
+    f => f(7),
+  }
+}
+
+fn closureParamTypeBeforeBinding() -> Int {
+  let f = (T: Int, x: T) => x + T;
+  f(10, 5)
+}
+
+pub fn main() -> {
+  shadowY: Int,
+  fallbackZ: Int,
+  shadowPrimMod: Int,
+  shadowPrimLocal: Int,
+  shadowTypeParamLocal: Int,
+  blockNegTrue: Int,
+  blockNegFalse: Int,
+  matchClosure: Int,
+  closureParamScope: Int,
+} {
+  {
+    shadowY: ShadowUse::getY(),
+    fallbackZ: OuterUseFallback::getZ(),
+    shadowPrimMod: ShadowPrim::addShadowed(3, 4),
+    shadowPrimLocal: localShadowPrim<Option<Int>>(19),
+    shadowTypeParamLocal: localShadowTypeParam<String, Option<Int>>("ignored", 23),
+    blockNegTrue: blockThenUnaryNeg(true, 4),
+    blockNegFalse: blockThenUnaryNeg(false, 4),
+    matchClosure: matchTypedBraceClosure(),
+    closureParamScope: closureParamTypeBeforeBinding(),
+  }
+}
+"#;
+    let res = run_yuzu_e2e("syntax_and_resolve_edge_cases", src)?;
+    assert_eq!(res["shadowY"], 2);
+    assert_eq!(res["fallbackZ"], 1);
+    assert_eq!(res["shadowPrimMod"], 7);
+    assert_eq!(res["shadowPrimLocal"], 20);
+    assert_eq!(res["shadowTypeParamLocal"], 25);
+    assert_eq!(res["blockNegTrue"], -9);
+    assert_eq!(res["blockNegFalse"], -4);
+    assert_eq!(res["matchClosure"], 7);
+    assert_eq!(res["closureParamScope"], 15);
+    Ok(())
+}

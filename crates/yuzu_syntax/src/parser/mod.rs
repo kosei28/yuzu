@@ -532,6 +532,94 @@ if true {
         );
     }
 
+    #[test]
+    fn parses_block_stmt_boundary_typed_match_closure_and_rejects_empty_lists() {
+        // Block-like statement followed by unary `-x` must parse as two statements, not subtraction.
+        let p_block_unary = parse(
+            FileId::new(0),
+            "fn f(c: Bool, x: Int) -> Int { if c { 1; }\n -x }",
+        );
+        assert!(
+            p_block_unary.diagnostics().is_empty(),
+            "{:?}",
+            p_block_unary.diagnostics()
+        );
+        let has_binary = p_block_unary
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == SyntaxKind::BINARY_EXPR);
+        let has_unary = p_block_unary
+            .syntax()
+            .descendants()
+            .any(|n| n.kind() == SyntaxKind::UNARY_EXPR);
+        assert!(
+            !has_binary,
+            "block stmt must not combine with following `-x`"
+        );
+        assert!(has_unary, "expected unary `-x` as tail expression");
+
+        // Block-like statement followed by `(x)` or `!c` stays separated, while valid
+        // block-headed binary/pipe expressions in statement/tail/let position still parse.
+        for valid in [
+            "fn f(c: Bool, x: Int) -> Int { if c { 1; }\n(x) }",
+            "fn f(c: Bool) -> Bool { if c { 1; }\n!c }",
+            "fn f(c: Bool) -> Int { let x = if c { 1 } else { 2 } + 3; x }",
+            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } + 3 }",
+            "fn f() -> Int { { 1 } + 2 }",
+            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } |> inc() }",
+            "fn f(c: Bool) -> Int { if c { 1 } else { 2 } + 3; 0 }",
+        ] {
+            let p = parse(FileId::new(0), valid);
+            assert!(
+                p.diagnostics().is_empty(),
+                "expected `{valid}` to parse cleanly, got {:?}",
+                p.diagnostics()
+            );
+        }
+
+        // Typed brace closure in `match` scrutinee position.
+        let p_closure = parse(
+            FileId::new(0),
+            "fn f() -> Int { match (y: Int) { y } { g => g(7) } }",
+        );
+        assert!(
+            p_closure.diagnostics().is_empty(),
+            "{:?}",
+            p_closure.diagnostics()
+        );
+
+        // Compound expression starting with a block in a match arm still requires a comma.
+        let p_arm = parse(
+            FileId::new(0),
+            "fn f(x: Int) -> Int { match x { 1 => { 1 } + 2 _ => 0 } }",
+        );
+        assert!(
+            p_arm
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == ErrorCode::E0104),
+            "expected E0104 for missing comma after block-headed binary match arm, got {:?}",
+            p_arm.diagnostics()
+        );
+
+        // Empty variant types, trailing `|`, and empty `<>` type param/arg lists are rejected.
+        for bad in [
+            "type E = [];",
+            "type E = [|];",
+            "type E = [#A |];",
+            "fn bad<>() -> Int { 1 }",
+            "fn f() -> Int { id<>(1) }",
+            "type E = Option<>;",
+        ] {
+            let p = parse(FileId::new(0), bad);
+            assert!(
+                p.diagnostics().iter().any(|d| d.code == ErrorCode::E0104),
+                "expected E0104 for `{bad}`, got {:?}",
+                p.diagnostics()
+            );
+        }
+    }
+
     proptest! {
         #[test]
         fn lossless_round_trip_on_arbitrary_utf8(input in ".*") {

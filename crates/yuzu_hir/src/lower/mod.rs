@@ -226,6 +226,34 @@ pub fn f(x: Int) -> Int {
             !has_leading_quote,
             "unterminated string retained leading quote"
         );
+
+        // Missing return type after explicit `->` must lower to `TypeExpr::Error` (not `Unit`)
+        // for both `fn` and `extern fn`.
+        let src_missing_ret = r#"
+fn missing_fn_ret() -> ! {} { 1 }
+from "./a.mjs" extern {
+  fn missing_extern_ret() -> ;
+}
+"#;
+        let p_missing_ret = parse(FileId::new(0), src_missing_ret);
+        let l_missing_ret = lower_file(FileId::new(0), &p_missing_ret.syntax(), &mut interner);
+        let ItemKind::Fn(fn_decl) = &l_missing_ret.hir.items[l_missing_ret.hir.root_items[0]].kind
+        else {
+            panic!("expected fn");
+        };
+        assert!(matches!(
+            l_missing_ret.hir.types[fn_decl.sig.ret_ty],
+            TypeExpr::Error
+        ));
+        let ItemKind::ExternBlock(eb) =
+            &l_missing_ret.hir.items[l_missing_ret.hir.root_items[1]].kind
+        else {
+            panic!("expected extern block");
+        };
+        assert!(matches!(
+            l_missing_ret.hir.types[eb.fns[0].sig.ret_ty],
+            TypeExpr::Error
+        ));
     }
 
     #[test]

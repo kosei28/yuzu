@@ -60,7 +60,7 @@ impl LowerCtx<'_> {
                 Ok(val) => return Literal::Float(if negated { -val } else { val }),
                 Err(_) => {
                     self.diagnostics.push(
-                        Diagnostic::error(ErrorCode::E0106, "invalid float literal")
+                        Diagnostic::error(ErrorCode::E0100, "invalid float literal")
                             .with_primary_label(Span::new(self.file, range), "invalid float"),
                     );
                     return Literal::Float(0.0);
@@ -78,7 +78,7 @@ impl LowerCtx<'_> {
                 Ok(canonical) => return Literal::BigInt(canonical),
                 Err(()) => {
                     self.diagnostics.push(
-                        Diagnostic::error(ErrorCode::E0106, "invalid `BigInt` literal")
+                        Diagnostic::error(ErrorCode::E0100, "invalid `BigInt` literal")
                             .with_primary_label(Span::new(self.file, range), "invalid `BigInt`"),
                     );
                     return Literal::BigInt("0".to_owned());
@@ -121,6 +121,8 @@ impl LowerCtx<'_> {
                             hex.push(c);
                         }
                         if closed
+                            && !hex.is_empty()
+                            && hex.bytes().all(|b| b.is_ascii_hexdigit())
                             && let Ok(code) = u32::from_str_radix(&hex, 16)
                             && let Some(decoded) = char::from_u32(code)
                         {
