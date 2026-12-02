@@ -126,7 +126,7 @@ pub fn compile_source_with_budget(
     let lowered = lower_file(file_id, &parsed.syntax(), &mut interner);
     sink.extend(lowered.diagnostics);
 
-    let resolved = resolve_module(&lowered.hir, &mut interner);
+    let resolved = resolve_module(&lowered.hir, &interner);
     sink.extend(resolved.diagnostics.iter().cloned());
 
     let mut comptime = DefaultComptimeEngine::new(budget);
@@ -286,7 +286,7 @@ pub fn compile_project_entry_with_budget(
     sink.extend(dag_diags);
 
     let hir_refs: FxIndexMap<FileId, &ModuleHir> = hirs.iter().map(|(&id, h)| (id, h)).collect();
-    let resolved = resolve_project(&hir_refs, &order, &import_map, &mut interner);
+    let resolved = resolve_project(&hir_refs, &order, &import_map, &interner);
     sink.extend(resolved.diagnostics.iter().cloned());
 
     let mut comptime = DefaultComptimeEngine::new(budget);
