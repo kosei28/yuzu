@@ -75,7 +75,7 @@ attempts = attempts + 1;
 | `String` | `"hello\n"` | UTF-16 コード単位列のイミュータブル文字列。実行時は `string` |
 | `(T1, T2, ...)` | `(1, "ok")` | 要素数2以上の固定長タプル。実行時は固定長配列 `[1, "ok"]` |
 | `Array<T>` | `[1, 2, 3]` | 同種要素のイミュータブル配列。実行時はJavaScript配列 |
-| `Dict<K, V>` | `Dict::empty()` | キー型 `K`・値型 `V` のイミュータブル辞書。実行時は `Map` ベース表現 |
+| `Dict<K, V>` | `Dict::empty()` | キー型 `K`（`Unit`, `Never`, `Bool`, `Int`, `BigInt`, `String` のいずれか。`Float` は `NaN` 非反射のため不可）・値型 `V` のイミュータブル辞書。実行時は `Map` ベース表現 |
 | `Task<T, E>` | `fetchUser(id)` | 結果型 `T`・エラー型 `E` の進行中非同期タスク。実行時は `Promise` |
 
 ### 3.2 レコード型とレコード行多相
@@ -87,7 +87,7 @@ attempts = attempts + 1;
 
 レコード行はラベルの一意性を保証する。型表記 `{ k: T, ..R }` は整形式条件として暗黙に「`..R` が `k` を含まない（Lacks 制約 `R \ k`）」を伴い、表面構文に専用の制約記法は持たない。
 
-レコードリテラルでは同名変数のフィールド省略記法 `{ id, count }`、およびスプレッド構文 `{ ...base, updatedAt: now }` を使用できる。式位置における空の波括弧 `{}` は空レコードリテラル（型 `{}`）を表し、`Unit` 値には常に `()` を用いる（関数本体や `if` / `for` 等のブロック構文位置における `{}` は `Unit` を返す空ブロックとして扱う）。スプレッド更新において対象フィールドが既に存在する場合はその型で更新され（開いた行に対する型上書きは入力 `{ k: Old, ..R }` → 出力 `{ k: New, ..R }` で表現する）、存在しない場合はフィールドが追加される。
+レコードリテラルでは同名変数のフィールド省略記法 `{ id, count }`、およびスプレッド構文 `{ ...base, updatedAt: now }` を使用できる。式位置における空の波括弧 `{}` は空レコードリテラル（型 `{}`）を表し、`Unit` 値には常に `()` を用いる（関数本体や `if` / `for` 等のブロック構文位置における `{}` は `Unit` を返す空ブロックとして扱う）。単一の `{ x }` は常に変数 `x` を評価するブロック式とし、1 フィールド短縮レコードリテラルは末尾カンマ付きの `{ x, }` または明示形の `{ x: x }` で記述する。スプレッド更新において対象フィールドが既に存在する場合はその型で更新され（開いた行に対する型上書きは入力 `{ k: Old, ..R }` → 出力 `{ k: New, ..R }` で表現する）、存在しない場合はフィールドが追加される。
 
 ```rust
 fn attachAudit<..R>(rec: { ..R }, now: Int) -> { updatedAt: Int, ..R } {
@@ -186,7 +186,7 @@ let message = match response {
 
 ### 4.3 関数とクロージャ
 
-トップレベル関数およびモジュール内関数は、引数型・戻り値型・エフェクト行の明示を必須とする（戻り値が `Unit` の場合は `-> Unit` を省略可能）。ローカルの無名関数（クロージャ）は型推論される。高階関数はエフェクト行変数 `..E` によってコールバックのエフェクトを透過的に伝播できる。
+トップレベル関数およびモジュール内関数は、引数型・戻り値型・エフェクト行の明示を必須とする（戻り値が `Unit` の場合は `-> Unit` を省略可能。`comptime T: type` を持つ特殊化対象関数のエフェクト節は §7.2 を参照）。ローカルの無名関数（クロージャ）は引数型・戻り値型・エフェクト行が推論され、明示的に `! {}` を指定した場合は純粋性を強制する（戻り値型 `-> Type` を省略して `() ! {} => ...` のようにエフェクト節のみ記述することも可能）。高階関数はエフェクト行変数 `..E` によってコールバックのエフェクトを透過的に伝播できる。
 
 ```rust
 fn mapArray<T, U, ..E>(xs: Array<T>, f: (T) -> U ! { ..E }) -> Array<U> ! { ..E } {
@@ -206,7 +206,7 @@ Yuzuは呼び出し時にそのまま透過伝播するエフェクト（環境�
 
 ### 5.1 透過エフェクト行（`Ask` と `Throw`）
 
-エフェクトを持たない純粋関数では `! { }` を省略する。エフェクト行には以下の2種類およびエフェクト行変数 `..E` を記述できる。
+通常の関数定義および関数型では、エフェクトを持たない純粋関数は `! { }` を省略する（クロージャおよび `comptime T: type` を持つ関数では、`!` 省略時は本体からエフェクトを推論し、明示的な `! {}` で純粋性を強制する）。エフェクト行には以下の2種類およびエフェクト行変数 `..E` を記述できる。
 
 | エフェクト表記 | 発生構文 | 消去・ハンドリング構文 | 意味 |
 | :--- | :--- | :--- | :--- |
@@ -357,11 +357,11 @@ const HTTP_PORT: Port::T = Port::lit(8080); // コンパイル時検証済み
 
 ### 7.2 型パラメータ走査とインライン展開
 
-関数のジェネリック型引数に `comptime T: type` を指定すると、標準モジュール `std:type` のリフレクション関数と `comptime if` / `comptime for` を用いて構造に応じたコードをコンパイル時に特殊化（Monomorphization）できる。`comptime if`（`else if` 連鎖可）は条件にコンパイル時定数 `Bool` を要求し、構文解析は両枝に対して行う一方、型検査・特殊化・コード生成は選択された枝のみに対して行う。
+関数のジェネリック型引数に `comptime T: type` を指定すると、標準モジュール `std:type` のリフレクション関数と `comptime if` / `comptime for` を用いて構造に応じたコードをコンパイル時に特殊化（Monomorphization）できる。通常の型／行パラメータと併用する場合は、すべての `comptime` パラメータをパラメータリストの先頭に配置する。`comptime T: type` を持つ関数でエフェクト節 `! { ... }` を省略した場合は特殊化結果の本体からエフェクトを推論し、明示的に `! {}` または `! { ... }` を記述した場合は宣言されたエフェクト上限（`! {}` は純粋）を強制する。`comptime if`（`else if` 連鎖可）は条件にコンパイル時定数 `Bool` を要求し、構文解析は両枝に対して行う一方、型検査・特殊化・コード生成は選択された枝のみに対して行う。
 
 * `Type::isRecord(T)` / `Type::fields(T)`：レコード型の各フィールド情報（`name`, `ty`）を走査する。
 * `Type::isVariant(T)` / `Type::variants(T)`：多相バリアント型の各タグ情報（`tag`, `payloadTy`）を走査する。
-* `Type::isOpaque(T)` / `Type::hasDecl(T, name)` / `Type::callDecl(T, name, args...)`：不透明型の定義モジュールが公開している規約関数（`parseJson` 等）の有無を判定して呼び出す。定義モジュール外から不透明型の基底型を取り出すことはできない。
+* `Type::isOpaque(T)` / `Type::hasDecl(T, name)` / `Type::callDecl(T, name, args...)`：不透明型の定義モジュール内の規約関数（`parseJson` 等）の有無を判定して呼び出す。可視性は**呼び出し元（使用箇所）の通常可視性規則**（定義モジュール内なら非公開関数も可、同一ファイル内の外側からは定義モジュール内 `pub` 関数、別ファイルからは公開到達可能な `pub` 関数のみ可）に従い、外部ライブラリの `fn<comptime T: type>` を経由する場合も呼び出し元の可視性文脈を引き継ぐ。定義モジュール外から不透明型の基底型を取り出すことはできない。
 
 ## 8. 外部JavaScript連携（FFI）と標準JSON変換
 
@@ -385,7 +385,7 @@ from "npm:pg" extern {
 
 [RFC 8259 (JSON)](https://datatracker.ietf.org/doc/html/rfc8259) との相互変換を担う `std:json` は、設定オプションを一切持たない `Json::decode<comptime T: type>(raw: String)` と `Json::encode<comptime T: type>(val: T) -> String` を提供する。
 
-1. **不透明型の委譲規則**：対象型 `T` が不透明型であり、その定義モジュールが `pub fn parseJson(v: Json::Value) -> T ! { Throw<[..E]> }`（エンコード時は `pub fn toJson(v: T) -> Json::Value`）を公開している場合、`Json::decode` / `Json::encode` はその関数へ処理を委譲する。外部API固有の命名規則や特殊な判別構造はすべてこのパーサー関数内で吸収する。
+1. **不透明型の委譲規則**：対象型 `T` が不透明型であり、呼び出し元の通常可視性規則のもとでその定義モジュールの `parseJson(v: Json::Value) -> T ! { Throw<[..E]> }`（エンコード時は `toJson(v: T) -> Json::Value`）にアクセスできる場合、`Json::decode` / `Json::encode` はその関数へ処理を委譲する（外部ファイルから利用する場合は定義モジュールを `pub mod` とし `pub fn` として公開する）。外部API固有の命名規則や特殊な判別構造はすべてこのパーサー関数内で吸収する。
 2. **構造型の機械展開規則**：上記以外の型は、`comptime` 展開によって標準 JSON 表現と相互変換される。`Json::decode<T>` は入力 JSON が静的型 `T` の構造・値域に完全に適合することを実行時に検証し、不適合時は `#TypeMismatch(String)` を送出する。なお、`Option<Option<T>>`・`Option<Json::Value>` 等の `null` 表現が重なる型や、`Float` の非有限数（`NaN`, `Infinity`, `-Infinity` が JavaScript の `JSON.stringify` 準拠で JSON `null` に変換されるケース）も型安全性を損なわないためコンパイルエラーとはしない（往復の厳密な可逆性が必要な場合は明示的なバリアントまたは不透明型の `parseJson` / `toJson` を用いる）。
 
 ```rust
@@ -415,7 +415,7 @@ Yuzuコンパイラは型検査と `comptime` 展開の後、すべての型情�
 | `Option<T>` (`#Some(x)` / `#None`) | `{ type: "Some", value: x }` / `{ type: "None" }` | `x` または `null` |
 | 不透明型 `Email::T`（基底 `String`） | 基底型の値そのまま（`"a@b.com"`） | `Email::toJson` の結果（未定義時はコンパイルエラー） |
 | `fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { ... }` | （対象外） |
-| `async fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { return $yuzuTask((async () => { ... return $yuzuBox(v); })()); }`（ファイルルートの `pub async fn`・`Task<T, E>` を返す同期 `pub fn`・`pub extern` 非同期/`Task` 関数、およびそれらのルート再エクスポートは外部 JS 向け `export async function` ラッパも併設） | （対象外） |
+| `async fn f(x) -> R ! { Ask<C>, Throw<E> }` | `function f(ctx, x) { return $yuzuTask((async () => { ... return $yuzuBox(v); })()); }`（ファイルルートおよび公開インライン `mod` の `pub async fn`・`Task<T, E>` を返す同期 `pub fn`・`pub extern` 非同期/`Task` 関数、およびそれらの再エクスポートは外部 JS 向け `async function` ラッパも併設） | （対象外） |
 | `await task` | `$yuzuUnbox(await $yuzuPromise(task))` | （対象外） |
 | `throw #BadReq(msg)` | `throw $yuzuThrow({ type: "BadReq", value: msg })` | （対象外） |
 | `from "./a.yuzu" use { foo };` | `import { foo } from "./a.mjs";` | （対象外） |
@@ -462,7 +462,7 @@ pub mod Payment {
         _                            => throw #InvalidPayment,
       },
       #Some("bank_transfer") => match Json::getStr(v, "bank_code") {
-        #Some(bankCode) => #Bank({ bankCode }),
+        #Some(bankCode) => #Bank({ bankCode, }),
         #None           => throw #InvalidPayment,
       },
       _ => throw #InvalidPayment,
@@ -577,7 +577,6 @@ Stmt            = LetStmt
                 | ForStmt
                 | WhileStmt
                 | ReturnStmt
-                | ThrowStmt
                 | BreakStmt
                 | ContinueStmt
                 | ExprStmt ;
@@ -586,9 +585,9 @@ AssignStmt      = Ident "=" Expr ";" ;
 ForStmt         = [ "comptime" ] "for" Pattern "in" Expr Block ;
 WhileStmt       = "while" Expr Block ;
 ReturnStmt      = "return" [ Expr ] ";" ;
-ThrowStmt       = "throw" Expr ";" ;
 BreakStmt       = "break" ";" ;
 ContinueStmt    = "continue" ";" ;
+(* 文位置では BlockLikeExpr の直後で式を区切り、後続の二項・パイプ演算子とは結合しない *)
 ExprStmt        = BlockLikeExpr [ ";" ]
                 | Expr ";" ;
 BlockLikeExpr   = Block | IfExpr | MatchExpr | TryExpr | ProvideExpr ;
@@ -637,7 +636,7 @@ RecordExprBody  = "..." Expr { "," RecordFieldInit } [ "," ]
                 | RecordFieldInit { "," RecordFieldInit } [ "," ] ;
 RecordFieldInit = Ident [ ":" Expr ] ;
 
-ClosureExpr     = [ "async" ] "(" [ ClosureParams ] ")" [ "->" Type [ EffectClause ] ] ( "=>" Expr | Block ) ;
+ClosureExpr     = [ "async" ] "(" [ ClosureParams ] ")" [ "->" Type ] [ EffectClause ] ( "=>" Expr | Block ) ;
 ClosureParams   = ClosureParam { "," ClosureParam } [ "," ] ;
 ClosureParam    = Ident [ ":" Type ] ;
 
