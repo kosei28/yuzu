@@ -959,7 +959,7 @@ pub fn guardedNonExhaustive(x: Option<Int>) -> Int {
 "#;
         let parsed = parse(FileId::new(0), src);
         let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-        let resolved = resolve_module(&lowered.hir, &mut interner);
+        let resolved = resolve_module(&lowered.hir, &interner);
         let checked = check_module(&lowered.hir, &resolved, &mut interner);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
 

@@ -407,6 +407,9 @@ impl Checker<'_> {
                     if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
                         self.opaque_exprs.insert(def_id, (o.underlying, span));
                         let def_info = &self.resolved.defs[def_id.0 as usize];
+                        let Some(name) = def_info.name.symbol() else {
+                            continue;
+                        };
                         let type_params = self
                             .resolved
                             .item_type_params
@@ -418,7 +421,7 @@ impl Checker<'_> {
                             def_id,
                             OpaqueDefInfo {
                                 def_id,
-                                name: def_info.name,
+                                name,
                                 owner: def_info.owner,
                                 type_params,
                                 underlying: placeholder,
@@ -427,9 +430,10 @@ impl Checker<'_> {
                     }
                 }
                 ItemKind::ExternType(_) => {
-                    if let Some(&def_id) = self.rf.item_defs.get(&item_id) {
-                        let def_info = &self.resolved.defs[def_id.0 as usize];
-                        self.state.tys.extern_names.insert(def_id, def_info.name);
+                    if let Some(&def_id) = self.rf.item_defs.get(&item_id)
+                        && let Some(name) = self.resolved.defs[def_id.0 as usize].name.symbol()
+                    {
+                        self.state.tys.extern_names.insert(def_id, name);
                     }
                 }
                 _ => {}
@@ -468,10 +472,10 @@ impl Checker<'_> {
                     .get(&start)
                     .or_else(|| self.opaque_exprs.get(&start))
                     .map_or_else(|| self.resolved.defs[start.0 as usize].span, |&(_, s)| s);
-                let name = self
-                    .interner
-                    .resolve(self.resolved.defs[start.0 as usize].name)
-                    .to_owned();
+                let name = self.resolved.defs[start.0 as usize]
+                    .name
+                    .display(self.interner)
+                    .into_owned();
                 self.state.diagnostics.push(
                     Diagnostic::error(
                         ErrorCode::E0330,
@@ -491,6 +495,9 @@ impl Checker<'_> {
             {
                 self.recursive_aliases.insert(start);
                 let def_info = &self.resolved.defs[start.0 as usize];
+                let Some(name) = def_info.name.symbol() else {
+                    continue;
+                };
                 let type_params = self
                     .resolved
                     .item_type_params
@@ -502,7 +509,7 @@ impl Checker<'_> {
                     start,
                     AliasDefInfo {
                         def_id: start,
-                        name: def_info.name,
+                        name,
                         type_params,
                         target: placeholder,
                         is_recursive: true,
@@ -630,10 +637,10 @@ impl Checker<'_> {
                 .alias_exprs
                 .get(&def_id)
                 .map_or_else(|| self.resolved.defs[def_id.0 as usize].span, |&(_, s)| s);
-            let name = self
-                .interner
-                .resolve(self.resolved.defs[def_id.0 as usize].name)
-                .to_owned();
+            let name = self.resolved.defs[def_id.0 as usize]
+                .name
+                .display(self.interner)
+                .into_owned();
             self.state.diagnostics.push(
                 Diagnostic::error(
                     ErrorCode::E0330,
@@ -658,16 +665,18 @@ impl Checker<'_> {
             .cloned()
             .unwrap_or_default();
         let is_recursive = self.recursive_aliases.contains(&def_id);
-        self.state.tys.alias_defs.insert(
-            def_id,
-            AliasDefInfo {
+        if let Some(name) = def_info.name.symbol() {
+            self.state.tys.alias_defs.insert(
                 def_id,
-                name: def_info.name,
-                type_params,
-                target,
-                is_recursive,
-            },
-        );
+                AliasDefInfo {
+                    def_id,
+                    name,
+                    type_params,
+                    target,
+                    is_recursive,
+                },
+            );
+        }
         target
     }
 
@@ -736,11 +745,7 @@ impl Checker<'_> {
                             .map(|p| self.lower_type_expr(p.ty))
                             .collect();
                         let ret = self.lower_type_expr(f.sig.ret_ty);
-                        let effects = self.lower_effects(
-                            &f.sig.effects,
-                            |idx| self.rf.fn_effect_row_res.get(&(item_id, idx)).copied(),
-                            span,
-                        );
+                        let effects = self.lower_effects(&f.sig.effects, span);
                         let abi = effects.abi();
                         let runtime_abi =
                             self.build_runtime_abi(f.kind == FnKind::Async, abi, &params, ret);
@@ -816,16 +821,7 @@ impl Checker<'_> {
                                 .map(|p| self.lower_type_expr(p.ty))
                                 .collect();
                             let ret = self.lower_type_expr(ef.sig.ret_ty);
-                            let effects = self.lower_effects(
-                                &ef.sig.effects,
-                                |eidx| {
-                                    self.rf
-                                        .extern_fn_effect_row_res
-                                        .get(&(item_id, idx, eidx))
-                                        .copied()
-                                },
-                                span,
-                            );
+                            let effects = self.lower_effects(&ef.sig.effects, span);
                             let abi = effects.abi();
                             let runtime_abi =
                                 self.build_runtime_abi(ef.is_async, abi, &params, ret);
@@ -912,17 +908,12 @@ impl Checker<'_> {
         }
     }
 
-    fn lower_effects(
-        &mut self,
-        items: &[EffectItem],
-        resolve_row_var: impl Fn(usize) -> Option<TypeParamId>,
-        span: Span,
-    ) -> EffectRow {
+    fn lower_effects(&mut self, items: &[EffectItem], span: Span) -> EffectRow {
         let mut ask: Option<RecordRow> = None;
         let mut throw: Option<VariantRow> = None;
         let mut tail = EffectTail::Closed;
 
-        for (idx, item) in items.iter().enumerate() {
+        for item in items {
             match item {
                 EffectItem::Ask(ty_expr) => {
                     let tspan = self.hir.source_map.type_span(*ty_expr);
@@ -1033,8 +1024,8 @@ impl Checker<'_> {
                         }
                     }
                 }
-                EffectItem::RowVar(_) => {
-                    if let Some(tp) = resolve_row_var(idx) {
+                EffectItem::RowVar(row_use) => {
+                    if let Some(tp) = self.rf.row_uses.get(row_use).copied() {
                         if tail != EffectTail::Closed {
                             self.state.diagnostics.push(
                                 Diagnostic::error(
@@ -1286,7 +1277,6 @@ impl Checker<'_> {
 
     fn lower_generic_args(
         &mut self,
-        ty_id: TypeExprId,
         args: &[TypeArg],
         expected_params: &[TypeParamId],
         name: &str,
@@ -1315,11 +1305,11 @@ impl Checker<'_> {
                         out.push(GenericArg::Type(lowered));
                     }
                 }
-                Some(TypeArg::RowVar(_)) => {
+                Some(TypeArg::RowVar(row_use)) => {
                     let tail = self
                         .rf
-                        .type_arg_row_res
-                        .get(&(ty_id, idx))
+                        .row_uses
+                        .get(row_use)
                         .copied()
                         .map_or(RowTail::Error, RowTail::Param);
                     if tp_kind == TypeParamKind::Row {
@@ -1360,10 +1350,10 @@ impl Checker<'_> {
                 self.state.tys.alloc(TyKind::Tuple(ts))
             }
             TypeExpr::Record { fields, tail } => {
-                let row_tail = if tail.is_some() {
+                let row_tail = if let Some(row_use) = tail {
                     self.rf
-                        .row_tail_res
-                        .get(&ty_id)
+                        .row_uses
+                        .get(row_use)
                         .copied()
                         .map_or(RowTail::Error, RowTail::Param)
                 } else {
@@ -1390,10 +1380,10 @@ impl Checker<'_> {
                     .alloc(TyKind::Record(RecordRow::open(map, row_tail)))
             }
             TypeExpr::Variant { cases, tail } => {
-                let row_tail = if tail.is_some() {
+                let row_tail = if let Some(row_use) = tail {
                     self.rf
-                        .row_tail_res
-                        .get(&ty_id)
+                        .row_uses
+                        .get(row_use)
                         .copied()
                         .map_or(RowTail::Error, RowTail::Param)
                 } else {
@@ -1427,11 +1417,7 @@ impl Checker<'_> {
             } => {
                 let ps: Vec<TyId> = params.iter().map(|&p| self.lower_type_expr(p)).collect();
                 let r = self.lower_type_expr(*ret);
-                let effs = self.lower_effects(
-                    effects,
-                    |idx| self.rf.type_effect_row_res.get(&(ty_id, idx)).copied(),
-                    span,
-                );
+                let effs = self.lower_effects(effects, span);
                 self.state.tys.alloc(TyKind::Fn {
                     is_async: *is_async,
                     params: ps,
@@ -1440,6 +1426,19 @@ impl Checker<'_> {
                 })
             }
             TypeExpr::Path { args, .. } => {
+                if let Some(&lid) = self.rf.type_local_candidates.get(&ty_id)
+                    && let Some(&ComptimeValue::TypeVal(concrete)) =
+                        self.comptime_env.locals.get(&lid)
+                {
+                    if !args.is_empty() {
+                        let name = self
+                            .interner
+                            .resolve(self.rf.locals[lid.0 as usize].name)
+                            .to_owned();
+                        self.check_type_arg_count(args, &name, 0, span);
+                    }
+                    return concrete;
+                }
                 let res = self.rf.type_res.get(&ty_id).copied().unwrap_or(Res::Error);
                 match res {
                     Res::TypeParam(tp_id) => {
@@ -1532,17 +1531,17 @@ impl Checker<'_> {
                         if self.unguarded_bad.contains(&def_id) {
                             return self.state.tys.error;
                         }
-                        let name = self
-                            .interner
-                            .resolve(self.resolved.defs[def_id.0 as usize].name)
-                            .to_owned();
+                        let name = self.resolved.defs[def_id.0 as usize]
+                            .name
+                            .display(self.interner)
+                            .into_owned();
                         let tp_ids = self
                             .resolved
                             .item_type_params
                             .get(&def_id)
                             .cloned()
                             .unwrap_or_default();
-                        let gargs = self.lower_generic_args(ty_id, args, &tp_ids, &name, span);
+                        let gargs = self.lower_generic_args(args, &tp_ids, &name, span);
 
                         let is_rec = self.recursive_aliases.contains(&def_id)
                             || self
@@ -1570,34 +1569,34 @@ impl Checker<'_> {
                         }
                     }
                     Res::Def(DefKind::OpaqueType, def_id) => {
-                        let name = self
-                            .interner
-                            .resolve(self.resolved.defs[def_id.0 as usize].name)
-                            .to_owned();
+                        let name = self.resolved.defs[def_id.0 as usize]
+                            .name
+                            .display(self.interner)
+                            .into_owned();
                         let tp_ids = self
                             .resolved
                             .item_type_params
                             .get(&def_id)
                             .cloned()
                             .unwrap_or_default();
-                        let gargs = self.lower_generic_args(ty_id, args, &tp_ids, &name, span);
+                        let gargs = self.lower_generic_args(args, &tp_ids, &name, span);
                         self.state.tys.alloc(TyKind::Opaque {
                             def_id,
                             args: gargs,
                         })
                     }
                     Res::Def(DefKind::ExternType, def_id) => {
-                        let name = self
-                            .interner
-                            .resolve(self.resolved.defs[def_id.0 as usize].name)
-                            .to_owned();
+                        let name = self.resolved.defs[def_id.0 as usize]
+                            .name
+                            .display(self.interner)
+                            .into_owned();
                         let tp_ids = self
                             .resolved
                             .item_type_params
                             .get(&def_id)
                             .cloned()
                             .unwrap_or_default();
-                        let gargs = self.lower_generic_args(ty_id, args, &tp_ids, &name, span);
+                        let gargs = self.lower_generic_args(args, &tp_ids, &name, span);
                         self.state.tys.alloc(TyKind::Extern {
                             def_id,
                             args: gargs,
@@ -1680,10 +1679,10 @@ impl Checker<'_> {
             if let Some((_, targs)) = call_expr
                 && !targs.is_empty()
             {
-                let name = self
-                    .interner
-                    .resolve(self.resolved.defs[def_id.0 as usize].name)
-                    .to_owned();
+                let name = self.resolved.defs[def_id.0 as usize]
+                    .name
+                    .display(self.interner)
+                    .into_owned();
                 self.check_type_arg_count(targs, &name, 0, span);
             }
             return scheme.ty;
@@ -1695,11 +1694,11 @@ impl Checker<'_> {
         let mut eff_map: FxIndexMap<TypeParamId, EffectRow> = fx_index_map();
 
         let explicit = call_expr.filter(|(_, targs)| !targs.is_empty());
-        if let Some((call_id, targs)) = explicit {
-            let name = self
-                .interner
-                .resolve(self.resolved.defs[def_id.0 as usize].name)
-                .to_owned();
+        if let Some((_, targs)) = explicit {
+            let name = self.resolved.defs[def_id.0 as usize]
+                .name
+                .display(self.interner)
+                .into_owned();
             self.check_type_arg_count(targs, &name, scheme.type_params.len(), span);
             for (idx, &tp) in scheme.type_params.iter().enumerate() {
                 let kind = self.resolved.type_params[tp.0 as usize].kind;
@@ -1724,7 +1723,7 @@ impl Checker<'_> {
                             ty_map.insert(tp, lowered);
                         }
                     }
-                    Some(TypeArg::RowVar(_)) => {
+                    Some(TypeArg::RowVar(row_use)) => {
                         if kind != TypeParamKind::Row {
                             self.state.diagnostics.push(
                                 Diagnostic::error(
@@ -1738,8 +1737,7 @@ impl Checker<'_> {
                             );
                             ty_map.insert(tp, self.state.tys.error);
                         } else {
-                            let arg_tp =
-                                self.rf.call_type_arg_row_res.get(&(call_id, idx)).copied();
+                            let arg_tp = self.rf.row_uses.get(row_use).copied();
                             if let Some(arg_tp_id) = arg_tp
                                 && let Some(req_lacks) = scheme.param_lacks.get(&tp)
                             {
@@ -2075,35 +2073,36 @@ impl Checker<'_> {
                 self.prechecked_consts.insert(def_id, tir_const);
             }
             ItemKind::Fn(f) => {
-                let fn_name_sym = self.resolved.defs[def_id.0 as usize].name;
-                let (abi, params, ret_ty, body) = self.check_fn_body_item(item_id, def_id, f);
-                if f.kind == FnKind::Comptime {
-                    self.comptime_tir_fns.push(TirFn {
-                        def_id,
-                        name: fn_name_sym,
-                        visibility: item.visibility,
-                        is_async: false,
-                        abi,
-                        params,
-                        ret_ty,
-                        body,
-                        transparent_scopes: self.transparent_scopes.iter().copied().collect(),
-                    });
-                } else {
-                    self.prechecked_fns.insert(
-                        def_id,
-                        TirFn {
+                if let Some(fn_name_sym) = self.resolved.defs[def_id.0 as usize].name.symbol() {
+                    let (abi, params, ret_ty, body) = self.check_fn_body_item(item_id, def_id, f);
+                    if f.kind == FnKind::Comptime {
+                        self.comptime_tir_fns.push(TirFn {
                             def_id,
                             name: fn_name_sym,
                             visibility: item.visibility,
-                            is_async: f.kind == FnKind::Async,
+                            is_async: false,
                             abi,
                             params,
                             ret_ty,
                             body,
-                            transparent_scopes: Vec::new(),
-                        },
-                    );
+                            transparent_scopes: self.transparent_scopes.iter().copied().collect(),
+                        });
+                    } else {
+                        self.prechecked_fns.insert(
+                            def_id,
+                            TirFn {
+                                def_id,
+                                name: fn_name_sym,
+                                visibility: item.visibility,
+                                is_async: f.kind == FnKind::Async,
+                                abi,
+                                params,
+                                ret_ty,
+                                body,
+                                transparent_scopes: Vec::new(),
+                            },
+                        );
+                    }
                 }
             }
             _ => {}
@@ -2156,7 +2155,10 @@ impl Checker<'_> {
         self.flush_dict_key_checks();
         self.pending_dict_key_checks = prev_dict_checks;
         let const_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
-        let name_sym = self.resolved.defs[def_id.0 as usize].name;
+        let name_sym = self.resolved.defs[def_id.0 as usize]
+            .name
+            .symbol()
+            .unwrap_or_else(|| self.interner.intern("_"));
         let cname = self.interner.resolve(name_sym).to_owned();
         self.verify_fn_effects(
             &const_ambient,
@@ -2244,7 +2246,7 @@ impl Checker<'_> {
         let fn_ambient = std::mem::replace(&mut self.ambient, prev_ambient);
         self.in_comptime_fn_def = prev_in_comptime;
         let def_info = &self.resolved.defs[def_id.0 as usize];
-        let fn_name = self.interner.resolve(def_info.name).to_owned();
+        let fn_name = def_info.name.display(self.interner).into_owned();
         let is_entrypoint_main = matches!(def_info.owner, ScopeOwner::File(_))
             && def_info.visibility == Visibility::Public
             && matches!(f.kind, FnKind::Normal | FnKind::Async)
@@ -2276,12 +2278,14 @@ impl Checker<'_> {
                         let sub = self.check_items(&m.items);
                         self.transparent_scopes
                             .shift_remove(&ScopeOwner::InlineMod(def_id));
-                        out.push(TirItem::Mod(TirMod {
-                            def_id,
-                            name: self.resolved.defs[def_id.0 as usize].name,
-                            visibility: item.visibility,
-                            items: sub,
-                        }));
+                        if let Some(name) = self.resolved.defs[def_id.0 as usize].name.symbol() {
+                            out.push(TirItem::Mod(TirMod {
+                                def_id,
+                                name,
+                                visibility: item.visibility,
+                                items: sub,
+                            }));
+                        }
                     }
                 }
                 ItemKind::Const(c) => {
@@ -2315,17 +2319,20 @@ impl Checker<'_> {
                                 self.check_fn_body_item(item_id, def_id, f);
                             self.checking_defs.shift_remove(&def_id);
                             self.checked_defs.insert(def_id);
-                            out.push(TirItem::Fn(TirFn {
-                                def_id,
-                                name: self.resolved.defs[def_id.0 as usize].name,
-                                visibility: item.visibility,
-                                is_async: f.kind == FnKind::Async,
-                                abi,
-                                params,
-                                ret_ty,
-                                body,
-                                transparent_scopes: Vec::new(),
-                            }));
+                            if let Some(name) = self.resolved.defs[def_id.0 as usize].name.symbol()
+                            {
+                                out.push(TirItem::Fn(TirFn {
+                                    def_id,
+                                    name,
+                                    visibility: item.visibility,
+                                    is_async: f.kind == FnKind::Async,
+                                    abi,
+                                    params,
+                                    ret_ty,
+                                    body,
+                                    transparent_scopes: Vec::new(),
+                                }));
+                            }
                         }
                     }
                 }
@@ -2423,20 +2430,23 @@ impl Checker<'_> {
                                     }
                                 }
                             }
-                            fns.push(TirExternFn {
-                                def_id,
-                                name: self.resolved.defs[def_id.0 as usize].name,
-                                visibility: ef.visibility,
-                                is_async: ef.is_async,
-                                abi,
-                                param_count: ef.sig.params.len(),
-                                param_callbacks,
-                                wraps_js_error,
-                                throw_pass_through,
-                                returns_task,
-                                task_wraps_js_error,
-                                task_throw_pass_through,
-                            });
+                            if let Some(name) = self.resolved.defs[def_id.0 as usize].name.symbol()
+                            {
+                                fns.push(TirExternFn {
+                                    def_id,
+                                    name,
+                                    visibility: ef.visibility,
+                                    is_async: ef.is_async,
+                                    abi,
+                                    param_count: ef.sig.params.len(),
+                                    param_callbacks,
+                                    wraps_js_error,
+                                    throw_pass_through,
+                                    returns_task,
+                                    task_wraps_js_error,
+                                    task_throw_pass_through,
+                                });
+                            }
                         }
                     }
                     out.push(TirItem::ExternBlock(TirExternBlock {
@@ -3423,7 +3433,6 @@ impl Checker<'_> {
                     exp_ret
                 };
                 let (tir_body, actual_effects) = self.check_closure_body(
-                    expr_id,
                     *is_async,
                     decl_eff_items,
                     *body,
@@ -4427,14 +4436,8 @@ impl Checker<'_> {
                     param_tys.push(pty);
                 }
                 let expected_ret = ret_ty.map(|r_ann| self.lower_type_expr(r_ann));
-                let (tir_body, actual_effects) = self.check_closure_body(
-                    expr_id,
-                    *is_async,
-                    decl_eff_items,
-                    *body,
-                    expected_ret,
-                    span,
-                );
+                let (tir_body, actual_effects) =
+                    self.check_closure_body(*is_async, decl_eff_items, *body, expected_ret, span);
                 let norm_eff = self.unify.normalize_effect_row(&actual_effects);
                 if let EffectTail::Infer(ev) = norm_eff.tail {
                     self.unify.pin_eff_var_with_ctx(ev);
@@ -4491,7 +4494,6 @@ impl Checker<'_> {
 
     fn check_closure_body(
         &mut self,
-        expr_id: ExprId,
         is_async: bool,
         decl_eff_items: &[EffectItem],
         body_id: ExprId,
@@ -4500,11 +4502,7 @@ impl Checker<'_> {
     ) -> (TirExpr, EffectRow) {
         let has_explicit_eff = !decl_eff_items.is_empty();
         let decl_effects = if has_explicit_eff {
-            self.lower_effects(
-                decl_eff_items,
-                |idx| self.rf.closure_effect_row_res.get(&(expr_id, idx)).copied(),
-                span,
-            )
+            self.lower_effects(decl_eff_items, span)
         } else {
             EffectRow::pure()
         };
@@ -8096,10 +8094,10 @@ impl Checker<'_> {
             .get(&def_id)
             .cloned()
             .unwrap_or_default();
-        let orig_name = self
-            .interner
-            .resolve(self.resolved.defs[def_id.0 as usize].name)
-            .to_owned();
+        let orig_name = self.resolved.defs[def_id.0 as usize]
+            .name
+            .display(self.interner)
+            .into_owned();
 
         let mut tp_bindings: FxIndexMap<TypeParamId, TyId> = fx_index_map();
         let mut pre_checked_args: Option<Vec<TirExpr>> = None;
@@ -8326,11 +8324,7 @@ impl Checker<'_> {
                 let ret_ty = self.lower_type_expr(f.sig.ret_ty);
                 let has_explicit_eff = !f.sig.effects.is_empty();
                 let decl_effects = if has_explicit_eff {
-                    self.lower_effects(
-                        &f.sig.effects,
-                        |idx| target_rf.fn_effect_row_res.get(&(item_id, idx)).copied(),
-                        fn_span,
-                    )
+                    self.lower_effects(&f.sig.effects, fn_span)
                 } else {
                     EffectRow::pure()
                 };
@@ -9821,7 +9815,7 @@ pub fn bad() -> Int {
 "#;
         let parsed = parse(FileId::new(0), src);
         let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-        let resolved = resolve_module(&lowered.hir, &mut interner);
+        let resolved = resolve_module(&lowered.hir, &interner);
         let checked = check_module(&lowered.hir, &resolved, &mut interner);
 
         assert!(resolved.diagnostics.is_empty());
@@ -9862,7 +9856,7 @@ pub fn badDuplicate() -> Int {
 "#;
         let parsed = parse(FileId::new(0), src);
         let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-        let resolved = resolve_module(&lowered.hir, &mut interner);
+        let resolved = resolve_module(&lowered.hir, &interner);
         let checked = check_module(&lowered.hir, &resolved, &mut interner);
 
         assert!(
@@ -9917,7 +9911,7 @@ pub fn badOpaqueEq(a: Email::T, b: Email::T) -> Bool {
 "#;
         let parsed = parse(FileId::new(0), src);
         let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-        let resolved = resolve_module(&lowered.hir, &mut interner);
+        let resolved = resolve_module(&lowered.hir, &interner);
         let checked = check_module(&lowered.hir, &resolved, &mut interner);
 
         assert!(
@@ -9950,7 +9944,7 @@ pub fn badOpaqueEq(a: Email::T, b: Email::T) -> Bool {
         let s1 = "pub fn coerce<A, B>(x: A) -> B { let n: Never = x; n }";
         let p1 = parse(FileId::new(0), s1);
         let l1 = lower_file(FileId::new(0), &p1.syntax(), &mut interner);
-        let r1 = resolve_module(&l1.hir, &mut interner);
+        let r1 = resolve_module(&l1.hir, &interner);
         let c1 = check_module(&l1.hir, &r1, &mut interner);
         assert!(
             c1.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
@@ -9968,7 +9962,7 @@ pub fn boom() -> Int {
 "#;
         let p2 = parse(FileId::new(0), s2);
         let l2 = lower_file(FileId::new(0), &p2.syntax(), &mut interner);
-        let r2 = resolve_module(&l2.hir, &mut interner);
+        let r2 = resolve_module(&l2.hir, &interner);
         let c2 = check_module(&l2.hir, &r2, &mut interner);
         assert!(
             c2.diagnostics.iter().any(|d| d.code == ErrorCode::E0310),
@@ -9986,7 +9980,7 @@ fn bypass<..S>(rec: { ..S }) -> Int {
 "#;
         let p3 = parse(FileId::new(0), s3);
         let l3 = lower_file(FileId::new(0), &p3.syntax(), &mut interner);
-        let r3 = resolve_module(&l3.hir, &mut interner);
+        let r3 = resolve_module(&l3.hir, &interner);
         let c3 = check_module(&l3.hir, &r3, &mut interner);
         assert!(
             c3.diagnostics.iter().any(|d| d.code == ErrorCode::E0311),
@@ -10001,7 +9995,7 @@ pub fn badCast<..R1, ..R2>(x: OpenVar<..R1>) -> OpenVar<..R2> { x }
 "#;
         let p4 = parse(FileId::new(0), s4);
         let l4 = lower_file(FileId::new(0), &p4.syntax(), &mut interner);
-        let r4 = resolve_module(&l4.hir, &mut interner);
+        let r4 = resolve_module(&l4.hir, &interner);
         let c4 = check_module(&l4.hir, &r4, &mut interner);
         assert!(
             c4.diagnostics.iter().any(|d| d.code == ErrorCode::E0300),
@@ -10026,7 +10020,7 @@ pub fn checkList(xs: List<Int>, ys: List<Int>) -> Bool {
 "#;
         let p5 = parse(FileId::new(0), s5);
         let l5 = lower_file(FileId::new(0), &p5.syntax(), &mut interner);
-        let r5 = resolve_module(&l5.hir, &mut interner);
+        let r5 = resolve_module(&l5.hir, &interner);
         let c5 = check_module(&l5.hir, &r5, &mut interner);
         assert!(c5.diagnostics.is_empty(), "{:?}", c5.diagnostics);
 
@@ -10037,7 +10031,7 @@ type Bad<X> = O<Bad<X>>;
 "#;
         let p6 = parse(FileId::new(0), s6);
         let l6 = lower_file(FileId::new(0), &p6.syntax(), &mut interner);
-        let r6 = resolve_module(&l6.hir, &mut interner);
+        let r6 = resolve_module(&l6.hir, &interner);
         let c6 = check_module(&l6.hir, &r6, &mut interner);
         assert!(
             c6.diagnostics.iter().any(|d| d.code == ErrorCode::E0330),
@@ -10133,7 +10127,7 @@ type Bad<X> = O<Bad<X>>;
             let mut interner = Interner::new();
             let parsed = parse(FileId::new(0), src);
             let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-            let resolved = resolve_module(&lowered.hir, &mut interner);
+            let resolved = resolve_module(&lowered.hir, &interner);
             let mut engine = AdversarialEngine(bad_val);
             let checked =
                 check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut engine);
@@ -10158,17 +10152,17 @@ pub const C: Outer = f();
             let mut interner = Interner::new();
             let parsed = parse(FileId::new(0), opaque_src);
             let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-            let resolved = resolve_module(&lowered.hir, &mut interner);
+            let resolved = resolve_module(&lowered.hir, &interner);
             let inner_id = resolved
                 .defs
                 .iter()
-                .find(|d| interner.resolve(d.name) == "Inner")
+                .find(|d| d.name.display(&interner) == "Inner")
                 .map(|d| d.id)
                 .expect("Inner def");
             let outer_id = resolved
                 .defs
                 .iter()
-                .find(|d| interner.resolve(d.name) == "Outer")
+                .find(|d| d.name.display(&interner) == "Outer")
                 .map(|d| d.id)
                 .expect("Outer def");
 
@@ -10217,7 +10211,7 @@ pub const C: Outer = f();
             let mut interner = Interner::new();
             let parsed = parse(FileId::new(0), src);
             let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-            let resolved = resolve_module(&lowered.hir, &mut interner);
+            let resolved = resolve_module(&lowered.hir, &interner);
             assert!(
                 resolved.diagnostics.is_empty(),
                 "unexpected resolve diagnostics for `{src}`: {:?}",
@@ -10487,7 +10481,7 @@ pub const EXFIL: Int = leak<Array<Secret::T>, Array<Int>>();
             let mut interner = Interner::new();
             let parsed = parse(FileId::new(0), src);
             let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-            let resolved = resolve_module(&lowered.hir, &mut interner);
+            let resolved = resolve_module(&lowered.hir, &interner);
             assert!(
                 resolved.diagnostics.is_empty(),
                 "unexpected resolve diagnostics for `{src}`: {:?}",
@@ -10514,7 +10508,7 @@ pub fn leak() -> Int {
             let mut interner = Interner::new();
             let parsed = parse(FileId::new(0), src);
             let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-            let resolved = resolve_module(&lowered.hir, &mut interner);
+            let resolved = resolve_module(&lowered.hir, &interner);
             let mut engine = FixedEvalEngine(ComptimeValue::Array(vec![ComptimeValue::Int(42)]));
             let c1 =
                 check_module_with_comptime(&lowered.hir, &resolved, &mut interner, &mut engine);
@@ -10564,7 +10558,7 @@ pub fn leak() -> Int {
             let s_sym = interner.intern("s");
             let parsed = parse(FileId::new(0), src);
             let lowered = lower_file(FileId::new(0), &parsed.syntax(), &mut interner);
-            let resolved = resolve_module(&lowered.hir, &mut interner);
+            let resolved = resolve_module(&lowered.hir, &interner);
             let mut rec = fx_index_map();
             rec.insert(s_sym, ComptimeValue::Int(42));
             let mut engine =

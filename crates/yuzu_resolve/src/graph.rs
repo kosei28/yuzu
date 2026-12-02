@@ -2,6 +2,7 @@
 
 use yuzu_base::{FileId, FxIndexMap, Span, fx_index_map};
 use yuzu_diagnostics::{Diagnostic, ErrorCode};
+use yuzu_std::StdModule;
 
 /// Classified `from "<specifier>"` module import specifier (Spec §6.3).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -56,7 +57,15 @@ pub fn classify_specifier(spec: &str) -> SpecifierKind<'_> {
 /// Check whether a `std:<name>` module name exists in the compiler's standard library.
 #[must_use]
 pub fn is_known_std_module(name: &str) -> bool {
-    matches!(name, "prelude" | "json" | "async" | "ffi" | "type")
+    StdModule::from_name(name).is_some()
+}
+
+/// Check whether a `from "..." extern { ... }` specifier is a valid `npm:<pkg>` or relative `.mjs`/`.js` path.
+#[must_use]
+pub fn is_valid_extern_specifier(spec: &str) -> bool {
+    matches!(classify_specifier(spec), SpecifierKind::Npm(_))
+        || ((spec.starts_with("./") || spec.starts_with("../"))
+            && (spec.ends_with(".mjs") || spec.ends_with(".js")))
 }
 
 /// Directed file import edge `from_file -> to_file` with the `from` specifier span.
@@ -129,7 +138,6 @@ fn dfs(
 
     if let Some(neighbors) = adj.get(&node) {
         for &(next, edge_span) in neighbors {
-            // Record the outgoing edge span on the current frame so cycle labels are exact
             if let Some(last) = stack.last_mut() {
                 last.1 = Some(edge_span);
             }
@@ -138,7 +146,6 @@ fn dfs(
                     dfs(next, adj, file_names, state, stack, order, diagnostics);
                 }
                 VisitState::Gray => {
-                    // Found a cycle: extract nodes from `next` to end of `stack`
                     let start_idx = stack.iter().position(|(id, _)| *id == next).unwrap_or(0);
                     let cycle_frames = &stack[start_idx..];
                     let mut chain_names: Vec<String> = cycle_frames
@@ -215,6 +222,13 @@ mod tests {
         assert_eq!(classify_specifier("npm:pg"), SpecifierKind::Npm("pg"));
         assert_eq!(classify_specifier("./missing_ext"), SpecifierKind::Invalid);
         assert_eq!(classify_specifier("bare"), SpecifierKind::Invalid);
+
+        assert!(is_known_std_module("json"));
+        assert!(!is_known_std_module("nonexistent"));
+        assert!(is_valid_extern_specifier("npm:pg"));
+        assert!(is_valid_extern_specifier("./helper.mjs"));
+        assert!(is_valid_extern_specifier("../helper.js"));
+        assert!(!is_valid_extern_specifier("./helper.yuzu"));
     }
 
     #[test]
@@ -227,7 +241,6 @@ mod tests {
         names.insert(f0, "a.yuzu".to_owned());
         names.insert(f1, "b.yuzu".to_owned());
 
-        // Acyclic: a -> b => order should be [b, a]
         let (order, diags) = topo_sort_files(
             &[f0, f1],
             &[ImportEdge {
@@ -240,7 +253,6 @@ mod tests {
         assert!(diags.is_empty());
         assert_eq!(order, vec![f1, f0]);
 
-        // Cyclic: a -> b -> a => E0201
         let (_, cycle_diags) = topo_sort_files(
             &[f0, f1],
             &[

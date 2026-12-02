@@ -125,7 +125,7 @@ pub enum ExprOrigin {
 - 宣言名や引数名などの識別子は `Option<Symbol>` として保持し、構文エラー回復時にダミー文字列センチネル（`"_error"` 等）を生成しない。
 - `FnDecl` と `ExternFnDecl` のシグネチャ部（ジェネリクス・引数・戻り値型・エフェクト行）は `FnSig` として共有する。
 - `UseDecl` の参照元モジュール指定子は `Option<ImportSource>`（指定子文字列とテキスト範囲の組）として保持する。
-- 行変数参照（`..R`）は `row_uses: Arena<RowUse>` に各出現の `Symbol` と `TextRange` を格納して `RowUseId` を付与し、`yuzu_hir` と `yuzu_resolve` が出現位置の正確なスパンを保持する。
+- 行変数参照（`..R`）は `row_uses: Arena<RowUse>` に各出現の `Symbol` と `TextRange` を格納して `RowUseId` を付与し、`yuzu_resolve::ResolvedFile::row_uses: FxIndexMap<RowUseId, TypeParamId>` と `yuzu_ty` が単一のキーで参照する。
 - ローワリング実装は `yuzu_hir::lower` の責務別サブモジュール（`item`, `ty`, `expr`, `stmt`, `pat`, `literal`）へ分割し、`yuzu_syntax::ast` の型付きアクセサ経由で変換する。
 
 ### HIR ローワリングで行う脱糖（構文糖衣のみ）
@@ -176,7 +176,9 @@ pub enum ExprOrigin {
   - 同一ブロック内の `let` によるローカル変数のシャドーイングは許可（イミュータブル変換パターン `let x = parse(x);` が自然に書けるため）。
   - モジュールトップレベル宣言同士の重複名はエラー。
 
-### 名前解決の出力
+### 名前解決の出力とモジュール構成
+`yuzu_resolve` は責務別に `def`（ID・`DefName`・`Res`・`ResolvedFile`）、`graph`（指定子分類・`is_valid_extern_specifier`・DAG トポロジカルソート）、`scope`（ユーザー定義と `std:*` インポートを単一テーブルに統合する `ScopeTable`）、`collect`（宣言収集と純粋結果型の不動点 `use` 解決）、`resolve`（式・型・行変数・ローカル変数解決）、`visibility`（公開到達性と `E0208` Private-in-Public 検証）へ分割します。型位置でモジュール型と同名のローカル変数がスコープにある場合は `type_local_candidates` へ候補を記録し、`yuzu_ty` がコンパイル時 `TypeVal` の有無で厳密に曖昧性解消します。
+
 すべての `Path` に `Res` を付与します：
 
 ```rust
