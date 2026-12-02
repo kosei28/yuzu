@@ -787,7 +787,7 @@ pub from "./b.yuzu" use { ReA };
     let out_dir = tmp.join("dist");
     fs::create_dir_all(&out_dir)?;
     fs::write(
-        out_dir.join("ffi_helper.mjs"),
+        tmp.join("src/ffi_helper.mjs"),
         r#"
 export function throwUndeclaredYuzu() {
   throw Object.defineProperty({ type: "Boom" }, "$yuzuThrow", { value: true, enumerable: false });
@@ -1079,5 +1079,173 @@ console.log(JSON.stringify({{
     assert_eq!(parsed["eqObjMap"], false);
     assert_eq!(parsed["eqMapObj"], false);
     assert_eq!(parsed["combined"], serde_json::json!([1, 2]));
+    Ok(())
+}
+
+#[test]
+fn e2e_int_neg_zero_normalization_and_inline_mod_async_dual_export()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TestTempDir::new("int_neg_zero_and_inline_mod_async")?;
+    fs::create_dir_all(tmp.join("src"))?;
+    let out_dir = tmp.join("dist");
+
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "neg_zero_mod_async", "version": "0.1.0" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/api.yuzu"),
+        r#"
+pub mod Users {
+  pub async fn get(id: Int) -> { id: Int } {
+    { id, }
+  }
+
+  pub fn getTask(id: Int) -> Task<Int, Never> {
+    let inner = async (n: Int) => n * 2;
+    inner(id)
+  }
+
+  pub async fn getThenable() -> { then: (Int) -> Int } {
+    { then: (x) => x + 1 }
+  }
+}
+
+pub mod Outer {
+  pub mod Inner {
+    pub async fn ping() -> String {
+      "pong"
+    }
+  }
+}
+
+mod PrivateMod {
+  pub async fn hidden(x: Int) -> Int {
+    x * 3
+  }
+}
+
+pub mod ReexportMod {
+  pub use PrivateMod::hidden as pubHidden;
+}
+"#,
+    )?;
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "std:json" use Json;
+from "./api.yuzu" use { Users, Outer, ReexportMod };
+
+pub fn computeNegZeroCases(z: Int, neg: Int) -> {
+  negZ: Int,
+  mulZ: Int,
+  largeNeg: Int,
+  largeMul: Int,
+  decInt: Int,
+  decFloat: Float,
+} {
+  let negZ = -z;
+  let mulZ = neg * z;
+  let largeNeg = -9007199254740991;
+  let largeMul = 1000000000 * 1000000;
+  let decInt = try { Json::decode<Int>("-0") } catch _ { _ => -1 };
+  let decFloat = try { Json::decode<Float>("-0") } catch _ { _ => 1.0 };
+  { negZ, mulZ, largeNeg, largeMul, decInt, decFloat }
+}
+
+pub async fn runYuzuCallers() -> {
+  userId: Int,
+  taskVal: Int,
+  thenableVal: Int,
+  nestedPing: String,
+  reexportedVal: Int,
+} {
+  let user = await Users::get(7);
+  let taskVal = await Users::getTask(5);
+  let thenable = await Users::getThenable();
+  let thenableVal = thenable.then(41);
+  let nestedPing = await Outer::Inner::ping();
+  let reexportedVal = await ReexportMod::pubHidden(4);
+  { userId: user.id, taskVal, thenableVal, nestedPing, reexportedVal }
+}
+"#,
+    )?;
+
+    let (result, main_mjs) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !result.has_errors(),
+        "unexpected errors: {:?}",
+        result.diagnostics
+    );
+    let main_mjs = main_mjs.ok_or("missing main.mjs")?;
+    let api_mjs = out_dir.join("api.mjs");
+
+    let runner = format!(
+        r#"
+import {{ pathToFileURL }} from 'node:url';
+const mainMod = await import(pathToFileURL({main}).href);
+const apiMod = await import(pathToFileURL({api}).href);
+
+const zc = mainMod.computeNegZeroCases(0, -5);
+const yuzuRes = await mainMod.runYuzuCallers();
+
+const pGet = apiMod.Users.get(7);
+const pTask = apiMod.Users.getTask(5);
+const pPing = apiMod.Outer.Inner.ping();
+const pHidden = apiMod.ReexportMod.pubHidden(4);
+
+const jsChecks = {{
+  getIsPromise: pGet instanceof Promise,
+  taskIsPromise: pTask instanceof Promise,
+  pingIsPromise: pPing instanceof Promise,
+  hiddenIsPromise: pHidden instanceof Promise,
+  getVal: await pGet,
+  taskVal: await pTask,
+  pingVal: await pPing,
+  hiddenVal: await pHidden,
+}};
+
+console.log(JSON.stringify({{
+  negZPos: Object.is(zc.negZ, 0),
+  mulZPos: Object.is(zc.mulZ, 0),
+  decIntPos: Object.is(zc.decInt, 0),
+  decFloatNegZero: Object.is(zc.decFloat, -0),
+  largeNeg: zc.largeNeg,
+  largeMul: zc.largeMul,
+  yuzuRes,
+  jsChecks,
+}}));
+"#,
+        main = serde_json::to_string(&main_mjs.to_string_lossy())?,
+        api = serde_json::to_string(&api_mjs.to_string_lossy())?,
+    );
+    let output = run_node_esm(&runner)?;
+    assert!(
+        output.status.success(),
+        "Node.js failed:\nstdout: {}\nstderr: {}\napi.mjs:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(&api_mjs).unwrap_or_default()
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(parsed["negZPos"], true);
+    assert_eq!(parsed["mulZPos"], true);
+    assert_eq!(parsed["decIntPos"], true);
+    assert_eq!(parsed["decFloatNegZero"], true);
+    assert_eq!(parsed["largeNeg"], -9007199254740991i64);
+    assert_eq!(parsed["largeMul"], 1_000_000_000_000_000i64);
+    assert_eq!(parsed["yuzuRes"]["userId"], 7);
+    assert_eq!(parsed["yuzuRes"]["taskVal"], 10);
+    assert_eq!(parsed["yuzuRes"]["thenableVal"], 42);
+    assert_eq!(parsed["yuzuRes"]["nestedPing"], "pong");
+    assert_eq!(parsed["yuzuRes"]["reexportedVal"], 12);
+    assert_eq!(parsed["jsChecks"]["getIsPromise"], true);
+    assert_eq!(parsed["jsChecks"]["taskIsPromise"], true);
+    assert_eq!(parsed["jsChecks"]["pingIsPromise"], true);
+    assert_eq!(parsed["jsChecks"]["hiddenIsPromise"], true);
+    assert_eq!(parsed["jsChecks"]["getVal"]["id"], 7);
+    assert_eq!(parsed["jsChecks"]["taskVal"], 10);
+    assert_eq!(parsed["jsChecks"]["pingVal"], "pong");
+    assert_eq!(parsed["jsChecks"]["hiddenVal"], 12);
     Ok(())
 }

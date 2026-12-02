@@ -4,7 +4,7 @@
 use yuzu_hir::Visibility;
 use yuzu_ty::{EffectAbi, TirExternBlock};
 
-use crate::ast::{JsExpr, JsObjProp, JsPat, JsStmt};
+use crate::ast::{JsArrayElem, JsExpr, JsObjProp, JsPat, JsStmt};
 use crate::extern_abi::{ExternFnBoundary, ExternThrowPassThrough, JsCoercion, plan_extern_fn};
 use crate::naming::is_dual_exported_extern;
 
@@ -311,6 +311,159 @@ impl ModuleLowerer<'_> {
                         }),
                         args: vec![val],
                     }
+                }
+            }
+            JsCoercion::Record(fields) => {
+                let build_obj = |this: &mut Self, rec_var: &str| {
+                    let mut props = Vec::with_capacity(fields.len() + 1);
+                    props.push(JsObjProp::Spread(JsExpr::Ident(rec_var.to_owned())));
+                    for (sym, c) in fields {
+                        let key = this.interner.resolve(*sym).to_owned();
+                        let field_expr = JsExpr::Member {
+                            object: Box::new(JsExpr::Ident(rec_var.to_owned())),
+                            property: key.clone(),
+                        };
+                        let coerced = if let JsCoercion::FnFromJs(inner) = c {
+                            // Invoke JS object methods as `$o.method(...)` to preserve `this`.
+                            let (inner_params, inner_body) =
+                                this.build_extern_fn_wrapper(inner, field_expr, depth + 1);
+                            JsExpr::Arrow {
+                                is_async: false,
+                                params: inner_params,
+                                body: inner_body,
+                            }
+                        } else {
+                            this.emit_coerce_expr(field_expr, c, has_ctx, depth + 1)
+                        };
+                        props.push(JsObjProp::KeyValue(key, coerced));
+                    }
+                    JsExpr::Object(props)
+                };
+                if let JsExpr::Ident(ref name) = val {
+                    build_obj(self, name)
+                } else {
+                    let rec_tmp = format!("$o{depth}");
+                    let obj = build_obj(self, &rec_tmp);
+                    JsExpr::Call {
+                        callee: Box::new(JsExpr::Arrow {
+                            is_async: false,
+                            params: vec![rec_tmp],
+                            body: vec![JsStmt::Return(Some(obj))],
+                        }),
+                        args: vec![val],
+                    }
+                }
+            }
+            JsCoercion::Array(elem) => {
+                let el_var = format!("$m{depth}");
+                let mapped =
+                    self.emit_coerce_expr(JsExpr::Ident(el_var.clone()), elem, has_ctx, depth + 1);
+                JsExpr::Call {
+                    callee: Box::new(JsExpr::Member {
+                        object: Box::new(val),
+                        property: "map".to_owned(),
+                    }),
+                    args: vec![JsExpr::Arrow {
+                        is_async: false,
+                        params: vec![el_var],
+                        body: vec![JsStmt::Return(Some(mapped))],
+                    }],
+                }
+            }
+            JsCoercion::Tuple(elems) => {
+                let build_tuple = |this: &mut Self, tup_var: &str| {
+                    let mut items = Vec::with_capacity(elems.len());
+                    for (idx, c) in elems.iter().enumerate() {
+                        let elem_expr = JsExpr::Index {
+                            object: Box::new(JsExpr::Ident(tup_var.to_owned())),
+                            index: Box::new(JsExpr::Number(idx.to_string())),
+                        };
+                        let coerced = this.emit_coerce_expr(elem_expr, c, has_ctx, depth + 1);
+                        items.push(JsArrayElem::Expr(coerced));
+                    }
+                    JsExpr::Array(items)
+                };
+                if let JsExpr::Ident(ref name) = val {
+                    build_tuple(self, name)
+                } else {
+                    let tup_tmp = format!("$t{depth}");
+                    let arr = build_tuple(self, &tup_tmp);
+                    JsExpr::Call {
+                        callee: Box::new(JsExpr::Arrow {
+                            is_async: false,
+                            params: vec![tup_tmp],
+                            body: vec![JsStmt::Return(Some(arr))],
+                        }),
+                        args: vec![val],
+                    }
+                }
+            }
+            JsCoercion::Variant(cases) => {
+                let v_tmp = format!("$u{depth}");
+                let body = if cases.len() == 1 {
+                    let (tag_sym, payload_c) = &cases[0];
+                    let tag = self.interner.resolve(*tag_sym).to_owned();
+                    let payload_expr = JsExpr::Member {
+                        object: Box::new(JsExpr::Ident(v_tmp.clone())),
+                        property: "value".to_owned(),
+                    };
+                    let coerced =
+                        self.emit_coerce_expr(payload_expr, payload_c, has_ctx, depth + 1);
+                    vec![
+                        JsStmt::If {
+                            cond: JsExpr::Binary {
+                                op: "===",
+                                lhs: Box::new(JsExpr::Member {
+                                    object: Box::new(JsExpr::Ident(v_tmp.clone())),
+                                    property: "type".to_owned(),
+                                }),
+                                rhs: Box::new(JsExpr::String(tag.clone())),
+                            },
+                            then_body: vec![JsStmt::Return(Some(JsExpr::Object(vec![
+                                JsObjProp::KeyValue("type".to_owned(), JsExpr::String(tag)),
+                                JsObjProp::KeyValue("value".to_owned(), coerced),
+                            ])))],
+                            else_body: None,
+                        },
+                        JsStmt::Return(Some(JsExpr::Ident(v_tmp.clone()))),
+                    ]
+                } else {
+                    let mut sw_cases = Vec::with_capacity(cases.len() + 1);
+                    for (tag_sym, payload_c) in cases {
+                        let tag = self.interner.resolve(*tag_sym).to_owned();
+                        let payload_expr = JsExpr::Member {
+                            object: Box::new(JsExpr::Ident(v_tmp.clone())),
+                            property: "value".to_owned(),
+                        };
+                        let coerced =
+                            self.emit_coerce_expr(payload_expr, payload_c, has_ctx, depth + 1);
+                        sw_cases.push((
+                            Some(JsExpr::String(tag.clone())),
+                            vec![JsStmt::Return(Some(JsExpr::Object(vec![
+                                JsObjProp::KeyValue("type".to_owned(), JsExpr::String(tag)),
+                                JsObjProp::KeyValue("value".to_owned(), coerced),
+                            ])))],
+                        ));
+                    }
+                    sw_cases.push((
+                        None,
+                        vec![JsStmt::Return(Some(JsExpr::Ident(v_tmp.clone())))],
+                    ));
+                    vec![JsStmt::Switch {
+                        discr: JsExpr::Member {
+                            object: Box::new(JsExpr::Ident(v_tmp.clone())),
+                            property: "type".to_owned(),
+                        },
+                        cases: sw_cases,
+                    }]
+                };
+                JsExpr::Call {
+                    callee: Box::new(JsExpr::Arrow {
+                        is_async: false,
+                        params: vec![v_tmp],
+                        body,
+                    }),
+                    args: vec![val],
                 }
             }
         }

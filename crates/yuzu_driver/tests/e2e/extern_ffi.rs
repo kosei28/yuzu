@@ -803,3 +803,207 @@ console.log(JSON.stringify({{ v1, v2, rethrownTag }}));
     assert_eq!(probe_val["rethrownTag"], "Unexpected");
     Ok(())
 }
+
+#[test]
+fn e2e_extern_recursive_container_coercions() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TestTempDir::new("extern_container_coercions")?;
+    fs::create_dir_all(tmp.join("src"))?;
+    let out_dir = tmp.join("dist");
+
+    fs::write(
+        tmp.join("yuzu.json"),
+        r#"{ "name": "extern_containers", "version": "0.1.0" }"#,
+    )?;
+    fs::write(
+        tmp.join("src/sdk.mjs"),
+        r#"
+export function makeClient(prefix) {
+  return {
+    id: 7,
+    prefix,
+    async query(sql) {
+      if (sql === "FAIL") throw new Error("sql failed");
+      return this.prefix + sql;
+    },
+  };
+}
+
+export function fetchTaskArray() {
+  return [
+    Promise.resolve(10),
+    Promise.reject(new Error("item boom")),
+  ];
+}
+
+export async function sumPromises(ps) {
+  if (!ps.every((p) => p instanceof Promise)) {
+    throw new Error("expected standard JS Promises in array");
+  }
+  const vals = await Promise.all(ps);
+  return vals.reduce((a, b) => a + b, 0);
+}
+
+export function fetchTaskTuple() {
+  return ["tag", Promise.resolve(33)];
+}
+
+export function fetchOptionalTask(mode) {
+  if (mode === 0) return { type: "None" };
+  if (mode === 1) return { type: "Some", value: Promise.resolve(55) };
+  return { type: "Some", value: Promise.reject(new Error("opt boom")) };
+}
+
+export function fetchMultiVariant(kind) {
+  if (kind === 0) return { type: "First", value: Promise.resolve(100) };
+  if (kind === 1) return { type: "Second", value: async (n) => n * 2 };
+  return { type: "Plain", value: 9 };
+}
+"#,
+    )?;
+
+    fs::write(
+        tmp.join("src/main.yuzu"),
+        r#"
+from "std:ffi" use Unknown;
+
+type Client = {
+  id: Int,
+  query: async (String) -> String ! { Throw<[#JsError(Unknown)]> },
+};
+
+type Multi = [
+  #First(Task<Int, Never>)
+  | #Second(async (Int) -> Int)
+  | #Plain(Int)
+];
+
+from "./sdk.mjs" extern {
+  fn makeClient(prefix: String) -> Client;
+  fn fetchTaskArray() -> Array<Task<Int, [#JsError(Unknown)]>>;
+  fn sumPromises(ps: Array<Task<Int, Never>>) -> Task<Int, Never>;
+  fn fetchTaskTuple() -> (String, Task<Int, Never>);
+  fn fetchOptionalTask(mode: Int) -> Option<Task<Int, [#JsError(Unknown)]>>;
+  fn fetchMultiVariant(kind: Int) -> Multi;
+}
+
+async fn makeVal(n: Int) -> Int {
+  n
+}
+
+pub async fn main() -> {
+  clientId: Int,
+  queryOk: String,
+  queryErrCaught: Bool,
+  arrOk: Int,
+  arrErrCaught: Bool,
+  sumToJs: Int,
+  tupLabel: String,
+  tupVal: Int,
+  optNone: Int,
+  optSomeOk: Int,
+  optSomeErr: Bool,
+  multiFirst: Int,
+  multiSecond: Int,
+  multiPlain: Int,
+} {
+  let client = makeClient("db:");
+  let queryOk = try {
+    await client.query("SELECT 1")
+  } catch _ {
+    #JsError(_) => "err",
+  };
+  let queryErrCaught = try {
+    let _ = await client.query("FAIL");
+    false
+  } catch _ {
+    #JsError(_) => true,
+  };
+
+  let tasks = fetchTaskArray();
+  let arrOk = match Array::get(tasks, 0) {
+    #Some(t) => try { await t } catch _ { #JsError(_) => -1 },
+    #None => -2,
+  };
+  let arrErrCaught = match Array::get(tasks, 1) {
+    #Some(t) => try { let _ = await t; false } catch _ { #JsError(_) => true },
+    #None => false,
+  };
+
+  let sumToJs = await sumPromises([makeVal(4), makeVal(5), makeVal(6)]);
+
+  let (tupLabel, tupTask) = fetchTaskTuple();
+  let tupVal = await tupTask;
+
+  let optNone = match fetchOptionalTask(0) {
+    #None => 0,
+    #Some(t) => try { await t } catch _ { #JsError(_) => -1 },
+  };
+  let optSomeOk = match fetchOptionalTask(1) {
+    #None => -1,
+    #Some(t) => try { await t } catch _ { #JsError(_) => -2 },
+  };
+  let optSomeErr = match fetchOptionalTask(2) {
+    #None => false,
+    #Some(t) => try { let _ = await t; false } catch _ { #JsError(_) => true },
+  };
+
+  let multiFirst = match fetchMultiVariant(0) {
+    #First(t) => await t,
+    #Second(f) => await f(1),
+    #Plain(n) => n,
+  };
+  let multiSecond = match fetchMultiVariant(1) {
+    #First(t) => await t,
+    #Second(f) => await f(21),
+    #Plain(n) => n,
+  };
+  let multiPlain = match fetchMultiVariant(2) {
+    #First(t) => await t,
+    #Second(f) => await f(1),
+    #Plain(n) => n,
+  };
+
+  {
+    clientId: client.id,
+    queryOk,
+    queryErrCaught,
+    arrOk,
+    arrErrCaught,
+    sumToJs,
+    tupLabel,
+    tupVal,
+    optNone,
+    optSomeOk,
+    optSomeErr,
+    multiFirst,
+    multiSecond,
+    multiPlain,
+  }
+}
+"#,
+    )?;
+
+    let (result, mjs_path) = build_file(&tmp.join("src/main.yuzu"), &out_dir)?;
+    assert!(
+        !result.has_errors(),
+        "unexpected errors in recursive container extern test: {:?}",
+        result.diagnostics
+    );
+    let mjs_path = mjs_path.ok_or("missing emitted .mjs")?;
+    let val = run_mjs_main(&mjs_path)?;
+    assert_eq!(val["clientId"], 7);
+    assert_eq!(val["queryOk"], "db:SELECT 1");
+    assert_eq!(val["queryErrCaught"], true);
+    assert_eq!(val["arrOk"], 10);
+    assert_eq!(val["arrErrCaught"], true);
+    assert_eq!(val["sumToJs"], 15);
+    assert_eq!(val["tupLabel"], "tag");
+    assert_eq!(val["tupVal"], 33);
+    assert_eq!(val["optNone"], 0);
+    assert_eq!(val["optSomeOk"], 55);
+    assert_eq!(val["optSomeErr"], true);
+    assert_eq!(val["multiFirst"], 100);
+    assert_eq!(val["multiSecond"], 42);
+    assert_eq!(val["multiPlain"], 9);
+    Ok(())
+}

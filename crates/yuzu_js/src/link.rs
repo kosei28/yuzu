@@ -93,6 +93,8 @@ pub fn plan_project_links(
                     let mut walker = NestedExportWalker {
                         modules: &project.modules,
                         mods_by_def: &mods_by_def,
+                        async_task_defs: &async_task_defs,
+                        def_owner_file: &def_owner_file,
                         interner,
                         file_id,
                         root_name: &root_name,
@@ -128,6 +130,8 @@ pub fn plan_project_links(
                 let mut walker = NestedExportWalker {
                     modules: &project.modules,
                     mods_by_def: &mods_by_def,
+                    async_task_defs: &async_task_defs,
+                    def_owner_file: &def_owner_file,
                     interner,
                     file_id,
                     root_name: &exported,
@@ -245,6 +249,8 @@ fn index_module_defs<'a>(
 struct NestedExportWalker<'a> {
     modules: &'a FxIndexMap<FileId, TirModule>,
     mods_by_def: &'a FxIndexMap<DefId, (FileId, &'a TirMod)>,
+    async_task_defs: &'a FxIndexMap<DefId, usize>,
+    def_owner_file: &'a FxIndexMap<DefId, FileId>,
     interner: &'a Interner,
     file_id: FileId,
     root_name: &'a str,
@@ -296,6 +302,15 @@ impl NestedExportWalker<'_> {
     }
 
     fn record_member(&mut self, def_id: DefId, name: &str, is_mod: bool) {
+        if !is_mod
+            && self.async_task_defs.contains_key(&def_id)
+            && self.def_owner_file.get(&def_id) == Some(&self.file_id)
+        {
+            self.table
+                .entry(def_id)
+                .or_insert_with(|| (self.file_id, async_internal_export_name(def_id), Vec::new()));
+            return;
+        }
         self.chain.push(name.to_owned());
         self.table
             .entry(def_id)

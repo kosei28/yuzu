@@ -1,4 +1,4 @@
-// Yuzu std:prelude core value module implementations.
+// Yuzu core builtin value module implementations.
 
 export function $yuzu_Int_div(a, b) {
   if (b === 0) return { type: "None" };

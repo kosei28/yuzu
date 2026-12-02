@@ -8,8 +8,9 @@ mod pattern;
 mod stmt;
 
 use yuzu_base::{FileId, FxIndexMap, FxIndexSet, Interner, fx_index_map, fx_index_set};
+use yuzu_hir::Visibility;
 use yuzu_std::StdRuntimeFile;
-use yuzu_ty::{DefId, TirItem, TirModule, TyInterner};
+use yuzu_ty::{DefId, ScopeOwner, TirItem, TirMod, TirModule, TyInterner};
 
 use crate::ast::{JsExpr, JsModule};
 use crate::hygiene::HygieneScope;
@@ -88,6 +89,7 @@ pub fn emit_module_with_context(
 
     let mut local_defs = fx_index_set();
     collect_local_defs(&module.items, &mut local_defs);
+    let public_mods = collect_public_mods(module);
 
     let mut lowerer = ModuleLowerer {
         tys,
@@ -98,6 +100,7 @@ pub fn emit_module_with_context(
         imports: ImportTable::new(),
         async_task_defs,
         local_defs,
+        public_mods,
         exported_async_internals: fx_index_set(),
     };
 
@@ -156,6 +159,63 @@ fn collect_local_defs(items: &[TirItem], out: &mut FxIndexSet<DefId>) {
     }
 }
 
+fn index_local_mods<'a>(items: &'a [TirItem], out: &mut FxIndexMap<DefId, &'a TirMod>) {
+    for item in items {
+        if let TirItem::Mod(m) = item {
+            out.insert(m.def_id, m);
+            index_local_mods(&m.items, out);
+        }
+    }
+}
+
+fn collect_public_mods(module: &TirModule) -> FxIndexSet<DefId> {
+    let mut local_mods = fx_index_map();
+    index_local_mods(&module.items, &mut local_mods);
+
+    let mut worklist: Vec<DefId> = Vec::new();
+    for item in &module.items {
+        if let TirItem::Mod(m) = item
+            && m.visibility == Visibility::Public
+        {
+            worklist.push(m.def_id);
+        }
+    }
+    for reexp in &module.reexports {
+        if reexp.owner == ScopeOwner::File(module.file)
+            && !reexp.is_namespace
+            && local_mods.contains_key(&reexp.target)
+        {
+            worklist.push(reexp.target);
+        }
+    }
+
+    let mut public_mods = fx_index_set();
+    while let Some(mod_def) = worklist.pop() {
+        if !public_mods.insert(mod_def) {
+            continue;
+        }
+        let Some(m) = local_mods.get(&mod_def) else {
+            continue;
+        };
+        for sub in &m.items {
+            if let TirItem::Mod(sub_m) = sub
+                && sub_m.visibility == Visibility::Public
+            {
+                worklist.push(sub_m.def_id);
+            }
+        }
+        for reexp in &module.reexports {
+            if reexp.owner == ScopeOwner::InlineMod(mod_def)
+                && !reexp.is_namespace
+                && local_mods.contains_key(&reexp.target)
+            {
+                worklist.push(reexp.target);
+            }
+        }
+    }
+    public_mods
+}
+
 /// Module-level lowering state shared across all items in one [`TirModule`].
 pub(super) struct ModuleLowerer<'a> {
     pub(super) tys: &'a mut TyInterner,
@@ -166,6 +226,7 @@ pub(super) struct ModuleLowerer<'a> {
     pub(super) imports: ImportTable,
     pub(super) async_task_defs: FxIndexMap<DefId, usize>,
     pub(super) local_defs: FxIndexSet<DefId>,
+    pub(super) public_mods: FxIndexSet<DefId>,
     pub(super) exported_async_internals: FxIndexSet<DefId>,
 }
 

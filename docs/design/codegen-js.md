@@ -33,7 +33,7 @@
 | Yuzu 要素 | 出力される JavaScript 表現 | 備考 |
 | :--- | :--- | :--- |
 | `()` (`Unit`) | `undefined` | 文位置で値が不要な場合は式自体を省略可 |
-| `Bool` / `Int` / `Float` / `String` | `boolean` / `number` / `number` / `string` | 1 対 1 対応 |
+| `Bool` / `Int` / `Float` / `String` | `boolean` / `number` / `number` / `string` | 1 対 1 対応。`Int` は符号反転（`(-x) + 0`）・乗算（`(a * b) + 0`）・整数除算/剰余・`Json::decode<Int>` で IEEE 754 `-0` を `+0` へ正規化（`Float` は `-0.0` を保持） |
 | `BigInt` (`9007n`) | `9007n` | ネイティブ JS `bigint` |
 | タプル `(a, b)` | `[a, b]` | 固定長配列 |
 | 配列 `[1, 2, 3]` | `[1, 2, 3]` | イミュータブル規約のため `++` は `[...a, ...b]`（破壊的 `push` は行わない） |
@@ -142,8 +142,8 @@ export function $yuzuUnbox(res) {
   - `await task` は `$yuzuUnbox(await $yuzuPromise(task))` へ展開され、同期的にアンボックスするため、`val` が `Task<T, E>` であっても `{ then: (Int) -> Int }` であっても ECMAScript による自動同化・チェック例外漏洩・デッドロックが一切起きません。
   - `$yuzuTask` が生成時に `.catch(() => {})` を付与するため、未待機タスクが失敗しても Node.js の `unhandledRejection` が発火しません（後から `$yuzuUnbox(await $yuzuPromise(task))` を実行すれば元の `$yuzuThrow` が正確に再スローされます）。
 - **外部 JS 境界の相互運用**:
-  - ファイルルートの `pub async fn`・`Task<T, E>` を返す同期 `pub fn`・`pub extern` 非同期/Task 関数、およびファイルルートから `pub use` / `pub from ... use` で再エクスポートされた非同期/Task 関数は、Yuzu モジュール間呼び出し用の内部エクスポート `$yuzu_async_<id>`（`$yuzuTask` 返却）に加えて、外部 JS 呼び出し元向けに標準の `export async function <name>(...) { return $yuzuUnbox(await $yuzuPromise(...)); }` を出力します。
-  - `extern` FFI 境界では型構造に応じた対称的な変換（`JsCoercion`）を適用します。`extern async fn` は `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡し、`Task<T, E>` の受渡しは `_std/runtime.mjs` の `$yuzuFromPromise(raw, onReject, onResolve)` / `$yuzuToPromise(x, mapOk)` 経由で変換します（ユーザーコード側で `const Promise = ...` とシャドーイングされてもグローバル `Promise` を安全に参照できます）。高階関数（`WithCtx` / `async` / `Task` 返却コールバック引数、および `extern fn` が返す JS 関数値）にも自動で `$ctx` 転送・Promise 変換・`#JsError` 捕捉アダプタを挿入します。
+  - ファイルルートおよび公開インライン `mod`（ネストした公開 `mod` やインライン `pub use` を含む）の `pub async fn`・`Task<T, E>` を返す同期 `pub fn`・`pub extern` 非同期/Task 関数、ならびにファイルルートから `pub use` / `pub from ... use` で再エクスポートされた非同期/Task 関数は、Yuzu モジュール間呼び出し用の内部エクスポート `$yuzu_async_<id>`（`$yuzuTask` 返却）に加えて、外部 JS 呼び出し元向けに標準の JS `Promise` ラッパ（ルートでは `export async function <name>(...)`、公開インライン `mod` プロパティでは `async (...) => $yuzuUnbox(await $yuzuPromise(...))`）を出力します。
+  - `extern` FFI 境界では型構造に応じた対称的な変換（`JsCoercion`）を適用します。`extern async fn` は `$yuzuTask` + `$yuzuBox` + `#JsError` 拒否ラッパで包んで Yuzu 側へ渡し、`Task<T, E>` の受渡しは `_std/runtime.mjs` の `$yuzuFromPromise(raw, onReject, onResolve)` / `$yuzuToPromise(x, mapOk)` 経由で変換します（ユーザーコード側で `const Promise = ...` とシャドーイングされてもグローバル `Promise` を安全に参照できます）。変換はレコード・配列・タプル・バリアント（`Option` を含む）へ再帰適用され（内部に変換不要なコンテナはゼロコストで `Identity` へ縮約）、高階関数（`WithCtx` / `async` / `Task` 返却コールバック引数、および `extern fn` や返却レコード内の JS 関数・メソッド値）にも自動で `$ctx` 転送・Promise 変換・`#JsError` 捕捉アダプタを挿入します。
 
 ### 4.2 `extern` FFI 境界の変換
 仕様 §8.1 の `from "npm:pg" extern { ... }` は以下のように ESM インポート＋安全なエラー変換・`$yuzuTask` ラッパへ落とす：
@@ -233,4 +233,4 @@ Yuzu の予約語（31 語）に含まれないが **JavaScript では予約語�
 
 - **最小ランタイム出力**: ビルド先ディレクトリ `<outDir>/_std/` に、実際に使用された標準補助モジュール（`runtime.mjs`, `core.mjs`, `async.mjs`, `json_bridge.mjs`）と、`yuzu_std::StdRuntimeFile::deps()` で計算される推移依存モジュールのみを出力する（ゼロ npm 依存）。
 - **埋め込みアセット境界**: `std/runtime/*.mjs` は `yuzu_js::runtime_assets` に埋め込まれ、`yuzu_std` は純粋なメタデータクレートとして保つ。
-- **出力パス境界保護**: ユーザーソースファイルの `_std/` 衝突、および相対 `extern` 指定子の `outDir` 脱出・`_std/` 衝突・コンパイル済み `.mjs` 衝突はすべて `E0003` エラーとして出力を中止する。
+- **出力パス境界保護**: ユーザーソースファイルの `_std/` 衝突、および相対 `extern` 指定子の `outDir` 脱出・`_std/` 衝突・コンパイル済み `.mjs` 衝突（`E0003`）と相対 `.mjs`/`.js` ファイル不在（`E0001`）は、`yuzu check` / `yuzu build` 共通で検出し出力を中止する。

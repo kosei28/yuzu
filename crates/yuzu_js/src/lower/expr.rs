@@ -386,6 +386,17 @@ impl FnLowerer<'_, '_, '_> {
             }
             TirExprKind::Unary { op, expr } => {
                 let inner = self.lower_expr_to_value(expr, stmts);
+                if *op == ResolvedUnaryOp::IntNeg {
+                    // Normalize IEEE 754 `-0` to `+0` without truncating 53-bit safe integers.
+                    return JsExpr::Binary {
+                        op: "+",
+                        lhs: Box::new(JsExpr::Unary {
+                            op: "-",
+                            expr: Box::new(inner),
+                        }),
+                        rhs: Box::new(JsExpr::Number("0".to_owned())),
+                    };
+                }
                 let js_op = match op {
                     ResolvedUnaryOp::BoolNot => "!",
                     ResolvedUnaryOp::IntNeg
@@ -446,6 +457,15 @@ impl FnLowerer<'_, '_, '_> {
                 let l = lr.next().unwrap_or(JsExpr::Undefined);
                 let r = lr.next().unwrap_or(JsExpr::Undefined);
                 match op {
+                    ResolvedBinOp::IntMul => JsExpr::Binary {
+                        op: "+",
+                        lhs: Box::new(JsExpr::Binary {
+                            op: "*",
+                            lhs: Box::new(l),
+                            rhs: Box::new(r),
+                        }),
+                        rhs: Box::new(JsExpr::Number("0".to_owned())),
+                    },
                     ResolvedBinOp::IntDiv => {
                         self.m.imports.use_runtime("$yuzuIntDiv");
                         JsExpr::Call {
